@@ -10,6 +10,17 @@ relations:
 ---
 # Deployment-Änderungsprotokoll
 
+## 2026-11-28 - libzstd1-Sicherheitsaktualisierung im API-Image
+
+**Änderung:** Die Runtime-Stage aktualisiert das bereits installierte
+`libzstd1` über den bestehenden APT-Installationsschritt. Trivy meldete
+CVE-2026-124851 in 1.5.4+dfsg2-5; behoben ab 1.5.4+dfsg2-5+deb12u1.
+Die korrigierte Paketversion wurde im exakt gepinnten Debian-Basisimage
+isoliert installiert und per `dpkg-query` verifiziert. Basisimage-Digest,
+OCI-Mirror-Bindung und Sicherheitsprüfschwelle bleiben unverändert.
+Der vollständige Image-Neubau, erneute Sicherheitscheck und produktive
+Versions-/Funktionsnachweis sind zur Abnahme erforderlich.
+
 ## 2026-11-27 - Node-Build- und Entwicklungsimage auf Node 24 LTS
 
 **Geänderte Bereiche:** `apps/web/Dockerfile` (Builder-Stage),
@@ -24,9 +35,22 @@ Der Digest ist über den kontrollierten OCI-Proof-Mirror attestiert
 und Web-Build verwenden damit dieselbe Node-Hauptversion; `engines`
 verlangt `^24.0.0`.
 
-**Produktionsgrenze:** Die Runtime-Stage des Web-Images (Caddy) und die
+**Produktionsgrenze:** Der produktive Web-Build im Reconciler ist seit PR #2250
+auf Node 24.22.3 festgelegt. Da `engines` jetzt nur noch Node 24 zulässt, kann
+ein noch installierter alter Reconciler mit Node 20 diesen Stand nicht mehr
+bauen. Voraussetzung für den Rollout ist deshalb ein aktivierter
+Reconciler aus #2250. Die Runtime-Stage des Web-Images (Caddy) und die
 Produktions-Compose-Dateien bleiben unverändert. Diese Quellkorrektur ist
 kein Deployment; ein Rollout ist nicht behauptet.
+
+## 2026-11-27 - PAM-Sicherheitsaktualisierung im API-Image
+
+**Änderung:** Die Runtime-Stage in `apps/api/Dockerfile` aktualisiert
+`libpam-modules`, `libpam-modules-bin`, `libpam-runtime` und `libpam0g`
+gemeinsam über den bestehenden APT-Installationsschritt. Trivy meldete
+CVE-2025-6020 in 1.5.2-6+deb12u2; behoben ab 1.5.2-6+deb12u3.
+Der Basisimage-Digest und die OCI-Mirror-Bindung bleiben unverändert.
+Der Image-Neubau und erneute Sicherheitscheck sind zur Abnahme erforderlich.
 
 ## 2026-11-02 - PostgreSQL-Sicherheitsaktualisierung (CVE-2026-16239)
 
