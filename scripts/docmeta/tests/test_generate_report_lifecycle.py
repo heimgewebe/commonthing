@@ -106,8 +106,8 @@ class TestGenerateReportLifecycle(unittest.TestCase):
         self.assertTrue(content.startswith("---"))
         self.assertIn("Generated automatically.", content)
         self.assertIn("# Report Lifecycle Overview", content)
-        self.assertIn("```json audit-report-truth.v1", content)
-        for field in ("status", "coverage", "source_revision", "generated_at", "sources", "limitations", "does_not_establish"):
+        self.assertIn("```json audit-report-truth.v2", content)
+        for field in ("status", "coverage", "source_snapshot_sha256", "sources", "limitations", "does_not_establish"):
             self.assertIn(f'"{field}"', content)
 
     def test_generate_recurses_into_nested_report_paths(self):

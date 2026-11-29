@@ -876,7 +876,7 @@ None.
 
 Schema: `contracts/audit-report-truth.schema.json`
 
-```json audit-report-truth.v1
+```json audit-report-truth.v2
 {
   "coverage": {
     "checked_items": 69,
@@ -888,14 +888,14 @@ Schema: `contracts/audit-report-truth.schema.json`
     "total_items": 69
   },
   "does_not_establish": [
-    "The correctness of claims inside individual reports, runtime use of declared consumers, or deployment truth."
+    "The correctness of claims inside individual reports, runtime use of declared consumers, or deployment truth.",
+    "Historical commit identity or the time at which a projection was generated."
   ],
-  "generated_at": "2026-11-26T06:18:27+01:00",
   "limitations": [
     "The inventory evaluates repository metadata, exact path references and declared control contracts, not runtime behaviour."
   ],
-  "schema_version": 1,
-  "source_revision": "e6d7e84d3ef8bdd616c2b9e64b186f0a312ba1dc",
+  "schema_version": 2,
+  "source_snapshot_sha256": "59db679f51f1ed66e66a50ac72c7566562720a19fa02a807af71b58c368011f7",
   "sources": [
     {
       "path": ".wgx/generated-artifacts.yml",

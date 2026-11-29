@@ -141,7 +141,7 @@ Fields required by the currently implemented validator rules that are absent, in
 
 Schema: `contracts/audit-report-truth.schema.json`
 
-```json audit-report-truth.v1
+```json audit-report-truth.v2
 {
   "coverage": {
     "checked_items": 52,
@@ -153,14 +153,14 @@ Schema: `contracts/audit-report-truth.schema.json`
     "total_items": 52
   },
   "does_not_establish": [
-    "Runtime health, deployment health, or the correctness of claims inside individual reports."
+    "Runtime health, deployment health, or the correctness of claims inside individual reports.",
+    "Historical commit identity or the time at which a projection was generated."
   ],
-  "generated_at": "2026-11-26T06:18:27+01:00",
   "limitations": [
     "The report reflects repository files only and does not execute product runtime checks."
   ],
-  "schema_version": 1,
-  "source_revision": "e6d7e84d3ef8bdd616c2b9e64b186f0a312ba1dc",
+  "schema_version": 2,
+  "source_snapshot_sha256": "256ede0425752dabdb75fc91fc8432168f2b323b84df419187417f5e25807bb0",
   "sources": [
     {
       "path": "docs/reports/agent-readiness-audit.md",
