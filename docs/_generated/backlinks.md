@@ -69,6 +69,10 @@ Generated automatically. Do not edit.
 - [relates_to] docs/blueprints/blueprint-agent-safety-control-layer.md
 - [relates_to] docs/security/agent-write-scope-baseline.md
 
+## apps/api/build.rs
+
+- [relates_to] docs/security/dalek-backend-advisory.md
+
 ## apps/api/migrations/20260531000002_create_domain_edges.up.sql
 
 - [relates_to] docs/reports/domain-edge-reference-audit.md
@@ -227,6 +231,10 @@ Generated automatically. Do not edit.
 ## contracts/domain/message.schema.json
 
 - [relates_to] docs/reports/weltgewebe-os-v1-t018-conversation-convergence-plan.md
+
+## deny.toml
+
+- [relates_to] docs/security/dalek-backend-advisory.md
 
 ## docs/_generated/report-lifecycle-inventory.md
 
@@ -1410,6 +1418,10 @@ Generated automatically. Do not edit.
 ## scripts/ci/check_actions_node24_readiness.py
 
 - [relates_to] docs/reports/github-actions-node24-readiness.md
+
+## scripts/ci/check_dalek_backend.py
+
+- [relates_to] docs/security/dalek-backend-advisory.md
 
 ## scripts/ci/check_github_action_pinning.py
 

@@ -14,13 +14,13 @@ Generated automatically. Do not edit.
 
 | Metrik | Wert |
 | --- | --- |
-| Dokumente gesamt | 211 |
-| Dokumente mit ausgehenden Relationen | 210 |
+| Dokumente gesamt | 212 |
+| Dokumente mit ausgehenden Relationen | 211 |
 | Dokumente als Ziel referenziert | 157 |
-| Relationen gesamt | 761 |
+| Relationen gesamt | 764 |
 | — depends_on | 34 |
 | — implements | 1 |
-| — relates_to | 704 |
+| — relates_to | 707 |
 | — supersedes | 13 |
 | — verifies | 9 |
 | Isolierte Dokumente | 0 |
