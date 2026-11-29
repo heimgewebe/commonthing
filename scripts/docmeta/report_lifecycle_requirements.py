@@ -171,9 +171,10 @@ def missing_required_report_fields(
         for rule in missing_required_report_field_rules(frontmatter)
     )
 
-# --- Audit report truth contract v1 ------------------------------------------------------------------
+# --- Audit report truth contracts ------------------------------------------------------------------
 # Kept in this module so generators and validators share one fail-closed contract.
 TRUTH_SCHEMA_VERSION = 1
+PROJECTION_SCHEMA_VERSION = 2
 TRUTH_REQUIRED_FIELDS = (
     "schema_version",
     "status",
@@ -210,10 +211,11 @@ TRUTH_COVERAGE_FIELDS = frozenset(
 )
 TRUTH_COVERAGE_METHODS = frozenset({"exact", "bounded", "heuristic"})
 TRUTH_FENCE = "json audit-report-truth.v1"
+PROJECTION_FENCE = "json audit-report-truth.v2"
 _SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _TRUTH_OPENING_RE = re.compile(
-    rf"(?m)^```{re.escape(TRUTH_FENCE)}[ \t]*\r?$"
+    rf"(?m)^```({re.escape(TRUTH_FENCE)}|{re.escape(PROJECTION_FENCE)})[ \t]*\r?$"
 )
 _TRUTH_CLOSING_RE = re.compile(r"(?m)^```[ \t]*\r?$")
 _TRUTH_NESTED_FENCE_RE = re.compile(r"(?m)^```[^\r\n]+\r?$")
@@ -363,8 +365,9 @@ def validate_truth_contract(
     *,
     expected_revision: str | None = None,
     root: Path | None = None,
+    allow_projection: bool = False,
 ) -> tuple[str, ...]:
-    """Validate the machine-readable audit-report truth contract fail-closed."""
+    """Validate a historical proof or an explicitly admitted current projection."""
     if not isinstance(value, Mapping):
         return ("contract_not_object",)
     if set(value) == {_TRUTH_PARSE_ERROR_KEY}:
@@ -373,11 +376,16 @@ def validate_truth_contract(
 
     violations: list[str] = []
     keys = set(value)
+    projection = value.get("schema_version") == PROJECTION_SCHEMA_VERSION and allow_projection
     required = set(TRUTH_REQUIRED_FIELDS)
+    if projection:
+        required = (required - {"source_revision", "generated_at"}) | {"source_snapshot_sha256"}
     violations.extend(f"missing_{field}" for field in sorted(required - keys))
     violations.extend(f"unknown_{field}" for field in sorted(keys - required))
 
-    if value.get("schema_version") != TRUTH_SCHEMA_VERSION:
+    if type(value.get("schema_version")) is not int or value.get("schema_version") != (
+        PROJECTION_SCHEMA_VERSION if projection else TRUTH_SCHEMA_VERSION
+    ):
         violations.append("invalid_schema_version")
 
     status = value.get("status")
@@ -414,52 +422,53 @@ def validate_truth_contract(
             if isinstance(item, bool) or not isinstance(item, int) or item < 0:
                 violations.append(f"invalid_coverage_{field}")
 
-    revision_value = value.get("source_revision")
     revision: str | None = None
-    revision_unavailable = _is_unavailable_provenance(revision_value)
-    if isinstance(revision_value, str) and _SHA40_RE.fullmatch(revision_value) is not None:
-        if revision_value == _ZERO_SHA40:
-            violations.append("invalid_source_revision")
-        else:
-            revision = revision_value
-            if expected_revision is not None and revision != expected_revision:
-                violations.append("source_revision_mismatch")
-    elif not revision_unavailable:
-        violations.append("invalid_source_revision")
-
-    generated_at_value = value.get("generated_at")
     generated_at: str | None = None
-    generated_at_unavailable = _is_unavailable_provenance(generated_at_value)
-    if isinstance(generated_at_value, str):
-        generated_at = generated_at_value
-        try:
-            parsed = datetime.fromisoformat(generated_at.replace("Z", "+00:00"))
-            if parsed.tzinfo is None:
-                raise ValueError("timezone missing")
-        except ValueError:
-            violations.append("invalid_generated_at")
-            generated_at = None
-    elif not generated_at_unavailable:
-        violations.append("invalid_generated_at")
-
-    if revision_unavailable != generated_at_unavailable:
-        violations.append("inconsistent_provenance_state")
-
     revision_resolved = False
-    if root is not None and revision is not None:
-        shallow = _git_is_shallow_repository(root)
-        if shallow is not False:
-            violations.append("source_history_unavailable")
-        else:
-            commit_timestamp = _ensure_git_revision(root, revision)
-            if commit_timestamp is None:
-                violations.append("source_revision_not_found")
+    if not projection:
+        revision_value = value.get("source_revision")
+        revision_unavailable = _is_unavailable_provenance(revision_value)
+        if isinstance(revision_value, str) and _SHA40_RE.fullmatch(revision_value) is not None:
+            if revision_value == _ZERO_SHA40:
+                violations.append("invalid_source_revision")
             else:
-                revision_resolved = True
-                if not _git_revision_is_ancestor(root, revision):
-                    violations.append("source_revision_not_ancestor")
-                if not _same_instant(generated_at, commit_timestamp):
-                    violations.append("generated_at_revision_mismatch")
+                revision = revision_value
+                if expected_revision is not None and revision != expected_revision:
+                    violations.append("source_revision_mismatch")
+        elif not revision_unavailable:
+            violations.append("invalid_source_revision")
+
+        generated_at_value = value.get("generated_at")
+        generated_at_unavailable = _is_unavailable_provenance(generated_at_value)
+        if isinstance(generated_at_value, str):
+            generated_at = generated_at_value
+            try:
+                parsed = datetime.fromisoformat(generated_at.replace("Z", "+00:00"))
+                if parsed.tzinfo is None:
+                    raise ValueError("timezone missing")
+            except ValueError:
+                violations.append("invalid_generated_at")
+                generated_at = None
+        elif not generated_at_unavailable:
+            violations.append("invalid_generated_at")
+
+        if revision_unavailable != generated_at_unavailable:
+            violations.append("inconsistent_provenance_state")
+
+        if root is not None and revision is not None:
+            shallow = _git_is_shallow_repository(root)
+            if shallow is not False:
+                violations.append("source_history_unavailable")
+            else:
+                commit_timestamp = _ensure_git_revision(root, revision)
+                if commit_timestamp is None:
+                    violations.append("source_revision_not_found")
+                else:
+                    revision_resolved = True
+                    if not _git_revision_is_ancestor(root, revision):
+                        violations.append("source_revision_not_ancestor")
+                    if not _same_instant(generated_at, commit_timestamp):
+                        violations.append("generated_at_revision_mismatch")
 
     sources = value.get("sources")
     if not isinstance(sources, list) or not sources:
@@ -497,15 +506,35 @@ def validate_truth_contract(
                     elif revision_digest != digest:
                         violations.append(f"source_revision_digest_mismatch_{index}")
 
+    if projection:
+        # A v2 identity describes exact source bytes, not a historical commit
+        # or a time of generation. Never allow this mode to satisfy v1 readers.
+        if not isinstance(sources, list) or not sources or not all(
+            isinstance(item, Mapping)
+            and set(item) == {"path", "sha256"}
+            and isinstance(item["path"], str)
+            and isinstance(item["sha256"], str)
+            for item in sources
+        ):
+            violations.append("invalid_source_snapshot")
+        else:
+            if value.get("source_snapshot_sha256") != source_snapshot_sha256(sources):
+                violations.append("source_snapshot_mismatch")
+            if expected_revision is not None:
+                violations.append("projection_cannot_establish_expected_revision")
+            if root is not None and coverage_values.get("fresh") is True:
+                if not projection_sources_fresh(root, sources):
+                    violations.append("projection_sources_not_fresh")
+
     if not _truth_string_list(value.get("limitations")):
         violations.append("invalid_limitations")
     if not _truth_string_list(value.get("does_not_establish")):
         violations.append("invalid_does_not_establish")
 
     if status in TRUTH_POSITIVE_STATUSES:
-        if revision is None:
+        if not projection and revision is None:
             violations.append("positive_status_source_revision_unavailable")
-        if generated_at is None:
+        if not projection and generated_at is None:
             violations.append("positive_status_generated_at_unavailable")
         if not isinstance(coverage, Mapping):
             violations.append("positive_status_invalid_coverage")
@@ -530,6 +559,68 @@ def validate_truth_contract(
                 violations.append("positive_status_partial_item_coverage")
 
     return tuple(dict.fromkeys(violations))
+
+
+def source_snapshot_sha256(sources: Sequence[Mapping[str, str]]) -> str:
+    """Hash the canonical, path-sorted manifest, independent of Git history."""
+    payload = json.dumps(
+        sorted(sources, key=lambda source: source["path"]),
+        ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def projection_sources_fresh(root: Path, sources: Sequence[Mapping[str, str]]) -> bool:
+    """Fresh means exact tracked HEAD bytes, not merely a matching worktree."""
+    if not sources:
+        return False
+    paths = []
+    for source in sources:
+        relative = Path(source["path"])
+        if (relative.is_absolute() or ".." in relative.parts
+                or not relative.parts or relative.as_posix() != source["path"]):
+            return False
+        if _git_blob_sha256(root, "HEAD", relative) != source["sha256"]:
+            return False
+        paths.append(relative.as_posix())
+    try:
+        # Literal pathspecs are necessary for report names containing glob
+        # metacharacters. Detect staged and unstaged changes and untracked files.
+        state = subprocess.run(
+            ["git", "--literal-pathspecs", "status", "--porcelain=v1",
+             "--untracked-files=all", "--", *paths],
+            cwd=root, text=True, capture_output=True, check=True,
+        ).stdout
+    except (OSError, subprocess.CalledProcessError):
+        return False
+    return not state.strip()
+
+
+def build_projection_truth_contract(
+    *, status: str, scope: str, complete: bool, fresh: bool, method: str,
+    checked_items: int, total_items: int, failures: int,
+    sources: list[dict[str, str]], limitations: list[str],
+    does_not_establish: list[str],
+) -> dict[str, object]:
+    contract: dict[str, object] = {
+        "schema_version": PROJECTION_SCHEMA_VERSION,
+        "status": status,
+        "coverage": {
+            "scope": scope, "complete": complete, "fresh": fresh, "method": method,
+            "checked_items": checked_items, "total_items": total_items, "failures": failures,
+        },
+        "source_snapshot_sha256": source_snapshot_sha256(sources),
+        "sources": sources,
+        "limitations": limitations,
+        "does_not_establish": [
+            *does_not_establish,
+            "Historical commit identity or the time at which a projection was generated.",
+        ],
+    }
+    violations = validate_truth_contract(contract, allow_projection=True)
+    if violations:
+        raise ValueError("invalid projection truth contract: " + ", ".join(violations))
+    return contract
 
 
 def build_truth_contract(
@@ -573,18 +664,21 @@ def build_truth_contract(
 
 
 def truth_contract_markdown(contract: Mapping[str, object]) -> str:
+    fence = (
+        PROJECTION_FENCE if contract.get("schema_version") == PROJECTION_SCHEMA_VERSION
+        else TRUTH_FENCE
+    )
     return (
         "## Machine-readable truth contract\n\n"
         "Schema: `contracts/audit-report-truth.schema.json`\n\n"
-        f"```{TRUTH_FENCE}\n"
+        f"```{fence}\n"
         + json.dumps(contract, ensure_ascii=False, indent=2, sort_keys=True)
         + "\n```\n"
     )
 
 
 def extract_truth_contract_markdown(markdown: str) -> object:
-    marker = f"```{TRUTH_FENCE}"
-    marker_count = markdown.count(marker)
+    marker_count = sum(markdown.count(f"```{fence}") for fence in (TRUTH_FENCE, PROJECTION_FENCE))
     openings = list(_TRUTH_OPENING_RE.finditer(markdown))
     if marker_count == 0:
         raise ValueError("truth_contract_missing")
@@ -608,7 +702,13 @@ def extract_truth_contract_markdown(markdown: str) -> object:
     if _TRUTH_NESTED_FENCE_RE.search(payload):
         raise ValueError("truth_contract_nested_fence")
     try:
-        return json.loads(payload)
+        value = json.loads(payload)
+        if isinstance(value, Mapping) and (
+            (opening.group(1) == PROJECTION_FENCE)
+            != (value.get("schema_version") == PROJECTION_SCHEMA_VERSION)
+        ):
+            raise ValueError("truth_contract_fence_version_mismatch")
+        return value
     except json.JSONDecodeError as exc:
         raise ValueError("truth_contract_invalid_json") from exc
 

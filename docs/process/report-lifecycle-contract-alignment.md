@@ -158,6 +158,24 @@ Dabei gilt:
 - Validator und Inventory erfassen derzeit nur direkte Markdown-Dateien unter
   `docs/reports/`; rekursive Archivpfade bleiben Folgearbeit.
 
+### Provenienz der generierten Übersichten
+
+Die beiden Report-Lifecycle-Übersichten sind deterministische Projektionen,
+keine historischen Prüfberichte. Ihr Truth-Vertrag v2 bindet die sortierte
+Liste der Quellpfade und SHA-256-Digests an einen Snapshot-Digest. Strict
+validiert die vollständige Quellmenge, die aktuellen Bytes und bei frischer
+Coverage die unveränderten getrackten HEAD-Bytes. Der Generator-Check prüft
+weiterhin die vollständige abgeleitete Ausgabe bytegenau. CI bindet die
+Prüfung an den tatsächlich ausgecheckten Commit; die eingecheckte Projektion
+behauptet weder dessen historische Identität noch eine Erzeugungszeit.
+
+Ein Squash mit unveränderten Quellbytes benötigt keine nachträgliche
+Provenienzkorrektur. Änderungen der Eingaben müssen die Projektionen im
+normalen PR aktualisieren. Es gibt keinen direkten Main-Push des Docs Guard.
+Historische Truth-Verträge v1 bleiben unverändert an echte Commit-Objekte,
+Ahnenbeziehung, Zeitstempel und Quellbytes gebunden; v2 ist nicht als Ersatz
+für historische Nachweise zulässig.
+
 ## Legacy ohne Ersatz
 
 Archivierte Legacy-Reports dürfen ohne künstlichen `superseded_by`-Pfad
