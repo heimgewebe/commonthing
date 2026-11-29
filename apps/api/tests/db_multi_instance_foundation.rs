@@ -72,9 +72,11 @@ async fn migrate(pool: &PgPool) {
 }
 
 async fn reset(pool: &PgPool) {
+    // Never reuse outbox IDs while the proof's JetStream can still contain
+    // messages from a previous fixture. Delayed receipts refer to these IDs.
     sqlx::query(
         "TRUNCATE domain_event_consumptions, domain_outbox, auth_rate_limit_counters, \
-         auth_ephemeral_state, domain_edges, domain_nodes, domain_accounts RESTART IDENTITY CASCADE",
+         auth_ephemeral_state, domain_edges, domain_nodes, domain_accounts CONTINUE IDENTITY CASCADE",
     )
     .execute(pool)
     .await
@@ -670,19 +672,45 @@ async fn two_instances_and_restart_share_truth_and_event_receipts() -> Result<()
     assert!(outbox::record_consumed_once(&pool, "test-consumer", 9_000_001).await?);
     assert!(!outbox::record_consumed_once(&pool, "test-consumer", 9_000_001).await?);
 
+    // Do not truncate/reseed the database while the two relay and receipt
+    // workers are still running. This test owns its Tokio runtime; leaving it
+    // stops the background workers before the next serialized test.
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL"]
+#[serial]
+async fn bounded_event_chain_health_detects_missing_receipts() -> Result<()> {
+    let pool = PgPool::connect(&database_url()).await?;
+    migrate(&pool).await;
+
+    // No JetStream workers in this test: only the explicit fixture may add a
+    // receipt. Keep the outbox sequence monotonic even across fixture resets.
     // Readiness is current-health, not an all-history integrity scan. A retry
     // scheduled into the future is not actionable yet; an old missing receipt
     // has aged out of the bounded health window; a recent missing receipt is
     // detected until its durable ledger entry exists.
     reset(&pool).await;
-    sqlx::query(
+    let previous_event_id = seed_outbox_event(&pool, 0).await?;
+    reset(&pool).await;
+    let receipt_consumer = "weltgewebe-api-domain-receipts-v1";
+    // Simulate an old JetStream delivery that arrives after fixture reset.
+    // Its receipt must not attach to any new event.
+    assert!(outbox::record_consumed_once(&pool, receipt_consumer, previous_event_id).await?);
+    let scheduled_id: i64 = sqlx::query_scalar(
         "INSERT INTO domain_outbox \
          (aggregate_type, aggregate_id, event_type, payload, created_at, available_at) \
          VALUES ('node', 'scheduled-retry', 'domain.node.updated', '{}'::jsonb, \
-                 NOW() - INTERVAL '20 minutes', NOW() + INTERVAL '5 minutes')",
+                 NOW() - INTERVAL '20 minutes', NOW() + INTERVAL '5 minutes') \
+         RETURNING id",
     )
-    .execute(&pool)
+    .fetch_one(&pool)
     .await?;
+    assert!(
+        scheduled_id > previous_event_id,
+        "fixture reset must not reuse outbox IDs"
+    );
     let scheduled = outbox::load_event_chain_db_snapshot(&pool, 60, 600).await?;
     assert!(!scheduled.actionable_pending);
 
@@ -706,17 +734,22 @@ async fn two_instances_and_restart_share_truth_and_event_receipts() -> Result<()
     )
     .fetch_one(&pool)
     .await?;
+    let receipt_exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM domain_event_consumptions \
+         WHERE consumer_name = $1 AND event_id = $2)",
+    )
+    .bind(receipt_consumer)
+    .bind(recent_missing_id)
+    .fetch_one(&pool)
+    .await?;
+    assert!(
+        !receipt_exists,
+        "recent fixture must start without a receipt"
+    );
     let recent_missing = outbox::load_event_chain_db_snapshot(&pool, 60, 600).await?;
     assert!(recent_missing.receipt_probe_missing);
     assert!(recent_missing.receipt_probe_age_seconds >= 60);
-    assert!(
-        outbox::record_consumed_once(
-            &pool,
-            "weltgewebe-api-domain-receipts-v1",
-            recent_missing_id,
-        )
-        .await?
-    );
+    assert!(outbox::record_consumed_once(&pool, receipt_consumer, recent_missing_id).await?);
     let recovered = outbox::load_event_chain_db_snapshot(&pool, 60, 600).await?;
     assert!(!recovered.receipt_probe_missing);
 
