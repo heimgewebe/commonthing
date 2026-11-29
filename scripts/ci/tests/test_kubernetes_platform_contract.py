@@ -919,7 +919,7 @@ class KubernetesPlatformContractTests(unittest.TestCase):
         self.assertEqual(result["repository_binding"], "heimgewebe/commonthing")
         self.assertEqual(result["image_count"], 25)
         self.assertTrue(result["retention"]["unbounded_growth_prevented"])
-        self.assertEqual(result["retention"]["observed_package_versions"], 204)
+        self.assertEqual(result["retention"]["observed_package_versions"], 211)
         self.assertEqual(result["retention"]["package_version_hard_limit"], 512)
         self.assertEqual(result["retention"]["orphan_grace_days"], 14)
 
@@ -1979,6 +1979,24 @@ class KubernetesPlatformContractTests(unittest.TestCase):
             locked["generation"]["seed_sha256"],
         )
 
+    def test_pending_seed_allows_pinned_version_change_without_activating_it(self) -> None:
+        def update_node(seed):
+            seed["images"]["build_node"]["canonical"] = (
+                "docker.io/library/node:24.22.3-alpine@sha256:" + "1" * 64
+            )
+
+        locked = self._validate_pending_oci_seed(mutate_seed=update_node)
+        current = json.loads(
+            (ROOT / "platform/oci-proof-mirror.lock.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        self.assertEqual(locked["images"], current["images"])
+        self.assertNotEqual(
+            locked["generation"]["pending_seed_sha256"],
+            locked["generation"]["seed_sha256"],
+        )
+
     def test_oci_mirror_pending_seed_parses_the_same_verified_bytes(self) -> None:
         """An on-disk swap after the HEAD check cannot replace policy input."""
         untrusted = json.loads(
@@ -2037,6 +2055,22 @@ class KubernetesPlatformContractTests(unittest.TestCase):
                 "different registry",
                 lambda seed: seed["images"]["build_debian"].__setitem__(
                     "canonical", "docker.io/library/ubuntu@sha256:" + "0" * 64
+                ),
+                None,
+                self.oci_mirror.IntegrityError,
+            ),
+            (
+                "changed registry with same image",
+                lambda seed: seed["images"]["build_debian"].__setitem__(
+                    "canonical", "example.invalid/library/debian:bookworm-slim@sha256:" + "0" * 64
+                ),
+                None,
+                self.oci_mirror.IntegrityError,
+            ),
+            (
+                "malformed version tag",
+                lambda seed: seed["images"]["build_debian"].__setitem__(
+                    "canonical", "docker.io/library/debian:bookworm:invalid@sha256:" + "0" * 64
                 ),
                 None,
                 self.oci_mirror.IntegrityError,
@@ -2608,8 +2642,29 @@ class KubernetesPlatformContractTests(unittest.TestCase):
         self.assertFalse(any("@sha256:" in line for line in api_from + web_from))
         self.assertIn("FROM rust:1.89.0-bookworm AS builder", api_from)
         self.assertIn("FROM debian:bookworm-slim", api_from)
-        self.assertIn("FROM node:20.19.0-alpine AS builder", web_from)
+        self.assertIn("FROM node:24.22.3-alpine AS builder", web_from)
         self.assertIn("FROM caddy:2.7", web_from)
+
+    def test_node_toolchain_pins_match_attested_build_image(self) -> None:
+        version = (ROOT / ".node-version").read_text(encoding="utf-8").strip()
+        self.assertRegex(version, r"^24\.\d+\.\d+$")
+        for path in (".nvmrc", "apps/web/.nvmrc"):
+            self.assertEqual((ROOT / path).read_text(encoding="utf-8").strip(), version)
+        lock = self.oci_mirror._load_lock()
+        image = lock["images"]["build_node"]
+        pinned = f"node:{version}-alpine@{image['digest']}"
+        self.assertEqual(image["canonical"], f"docker.io/library/{pinned}")
+        self.assertEqual(
+            (ROOT / "apps/web/Dockerfile").read_text(encoding="utf-8").splitlines()[0],
+            f"FROM {pinned} AS builder",
+        )
+        compose = yaml.safe_load(
+            (ROOT / "infra/compose/compose.core.yml").read_text(encoding="utf-8")
+        )
+        self.assertEqual(compose["services"]["web"]["image"], pinned)
+        for path in ("package.json", "apps/web/package.json"):
+            package = json.loads((ROOT / path).read_text(encoding="utf-8"))
+            self.assertEqual(package["engines"]["node"], "^24.0.0")
 
     def test_strict_oci_dockerfile_rejects_comment_only_contract_tokens(self) -> None:
         lock = json.loads(
