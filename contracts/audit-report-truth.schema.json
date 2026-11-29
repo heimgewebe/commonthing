@@ -37,7 +37,79 @@
                 ]
               }
             }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "schema_version": {
+            "const": 1
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "source_revision",
+          "generated_at"
+        ],
+        "not": {
+          "required": [
+            "source_snapshot_sha256"
+          ]
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "schema_version": {
+            "const": 2
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "source_snapshot_sha256"
+        ],
+        "not": {
+          "anyOf": [
+            {
+              "required": [
+                "source_revision"
+              ]
+            },
+            {
+              "required": [
+                "generated_at"
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "schema_version": {
+            "const": 1
           },
+          "status": {
+            "enum": [
+              "pass",
+              "healthy",
+              "no_material_drift"
+            ]
+          }
+        },
+        "required": [
+          "schema_version",
+          "status"
+        ]
+      },
+      "then": {
+        "properties": {
           "source_revision": {
             "pattern": "^(?!0{40}$)[0-9a-f]{40}$",
             "type": "string"
@@ -51,7 +123,7 @@
     }
   ],
   "additionalProperties": false,
-  "description": "Versioned fail-closed truth metadata for generated audit reports.",
+  "description": "Versioned fail-closed truth metadata: v1 historical commit proof; v2 deterministic current source projection.",
   "properties": {
     "coverage": {
       "additionalProperties": false,
@@ -125,7 +197,11 @@
       "type": "array"
     },
     "schema_version": {
-      "const": 1
+      "enum": [
+        1,
+        2
+      ],
+      "type": "integer"
     },
     "source_revision": {
       "oneOf": [
@@ -172,14 +248,16 @@
         "not_decision_relevant",
         "deprecated"
       ]
+    },
+    "source_snapshot_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
     }
   },
   "required": [
     "schema_version",
     "status",
     "coverage",
-    "source_revision",
-    "generated_at",
     "sources",
     "limitations",
     "does_not_establish"

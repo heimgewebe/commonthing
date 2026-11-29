@@ -842,7 +842,7 @@ prune_releases
     def test_reconciler_build_cannot_write_release_or_source(self) -> None:
         script = self.read("scripts/ops/reconcile-production-main-vps.sh")
         self.assertIn(
-            "docker.io/library/node@sha256:8898f8ed3c0126667837b678979b4ed83306c856a1227c8bf5f5f77740c25cd6",
+            "docker.io/library/node@sha256:49f7adaf9f1574bc45c20ea317139b39a59d7e758d0e93745e112fd85cb42623",
             script,
         )
         for expected in (
@@ -856,6 +856,7 @@ prune_releases
             "--tmpfs /workspace:rw,exec,nosuid,nodev,size=3g,mode=1777",
             "dst=/source.tar,readonly",
             'GIT_COMMIT_SHA="$target_commit"',
+            'actual_node="$(node --version)" && echo "production_node_version=$actual_node" && test "$actual_node" = v24.22.3 && /usr/bin/tar',
         ):
             self.assertIn(expected, script)
         for forbidden in (
@@ -1786,12 +1787,21 @@ prune_releases
         convergence_upload = workflow.index(
             "- name: Upload Schaubild release convergence receipt", live_readback
         )
-        enforcement = workflow.index(
-            "- name: Enforce Schaubild release convergence", convergence_upload
+        classify = workflow.index(
+            "- name: Classify production live state", convergence_upload
         )
         self.assertLess(convergence, live_readback)
         self.assertLess(live_readback, convergence_upload)
-        self.assertLess(convergence_upload, enforcement)
+        self.assertLess(convergence_upload, classify)
+        # The classifier is the single judge of app state and Schaubild
+        # convergence; no second all-or-nothing gate may fail the app job.
+        self.assertNotIn("Enforce Schaubild release convergence", workflow)
+        self.assertNotIn('payload.get("state") != "current"', workflow)
+        self.assertIn("--schaubild-receipt schaubild-release-convergence.json", workflow[classify:])
+        self.assertIn("--schaubild-pending-grace-seconds 21600", workflow[classify:])
+        self.assertIn("--main-ci-grace-seconds 3600", workflow[classify:])
+        self.assertIn("GITHUB_TOKEN: " + chr(36) + "{{ github.token }}", workflow[classify:])
+        self.assertIn("actions: read", workflow[workflow.index("  verify-live-commit:"):classify])
         convergence_slice = workflow[convergence:live_readback]
         self.assertIn("continue-on-error: true", convergence_slice)
         self.assertIn('"state": "invalid"', convergence_slice)
@@ -1802,7 +1812,6 @@ prune_releases
         self.assertIn("GITHUB_TOKEN: " + chr(36) + "{{ github.token }}", convergence_slice)
         self.assertIn("Authorization: Bearer $GITHUB_TOKEN", convergence_slice)
         self.assertIn("--header 'Accept: application/vnd.github+json'", convergence_slice)
-        self.assertIn('payload.get("state") != "current"', workflow[enforcement:])
 
 
 if __name__ == "__main__":

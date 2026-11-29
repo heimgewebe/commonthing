@@ -2,22 +2,26 @@
 from __future__ import annotations
 
 import hashlib
+import copy
 from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import yaml
 
 from scripts.docmeta.report_lifecycle_requirements import (
     build_truth_contract,
+    extract_truth_contract_markdown,
+    source_snapshot_sha256,
+    truth_contract_markdown,
     source_revision_metadata,
     validate_truth_contract,
 )
 
 ROOT = Path(__file__).resolve().parents[3]
 WORKFLOW_PATH = ROOT / ".github" / "workflows" / "docs-guard.yml"
-MAIN_PUSH_CONDITION = "github.event_name == 'push' && github.ref == 'refs/heads/main'"
 
 
 def _git(root: Path, *args: str) -> str:
@@ -111,49 +115,146 @@ class TestReportLifecycleSquashProvenance(unittest.TestCase):
                 validate_truth_contract(rebound_contract, root=shallow),
             )
 
-    def test_docs_guard_rebinds_before_validation_and_publishes_only_after_green(self) -> None:
+    def test_generated_projection_survives_squash_without_feature_objects(self) -> None:
+        from scripts.docmeta.generate_report_lifecycle import generate as generate_overview
+        from scripts.docmeta.generate_report_lifecycle_inventory import InventoryConfig, generate
+        from scripts.docmeta.validate_report_lifecycle import validate_truth_report
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir) / "repo"
+            root.mkdir()
+            _git(root, "init", "-q")
+            _git(root, "config", "user.name", "Test")
+            _git(root, "config", "user.email", "test@example.invalid")
+            manifest = root / ".wgx" / "generated-artifacts.yml"
+            manifest.parent.mkdir()
+            manifest.write_text('{ "schema_version": 2, "artifacts": [] }\n')
+            source = root / "docs" / "reports" / "source.md"
+            source.parent.mkdir(parents=True)
+            source.write_text("---\ndoc_type: reference\nstatus: active\n---\nsource v1\n")
+            (source.parent / "another.md").write_text("---\ndoc_type: reference\nstatus: active\n---\nanother source\n")
+            _git(root, "add", ".")
+            _git(root, "commit", "-q", "-m", "base source")
+            _git(root, "branch", "-M", "main")
+            _git(root, "switch", "-q", "-c", "feature")
+            source.write_text("---\ndoc_type: reference\nstatus: active\n---\nsource v2\n")
+            _git(root, "add", ".")
+            _git(root, "commit", "-q", "-m", "feature source")
+            source_commit = _git(root, "rev-parse", "HEAD")
+
+            def generate_both(repo):
+                overview = generate_overview(repo)
+                # Registry validation is covered separately against the real repository.
+                with patch(
+                    "scripts.docmeta.generate_report_lifecycle_inventory.collect_control_surfaces",
+                    return_value=[],
+                ):
+                    inventory = generate(InventoryConfig(
+                        repo_root=repo,
+                        reports_dir=repo / "docs" / "reports",
+                        output_path=repo / "docs" / "_generated" / "report-lifecycle-inventory.md",
+                        primary_search_paths=(repo / "docs",),
+                        derived_search_paths=(repo / "docs" / "_generated",),
+                    ))
+                return [overview, inventory]
+
+            generate_both(root)
+            files = generate_both(root)
+            expected = [file.read_bytes() for file in files]
+            _git(root, "add", "docs/_generated")
+            _git(root, "commit", "-q", "-m", "generate projections")
+            _git(root, "switch", "-q", "main")
+            _git(root, "merge", "--squash", "feature")
+            _git(root, "commit", "-q", "-m", "squash feature")
+            self.assertNotEqual(source_commit, _git(root, "rev-parse", "HEAD"))
+            # A fresh main-only checkout cannot use the feature's source commit.
+            checkout = Path(temp_dir) / "main-only"
+            _git(root, "clone", "-q", "--no-local", "--single-branch", "--branch", "main",
+                 root.resolve().as_uri(), str(checkout))
+            self.assertNotEqual(subprocess.run(
+                ["git", "cat-file", "-e", source_commit + "^{commit}"],
+                cwd=checkout, capture_output=True, check=False,
+            ).returncode, 0)
+            output_paths = [checkout / file.relative_to(root) for file in files]
+            for file in output_paths:
+                self.assertEqual(validate_truth_report(file, checkout), ())
+            self.assertEqual([file.read_bytes() for file in generate_both(checkout)], expected)
+            self.assertEqual(_git(checkout, "status", "--porcelain"), "")
+
+            for file in output_paths:
+                original = file.read_text()
+                contract = extract_truth_contract_markdown(original)
+                self.assertEqual(contract["schema_version"], 2)
+                self.assertIn(contract["status"], ("pass", "no_material_drift"))
+                self.assertTrue(contract["coverage"]["fresh"])
+                self.assertNotIn("source_revision", contract)
+                self.assertNotIn("generated_at", contract)
+                self.assertIn("invalid_schema_version", validate_truth_contract(contract))
+                self.assertIn(
+                    "projection_cannot_establish_expected_revision",
+                    validate_truth_contract(
+                        contract, allow_projection=True, expected_revision=source_commit,
+                    ),
+                )
+                with self.assertRaisesRegex(ValueError, "truth_contract_fence_version_mismatch"):
+                    extract_truth_contract_markdown(
+                        truth_contract_markdown(contract).replace("audit-report-truth.v2", "audit-report-truth.v1")
+                    )
+
+                changed = {**contract, "source_snapshot_sha256": "0" * 64}
+                file.write_text(truth_contract_markdown(changed))
+                self.assertIn("source_snapshot_mismatch", validate_truth_report(file, checkout))
+
+                # Even a consistently rehashed manifest cannot omit a report.
+                changed = copy.deepcopy(contract)
+                changed["sources"] = [
+                    entry for entry in changed["sources"]
+                    if entry["path"] != "docs/reports/another.md"
+                ]
+                changed["source_snapshot_sha256"] = source_snapshot_sha256(changed["sources"])
+                file.write_text(truth_contract_markdown(changed))
+                self.assertIn("projection_source_set_mismatch", validate_truth_report(file, checkout))
+                file.write_text(original)
+
+            # A new report invalidates the previously complete source set.
+            added = checkout / "docs" / "reports" / "added.md"
+            added.write_text("untracked report")
+            for file in output_paths:
+                self.assertIn("projection_source_set_mismatch", validate_truth_report(file, checkout))
+            added.unlink()
+
+            # Even a forged matching worktree digest cannot establish fresh HEAD bytes.
+            changed_source = checkout / source.relative_to(root)
+            changed_source.write_text("different bytes")
+            for file in output_paths:
+                self.assertTrue(validate_truth_report(file, checkout))
+                changed = extract_truth_contract_markdown(file.read_text())
+                for entry in changed["sources"]:
+                    if entry["path"] == source.relative_to(root).as_posix():
+                        entry["sha256"] = hashlib.sha256(changed_source.read_bytes()).hexdigest()
+                changed["source_snapshot_sha256"] = source_snapshot_sha256(changed["sources"])
+                file.write_text(truth_contract_markdown(changed))
+                self.assertIn("projection_sources_not_fresh", validate_truth_report(file, checkout))
+
+            # Regeneration itself cannot claim a positive proof on dirty sources.
+            for file in generate_both(checkout):
+                dirty = extract_truth_contract_markdown(file.read_text())
+                self.assertFalse(dirty["coverage"]["fresh"])
+                self.assertNotIn(dirty["status"], ("pass", "healthy", "no_material_drift"))
+
+    def test_docs_guard_validates_committed_projections_without_direct_main_push(self) -> None:
         workflow = yaml.safe_load(WORKFLOW_PATH.read_text(encoding="utf-8"))
         jobs = workflow["jobs"]
-
         blocking = jobs["blocking-doc-validations"]
-        blocking_steps = blocking["steps"]
-        names = [step.get("name", "") for step in blocking_steps]
-        rebind_index = names.index("Rebind report lifecycle provenance for main validation")
-        strict_index = names.index("Report lifecycle global strict")
-        self.assertLess(rebind_index, strict_index)
-
-        rebind = blocking_steps[rebind_index]
-        self.assertEqual(rebind["if"], MAIN_PUSH_CONDITION)
-        rebind_run = rebind["run"]
-        self.assertIn("scripts.docmeta.generate_report_lifecycle\n", rebind_run)
-        self.assertIn("scripts.docmeta.generate_report_lifecycle_inventory", rebind_run)
-
-        reconcile = jobs["reconcile-report-lifecycle-provenance"]
-        self.assertEqual(reconcile["if"], MAIN_PUSH_CONDITION)
-        self.assertEqual(reconcile["needs"], "blocking-doc-validations")
-        self.assertEqual(reconcile["permissions"], {"contents": "write"})
-
-        checkout = reconcile["steps"][0]
-        self.assertTrue(checkout["uses"].startswith("actions/checkout@"))
-        self.assertEqual(checkout["with"]["fetch-depth"], 0)
-
-        reconcile_steps = {step.get("name", ""): step for step in reconcile["steps"]}
-        verify_run = reconcile_steps["Verify regenerated report lifecycle provenance"]["run"]
-        self.assertIn("scripts.docmeta.validate_report_lifecycle --mode strict", verify_run)
-        self.assertIn("scripts.docmeta.generate_report_lifecycle --check", verify_run)
-        self.assertIn("scripts.docmeta.generate_report_lifecycle_inventory --check", verify_run)
-
-        publish_run = reconcile_steps["Publish exact report lifecycle provenance refresh"]["run"]
-        self.assertIn("git fetch --no-tags origin main", publish_run)
-        self.assertIn('refs/remotes/origin/main)\" != \"${TARGET_SHA}', publish_run)
-        self.assertIn("unexpected tracked changes outside report lifecycle outputs", publish_run)
-        self.assertIn('git push origin "HEAD:refs/heads/main"', publish_run)
-        self.assertNotIn("--force", publish_run)
-
-        diagnostics = jobs["generated-diagnostics"]
-        diagnostics_checkout = diagnostics["steps"][0]
-        self.assertTrue(diagnostics_checkout["uses"].startswith("actions/checkout@"))
-        self.assertEqual(diagnostics_checkout["with"]["fetch-depth"], 0)
+        names = [step.get("name", "") for step in blocking["steps"]]
+        self.assertIn("Report lifecycle global strict", names)
+        self.assertIn("run-ci-validate", names)
+        self.assertNotIn("Rebind report lifecycle provenance for main validation", names)
+        self.assertNotIn("reconcile-report-lifecycle-provenance", jobs)
+        self.assertEqual(workflow["permissions"], {"contents": "read"})
+        self.assertNotIn('git push origin "HEAD:refs/heads/main"', WORKFLOW_PATH.read_text())
+        self.assertEqual(blocking["steps"][0]["with"]["fetch-depth"], 0)
+        self.assertEqual(jobs["generated-diagnostics"]["steps"][0]["with"]["fetch-depth"], 0)
 
 
 if __name__ == "__main__":

@@ -19,10 +19,10 @@ from scripts.docmeta.generate_report_lifecycle_inventory import (
 )
 from scripts.docmeta.validate_report_lifecycle import _validate_report, _load_frontmatter
 from scripts.docmeta.report_lifecycle_requirements import (
-    build_truth_contract,
+    build_projection_truth_contract,
     missing_required_report_fields,
     source_manifest,
-    source_revision_metadata,
+    projection_sources_fresh,
     string_value,
     truth_contract_markdown,
 )
@@ -285,10 +285,11 @@ def build_overview_truth_contract(
     summary: dict[str, int],
 ) -> dict[str, object]:
     source_paths = [root / record.path for record in records]
-    revision, generated_at, fresh = source_revision_metadata(root, source_paths)
+    sources = source_manifest(root, source_paths)
+    fresh = projection_sources_fresh(root, sources)
     failures = summary["findings_total"]
     status = "pass" if fresh and failures == 0 else ("fail" if failures else "unknown")
-    return build_truth_contract(
+    return build_projection_truth_contract(
         status=status,
         scope="all Markdown files discovered under docs/reports",
         complete=True,
@@ -297,9 +298,7 @@ def build_overview_truth_contract(
         checked_items=summary["files_scanned"],
         total_items=summary["files_scanned"],
         failures=failures,
-        source_revision=revision,
-        generated_at=generated_at,
-        sources=source_manifest(root, source_paths),
+        sources=sources,
         limitations=[
             "The report reflects repository files only and does not execute product runtime checks."
         ],

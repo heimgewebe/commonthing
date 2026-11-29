@@ -18,11 +18,11 @@ from scripts.docmeta.validate_generated_artifacts import (
     validate_manifest,
 )
 from scripts.docmeta.report_lifecycle_requirements import (
-    build_truth_contract,
+    build_projection_truth_contract,
     parse_truth_contract_markdown,
     report_truth_migration_state,
     source_manifest,
-    source_revision_metadata,
+    projection_sources_fresh,
     truth_contract_markdown,
     validate_truth_contract,
 )
@@ -662,12 +662,13 @@ def build_inventory_truth_contract(
 ) -> dict[str, object]:
     surfaces = control_surfaces or []
     source_paths = [root / record.path for record in records]
-    if surfaces:
+    if (root / MANIFEST_REL).is_file():
         source_paths.append(root / MANIFEST_REL)
-    revision, generated_at, fresh = source_revision_metadata(root, source_paths)
+    sources = source_manifest(root, source_paths)
+    fresh = projection_sources_fresh(root, sources)
     failures = sum(1 for record in records if record.frontmatter_parse_warning)
     status = "no_material_drift" if fresh and failures == 0 else ("fail" if failures else "unknown")
-    return build_truth_contract(
+    return build_projection_truth_contract(
         status=status,
         scope="all Markdown files under docs/reports and all generated/curated control surfaces declared in .wgx/generated-artifacts.yml",
         complete=True,
@@ -676,9 +677,7 @@ def build_inventory_truth_contract(
         checked_items=len(records) + len(surfaces),
         total_items=len(records) + len(surfaces),
         failures=failures,
-        source_revision=revision,
-        generated_at=generated_at,
-        sources=source_manifest(root, source_paths),
+        sources=sources,
         limitations=[
             "The inventory evaluates repository metadata, exact path references and declared control contracts, not runtime behaviour."
         ],
