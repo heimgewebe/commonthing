@@ -496,6 +496,23 @@ class RustScannerSignalTest(unittest.TestCase):
             self.assertIn("github.event_name == 'pull_request' ||", condition)
             self.assertNotIn("labels", condition)
 
+    def test_dalek_guard_runs_before_both_scanners(self) -> None:
+        payload, triggers = load_workflow()
+        for path in ("apps/api/build.rs", "scripts/ci/check_dalek_backend.py", "scripts/ci/tests/test_dalek_backend.py"):
+            self.assertIn(path, triggers["pull_request"]["paths"])
+        for job, scanner in (("audit", "Run cargo audit (JSON report)"), ("deny", "Run cargo deny (JSON report)")):
+            steps = payload["jobs"][job]["steps"]
+            names = [step.get("name") for step in steps]
+            guard_index = names.index("Verify Dalek backend mitigation")
+            self.assertLess(guard_index, names.index(scanner))
+            self.assertEqual(steps[guard_index]["run"], "python3 scripts/ci/check_dalek_backend.py")
+            self.assertNotIn("continue-on-error", steps[guard_index])
+        api = (ROOT / ".github/workflows/api.yml").read_text(encoding="utf-8")
+        self.assertIn("run: python3 scripts/ci/check_dalek_backend.py\n      - name: cargo audit", api)
+        justfile = (ROOT / "Justfile").read_text(encoding="utf-8")
+        self.assertEqual(justfile.count("\tcargo deny check"), 2)
+        self.assertEqual(justfile.count("\tpython3 scripts/ci/check_dalek_backend.py\n\tpython3 -m unittest scripts.ci.tests.test_dalek_backend -v\n\tcargo deny check"), 2)
+
     def test_audit_rejects_an_unproved_configured_exception(self) -> None:
         step = job_step("audit", "Run cargo audit (JSON report)")
         with tempfile.TemporaryDirectory() as tmp:
@@ -528,7 +545,7 @@ class CargoAuditExceptionTest(unittest.TestCase):
         text = (ROOT / ".cargo" / "audit.toml").read_text(encoding="utf-8")
         self.assertEqual(
             tomllib.loads(text)["advisories"]["ignore"],
-            ["RUSTSEC-2023-0071", "RUSTSEC-2026-0459"],
+            ["RUSTSEC-2023-0071", "RUSTSEC-2026-0459", "RUSTSEC-2026-0620"],
         )
         self.assertRegex(text, r"(?m)^# review-after: \d{4}-\d{2}-\d{2}$")
 
