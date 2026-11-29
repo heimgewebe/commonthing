@@ -15,6 +15,7 @@ if __package__ in {None, ""}:
 
 from scripts.docmeta.docmeta import parse_frontmatter
 from scripts.docmeta.report_lifecycle_requirements import (
+    PROJECTION_SCHEMA_VERSION,
     extract_truth_contract_markdown,
     missing_required_report_field_rules,
     string_value as _string_value,
@@ -84,7 +85,23 @@ def validate_truth_report(path: Path, root: Path) -> tuple[str, ...]:
         contract = extract_truth_contract(path.read_text(encoding="utf-8"))
     except (OSError, ValueError, json.JSONDecodeError) as exc:
         return (str(exc) or "truth_contract_invalid_json",)
-    return validate_truth_contract(contract, root=root)
+    overview = root / "docs" / "_generated" / "report-lifecycle.md"
+    inventory = root / "docs" / "_generated" / "report-lifecycle-inventory.md"
+    projection = contract.get("schema_version") == PROJECTION_SCHEMA_VERSION
+    allowed = path in (overview, inventory)
+    violations = list(validate_truth_contract(contract, root=root, allow_projection=allowed))
+    if projection and allowed:
+        # The manifest cannot omit a report and still claim exact coverage.
+        expected = {p.relative_to(root).as_posix() for p in _iter_report_paths(root)}
+        if path == inventory and (root / ".wgx/generated-artifacts.yml").is_file():
+            expected.add(".wgx/generated-artifacts.yml")
+        sources = contract.get("sources")
+        if not isinstance(sources, list) or {
+            item.get("path") for item in sources
+            if isinstance(item, dict) and isinstance(item.get("path"), str)
+        } != expected:
+            violations.append("projection_source_set_mismatch")
+    return tuple(violations)
 
 
 def _changed_report_paths(root: Path, changed_from: str, changed_to: str) -> list[Path]:
