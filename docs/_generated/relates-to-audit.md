@@ -14,10 +14,10 @@ Generated automatically. Do not edit.
 
 | Metrik | Wert |
 | --- | --- |
-| Relationen gesamt | 761 |
+| Relationen gesamt | 764 |
 | — depends_on | 34 |
 | — implements | 1 |
-| — relates_to | 704 |
+| — relates_to | 707 |
 | — supersedes | 13 |
 | — verifies | 9 |
 | relates_to Anteil | 93% |
@@ -353,7 +353,14 @@ _Keine Lücken erkannt._
 - `tools/py/cost/model.csv`
 - `tools/py/cost/report.py`
 
-**Cluster 4** (3 Dokumente):
+**Cluster 4** (4 Dokumente):
+
+- `apps/api/build.rs`
+- `deny.toml`
+- `docs/security/dalek-backend-advisory.md`
+- `scripts/ci/check_dalek_backend.py`
+
+**Cluster 5** (3 Dokumente):
 
 - `docs/adr/0042-consume-semantah-contracts.md`
 - `docs/x-repo/peers-learnings.md`

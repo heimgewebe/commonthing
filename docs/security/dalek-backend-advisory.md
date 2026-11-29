@@ -1,3 +1,20 @@
+---
+id: docs.security.dalek-backend-advisory
+title: "RUSTSEC-2026-0620: Dalek backend mitigation"
+doc_type: security
+status: active
+summary: >
+  Documents the temporary stable-Rust build guard for the exact locked Dalek
+  version 4.1.3, the upstream AVX-512 advisory and the removal criteria.
+relations:
+  - type: relates_to
+    target: apps/api/build.rs
+  - type: relates_to
+    target: scripts/ci/check_dalek_backend.py
+  - type: relates_to
+    target: deny.toml
+---
+
 # RUSTSEC-2026-0620: curve25519-dalek AVX-512 backend
 
 The 2026-11-29 advisory identifies incorrect arithmetic in the AVX-512 backend. Version 4.1.3 only includes that implementation under the nightly configuration; stable AVX2 and serial arithmetic are unaffected. See [RUSTSEC-2026-0620](https://rustsec.org/advisories/RUSTSEC-2026-0620) and the [upstream analysis](https://github.com/dalek-cryptography/curve25519-dalek/issues/934).
