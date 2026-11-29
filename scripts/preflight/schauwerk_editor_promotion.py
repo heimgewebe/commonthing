@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 import re
+import subprocess
 import tempfile
 from pathlib import Path
 from typing import Any, Iterator
@@ -244,6 +245,75 @@ def apply_plan(
         return "updated"
 
 
+PUBLIC_WORKFLOW_ENDPOINT = (
+    "repos/heimgewebe/schauwerk/actions/workflows/native-schaubild-image.yml/"
+    "runs?event=workflow_dispatch&status=success&per_page=30"
+)
+COMMAND_OUTPUT_LIMIT = 2 * 1024 * 1024
+
+
+def _command_json(argv: list[str], *, label: str) -> Any:
+    try:
+        completed = subprocess.run(
+            argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            timeout=45, check=True,
+        )
+        if len(completed.stdout) > COMMAND_OUTPUT_LIMIT:
+            raise PromotionError(f"{label} response exceeds output budget")
+        return json.loads(completed.stdout)
+    except (OSError, subprocess.SubprocessError, UnicodeError, json.JSONDecodeError) as exc:
+        # Never publish subprocess stderr or credentials into the plan.
+        raise PromotionError(f"{label} query failed or returned invalid JSON") from exc
+
+
+def public_workflow_runs() -> Any:
+    return _command_json(["gh", "api", PUBLIC_WORKFLOW_ENDPOINT], label="Schauwerk workflow")
+
+
+def inspect_public_image(ref: str, *, source_commit: str) -> dict[str, Any]:
+    result = _command_json(
+        ["skopeo", "--override-os", "linux", "--override-arch", "amd64",
+         "inspect", "--no-creds", "--no-tags", f"docker://{ref}"],
+        label="public OCI image",
+    )
+    if not isinstance(result, dict) or result.get("Name") != IMAGE_REPOSITORY:
+        raise PromotionError("public OCI inspection returned another image repository")
+    digest = result.get("Digest")
+    if not isinstance(digest, str) or DIGEST_RE.fullmatch(digest) is None:
+        raise PromotionError("public OCI inspection returned an invalid digest")
+    if result.get("Os") != "linux" or result.get("Architecture") != "amd64":
+        raise PromotionError("public OCI inspection returned another platform")
+    if "@" in ref and ref != f"{IMAGE_REPOSITORY}@{digest}":
+        raise PromotionError("digest-qualified OCI readback differs from requested digest")
+    try:
+        verify_image_labels(result.get("Labels"), expected_commit=source_commit)
+    except ReleaseContractError as exc:
+        raise PromotionError(str(exc)) from exc
+    return {"digest": digest, "labels": result["Labels"]}
+
+
+def build_public_plan(lock_path: Path) -> dict[str, Any]:
+    workflow = public_workflow_runs()
+    try:
+        accepted = latest_accepted_release(workflow)
+        commit = accepted["source_commit"]
+        tag = inspect_public_image(f"{IMAGE_REPOSITORY}:{commit}", source_commit=commit)
+        digest_ref = f"{IMAGE_REPOSITORY}@{tag['digest']}"
+        immutable = inspect_public_image(digest_ref, source_commit=commit)
+        fresh = public_workflow_runs()
+        if latest_accepted_release(fresh) != accepted:
+            raise PromotionError("accepted Schauwerk release changed during evidence collection")
+    except ConvergenceError as exc:
+        raise PromotionError(str(exc)) from exc
+    return build_plan(
+        lock_path, fresh,
+        {"schema_version": PUBLIC_OCI_EVIDENCE_SCHEMA,
+         "image_repository": IMAGE_REPOSITORY, "source_commit": commit,
+         "digest": tag["digest"], "labels": tag["labels"]},
+        {"image_ref": digest_ref, "labels": immutable["labels"]},
+    )
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     sub = parser.add_subparsers(dest="command", required=True)
@@ -257,15 +327,29 @@ def main() -> int:
     plan.add_argument("--image-identity", required=True, type=Path)
     plan.add_argument("--output", required=True, type=Path)
 
+    public = sub.add_parser("plan-public")
+    public.add_argument("--lock", required=True, type=Path)
+    public.add_argument("--output", required=True, type=Path)
+
     apply = sub.add_parser("apply")
     apply.add_argument("--lock", required=True, type=Path)
     apply.add_argument("--plan", required=True, type=Path)
     apply.add_argument("--workflow-runs", required=True, type=Path)
     apply.add_argument("--expected-plan-sha256", required=True)
 
+    apply_public = sub.add_parser("apply-public")
+    apply_public.add_argument("--lock", required=True, type=Path)
+    apply_public.add_argument("--plan", required=True, type=Path)
+    apply_public.add_argument("--expected-plan-sha256", required=True)
+
     args = parser.parse_args()
     try:
-        if args.command == "plan":
+        if args.command == "plan-public":
+            result = build_public_plan(args.lock)
+            with args.output.open("xb") as handle:
+                handle.write(_canonical_json(result) + b"\n")
+            print(json.dumps(result, sort_keys=True, separators=(",", ":")))
+        elif args.command == "plan":
             result = build_plan(
                 args.lock,
                 _load_json(args.workflow_runs, label="Schauwerk workflow"),
@@ -281,7 +365,8 @@ def main() -> int:
             result = apply_plan(
                 args.lock,
                 _load_json(args.plan, label="promotion plan"),
-                _load_json(args.workflow_runs, label="Schauwerk workflow"),
+                (public_workflow_runs() if args.command == "apply-public" else
+                 _load_json(args.workflow_runs, label="Schauwerk workflow")),
                 expected_plan_sha256=args.expected_plan_sha256,
             )
             print(f"schauwerk_promotion={result}")
