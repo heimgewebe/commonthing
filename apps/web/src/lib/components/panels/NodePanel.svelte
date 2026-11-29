@@ -2,7 +2,7 @@
   import { parseOptionalNodeLocation } from "$lib/api/nodeLocation";
   import { createEventDispatcher, onDestroy, tick } from "svelte";
   import { invalidate } from "$app/navigation";
-  import { selection } from "$lib/stores/uiView";
+  import { leaveToNavigation, selection } from "$lib/stores/uiView";
   import { authStore } from "$lib/auth/store";
   import { ApiRequestError, replaceNode } from "$lib/api/domainWrites";
   import {
@@ -325,8 +325,11 @@
       const { deleteNode } = await import("$lib/api/nodeDelete");
       const receipt = await deleteNode(id, revision);
       if (!mutationIsCurrent(id, generation)) {
-        // The map's deletion event closes the current panel. Refresh canonical
-        // data instead when the originating panel is no longer current.
+        // A successful removal is authoritative for the node, even if its
+        // original form generation is stale. Never close an unrelated panel.
+        if ($selection?.type === "node" && $selection.id === id) {
+          leaveToNavigation();
+        }
         await invalidate("weltgewebe:domain-data");
         return;
       }

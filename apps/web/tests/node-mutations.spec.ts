@@ -771,6 +771,7 @@ test("verspätetes Speichern überschreibt keinen inzwischen ausgewählten Knote
 
 for (const scenario of [
   { name: "erfolgreich nach A → B", conflict: false, returnToA: false },
+  { name: "erfolgreich nach A → B → A", conflict: false, returnToA: true },
   { name: "412 nach A → B", conflict: true, returnToA: false },
   { name: "412 nach A → B → A", conflict: true, returnToA: true },
 ]) {
@@ -904,6 +905,10 @@ for (const scenario of [
         await expect(firstMarker).toHaveCount(0);
       }
       await expect(secondMarker).toHaveCount(1);
+      if (!scenario.conflict && scenario.returnToA) {
+        await expect(panel).toHaveCount(0);
+        return;
+      }
       await expect(panel).toBeVisible();
       await expect(panel.locator("h3")).toHaveText(selectedTitle);
       await expect(panel.getByLabel("Titel")).toHaveValue(
