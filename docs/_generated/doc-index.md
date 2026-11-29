@@ -99,6 +99,7 @@ Generated automatically. Do not edit.
 | docs.runbook | Runbook | runbook | active | docs/runbook.md |
 | docs.runbook.observability | Observability Runbook | runbook | active | docs/runbook.observability.md |
 | docs.security.agent-write-scope-baseline | Agent Write Scope Baseline | security | active | docs/security/agent-write-scope-baseline.md |
+| docs.security.dalek-backend-advisory | RUSTSEC-2026-0620: Dalek backend mitigation | security | active | docs/security/dalek-backend-advisory.md |
 | docs.specs.federation-core | Föderationskern — normative Fachinvarianten | specification | canonical | docs/specs/federation-core.md |
 | docs.specs.federation-wire-v1 | Föderations-Drahtvertrag v1 | specification | canonical | docs/specs/federation-wire-v1.md |
 | docs.techstack | Techstack | architecture | active | docs/techstack.md |

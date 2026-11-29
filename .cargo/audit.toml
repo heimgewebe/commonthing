@@ -1,6 +1,7 @@
 # cargo-audit reads Cargo.lock without feature resolution, so it reports crates
-# that are locked but never compiled. Every exception here must name the proof
-# that it is not in the build graph; security.yml re-checks it before each audit.
+# that are locked but never compiled, and version advisories independent of the
+# actual backend. Every exception here must name its build-graph or backend
+# proof; security.yml re-checks it before each audit.
 #
 # review-after: 2027-01-04
 
@@ -16,4 +17,8 @@ ignore = [
   # with PostgreSQL only. The security workflow must prove absence from the
   # active build graph on every run; remove this exception if that changes.
   "RUSTSEC-2026-0459",
+  # RUSTSEC-2026-0620: exact curve25519-dalek 4.1.3 AVX-512 implementation
+  # only compiles with nightly; stable-only API build guard plus the mandatory
+  # scripts/ci/check_dalek_backend.py establish the upstream workaround.
+  "RUSTSEC-2026-0620",
 ]

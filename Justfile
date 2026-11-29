@@ -50,6 +50,8 @@ ci:
 	@echo "==> Root: readiness deadline contract"
 	uv run --project tools/py --locked python -m unittest scripts.ci.tests.test_readiness_deadline_contract -v
 	@echo "==> Root: dependency check"
+	python3 scripts/ci/check_dalek_backend.py
+	python3 -m unittest scripts.ci.tests.test_dalek_backend -v
 	cargo deny check
 
 # ---------- Rust ----------
@@ -74,6 +76,8 @@ check:     # quick hygiene check (no writes)
 	just contracts-domain-check
 	just contracts-search-check
 	just agent-contract-check
+	python3 scripts/ci/check_dalek_backend.py
+	python3 -m unittest scripts.ci.tests.test_dalek_backend -v
 	cargo deny check
 
 # Validate the canonical repository agent contract (strict JSON + projection parity).

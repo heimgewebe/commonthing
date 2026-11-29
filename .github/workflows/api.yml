@@ -858,5 +858,7 @@ jobs:
           toolchain: ${{ steps.rust-version.outputs.rust_version }}
       - name: Install cargo-audit
         run: cargo install cargo-audit --force --locked
+      - name: Verify Dalek backend mitigation
+        run: python3 scripts/ci/check_dalek_backend.py
       - name: cargo audit
         run: cargo audit
