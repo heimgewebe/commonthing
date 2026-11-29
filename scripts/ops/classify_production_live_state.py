@@ -265,7 +265,7 @@ def classify(
     *,
     expected_commit: str,
     main_commit: str,
-    now: float,
+    now: Callable[[], float],
     pending_grace_seconds: int,
     is_ancestor: Callable[[str, str], bool | None],
     rollout_start: Callable[[str, str], int | None],
@@ -350,14 +350,17 @@ def classify(
             return result(
                 "stale", live, f"rollout start after {live} is unknown; treating lag as stale"
             )
-        age = int(now) - owed_since
+        ci = main_ci(target)
+        # Sample only after the provider response: CI may have completed
+        # while the request was in flight. All age bounds share this sample.
+        observed_at = int(now())
+        age = observed_at - owed_since
         if age < 0:
             # A future timestamp (clock skew, imported commit) must not extend
             # the grace period indefinitely.
             return result(
                 "stale", live, f"the first commit after {live} is dated {-age}s in the future"
             )
-        ci = main_ci(target)
 
         def rollout(state: str, stage: str, reason: str, cause: str = "") -> Classification:
             return replace(
@@ -383,11 +386,11 @@ def classify(
                            f"main CI still waiting after {age}s without a rollout",
                            "main-ci-wait-overdue")
         if (ci.state != "ready" or type(ci.ready_at) is not int
-                or not owed_since <= ci.ready_at <= int(now)):
+                or not owed_since <= ci.ready_at <= observed_at):
             return rollout("monitor_failure", "ci_unavailable",
                            f"invalid exact main CI readiness timestamp for {target}",
                            "main-ci-readiness-invalid")
-        ready_age = int(now) - ci.ready_at
+        ready_age = observed_at - ci.ready_at
         # A later successful run can start the deploy clock, but cannot
         # postpone an already excessive oldest-debt age without bound.
         if (ready_age < pending_grace_seconds
@@ -609,7 +612,7 @@ def main(argv: list[str] | None = None) -> int:
         load_receipt(args.receipt),
         expected_commit=args.expected_commit,
         main_commit=args.main_commit,
-        now=time.time(),
+        now=time.time,
         pending_grace_seconds=args.pending_grace_seconds,
         is_ancestor=lambda a, d: git_is_ancestor(args.repo, a, d),
         rollout_start=lambda live, target: git_rollout_start(args.repo, live, target),

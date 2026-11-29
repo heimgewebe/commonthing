@@ -81,7 +81,7 @@ def classify(data: dict | None, expected: str, main: str = C, age: int = 5000):
         data,
         expected_commit=expected,
         main_commit=main,
-        now=10_000,
+        now=lambda: 10_000,
         pending_grace_seconds=1200,
         is_ancestor=ancestor,
         rollout_start=lambda _live, _target: 10_000 - age,
@@ -256,7 +256,7 @@ class ClassifyProductionLiveStateTest(unittest.TestCase):
             receipt(A),
             expected_commit=C,
             main_commit=C,
-            now=10_000,
+            now=lambda: 10_000,
             pending_grace_seconds=1200,
             is_ancestor=ancestor,
             rollout_start=first_after,
@@ -271,7 +271,7 @@ class ClassifyProductionLiveStateTest(unittest.TestCase):
         def classify_ci(ci, *, age=1363, expected=C, main=C):
             return CLASSIFY.classify(
                 receipt(A), expected_commit=expected, main_commit=main,
-                now=10_000, pending_grace_seconds=1200, is_ancestor=ancestor,
+                now=lambda: 10_000, pending_grace_seconds=1200, is_ancestor=ancestor,
                 rollout_start=lambda live, target: 10_000 - age,
                 main_ci=lambda target: ci,
             )
@@ -305,6 +305,42 @@ class ClassifyProductionLiveStateTest(unittest.TestCase):
                 self.assertTrue(observed.alert)
         # Even an older workflow run observes the actual current main target.
         self.assertEqual(classify_ci(fresh, expected=B).ci_target_commit, C)
+
+    def test_ci_clock_is_sampled_after_observation(self) -> None:
+        # A run can finish while the provider request is in flight.
+        for ci, owed_since, expected_stage in (
+            (CLASSIFY.MainCIObservation(C, "ready", 42, 10_001),
+             9_000, "deploy_pending"),
+            (CLASSIFY.MainCIObservation(C, "ready", 42, 10_003),
+             9_000, "ci_unavailable"),
+            (CLASSIFY.MainCIObservation(C, "waiting", 42, detail="in_progress"),
+             6_401, "ci_wait_overdue"),
+        ):
+            with self.subTest(stage=expected_stage), tempfile.TemporaryDirectory() as tmp:
+                clock = [10_000]
+
+                def observe(target):
+                    self.assertEqual(target, C)
+                    clock[0] = 10_002
+                    return ci
+
+                receipt_path = Path(tmp) / "receipt.json"
+                receipt_path.write_text(json.dumps(receipt(A)))
+                output = Path(tmp) / "state.json"
+                with (
+                    patch.object(CLASSIFY.time, "time", side_effect=lambda: clock[0]),
+                    patch.object(CLASSIFY, "observe_main_ci", side_effect=observe),
+                    patch.object(CLASSIFY, "git_is_ancestor",
+                                 side_effect=lambda repo, a, d: ancestor(a, d)),
+                    patch.object(CLASSIFY, "git_rollout_start", return_value=owed_since),
+                ):
+                    code = CLASSIFY.main([
+                        "--receipt", str(receipt_path), "--expected-commit", C,
+                        "--main-commit", C, "--repo", tmp, "--output", str(output),
+                    ])
+                payload = json.loads(output.read_text())
+                self.assertEqual(payload["rollout_stage"], expected_stage, payload)
+                self.assertEqual(code, int(expected_stage != "deploy_pending"))
 
     def test_exact_ci_observation_uses_latest_push_attempt_only(self) -> None:
         run = {
@@ -384,7 +420,7 @@ class ClassifyProductionLiveStateTest(unittest.TestCase):
             receipt(B),
             expected_commit=C,
             main_commit=C,
-            now=10_000,
+            now=lambda: 10_000,
             pending_grace_seconds=1200,
             is_ancestor=ancestor,
             rollout_start=lambda _live, _target: None,
