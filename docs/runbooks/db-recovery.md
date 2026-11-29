@@ -823,7 +823,10 @@ ein frisch geschriebener Receipt für einen alten Dump genügt nicht.
 Ein leerer Exit-Zeitstempel nach Neustart eines Systemd-Managers ist kein
 Erfolgsbeleg. Beim Off-Host-Pull bleibt der dauerhafte Receipt nutzbar.
 Nach einem bestätigten Transferfehler genügt jedoch kein älterer Receipt:
-Der Pull-Zeitpunkt muss nach dem gespeicherten Fehlerzeitpunkt liegen.
+Entweder der Pull-Zeitpunkt oder ein belegter erfolgreicher Systemd-Exit
+mit gültigem Receipt muss nach dem gespeicherten Fehlerzeitpunkt liegen.
+Ein idempotenter Wiederholungsversuch kann die vorhandene Sicherung
+verifizieren, ohne den Receipt neu zu schreiben.
 Ein Rücksprung der Beobachteruhr darf diesen historischen Fehlerzeitpunkt
 nicht absenken; im Zweifel bleibt der Alarm bis zu einem neueren Beleg aktiv.
 Ein erneuter erfolgreicher Pull derselben noch frischen Sicherungsdatei

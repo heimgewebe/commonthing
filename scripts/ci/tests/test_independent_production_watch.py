@@ -3635,7 +3635,7 @@ class BackupObservationTests(unittest.TestCase):
     def sources(self, *, now=NOW, daily_age=2, restore_age=48,
                 offhost_age=3, pulled_age=1, daily_result="success",
                 restore_result="success", offhost_result="success",
-                missing=(), daily_stamp=True):
+                missing=(), daily_stamp=True, offhost_exit_age=None):
         def unit(name, age, result, stamp=True):
             completed = "@" + str(int((now - timedelta(hours=age)).timestamp())) if stamp else ""
             return "\n".join((
@@ -3648,7 +3648,9 @@ class BackupObservationTests(unittest.TestCase):
         rows = {
             "server": unit("backup_daily", daily_age, daily_result, daily_stamp)
                       + "\n\n" + unit("backup_restore", restore_age, restore_result),
-            "offhost_unit": unit("backup_offhost", pulled_age, offhost_result, False),
+            "offhost_unit": unit("backup_offhost",
+                                 pulled_age if offhost_exit_age is None else offhost_exit_age,
+                                 offhost_result, offhost_exit_age is not None),
             "offhost_receipt": (
                 "contract=weltgewebe-offhost-backup-pull-v2\n"
                 f"file=weltgewebe-postgres-{backup_name}.sql.gz.age\n"
@@ -3775,6 +3777,58 @@ class BackupObservationTests(unittest.TestCase):
             events = [json.loads(line)["event"] for line in
                       (directory / "events.jsonl").read_text().splitlines()]
             self.assertEqual(events, ["ALARM", "RECOVERY"])
+
+    def test_idempotent_retry_recovers_without_refreshing_receipt(self):
+        import json
+        for legacy in (False, True):
+            with self.subTest(legacy=legacy), tempfile.TemporaryDirectory() as tmp:
+                directory = Path(tmp)
+                baseline = self.observe(self.sources())
+                watch.record(baseline, directory)
+                failed = self.observe(self.sources(offhost_result="exit-code"),
+                                      previous=baseline["backup_success"])
+                self.assertEqual(watch.record(failed, directory), "ALARM")
+
+                def prior():
+                    return json.loads((directory / "state.json").read_text())["backup_success"]
+
+                if legacy:
+                    for name in ("state.json", "heartbeat.json"):
+                        path = directory / name
+                        snapshot = json.loads(path.read_text())
+                        snapshot["backup_success"].pop(watch.BACKUP_OFFHOST_FAILURE_AT, None)
+                        watch.write_json(path, snapshot)
+                later = NOW + timedelta(hours=1)
+                retry = self.observe(
+                    self.sources(now=later, offhost_age=4, pulled_age=2,
+                                 offhost_exit_age=0.5),
+                    now=later, previous=prior(),
+                )
+                self.assertEqual(watch.record(retry, directory), "RECOVERY")
+                self.assertEqual(prior()["backup_offhost"], baseline["backup_success"]["backup_offhost"])
+                self.assertEqual(prior()[watch.BACKUP_OFFHOST_PULLED_AT],
+                                 baseline["backup_success"][watch.BACKUP_OFFHOST_PULLED_AT])
+                self.assertNotIn(watch.BACKUP_OFFHOST_FAILURE_AT, prior())
+
+    def test_idempotent_retry_requires_new_valid_exit_and_fresh_dump(self):
+        failed = self.observe(self.sources(offhost_result="exit-code"))
+        later = NOW + timedelta(hours=1)
+        for age in (None, 2, 1, -1):
+            with self.subTest(age=age):
+                result = self.observe(
+                    self.sources(now=later, offhost_age=4, pulled_age=2,
+                                 offhost_exit_age=age),
+                    now=later, previous=failed["backup_success"],
+                )
+                self.assertIn("backup_offhost_failed", self.codes(result))
+        stale = self.observe(
+            self.sources(now=later, offhost_age=32, pulled_age=2,
+                         offhost_exit_age=0.5),
+            now=later, previous=failed["backup_success"],
+        )
+        self.assertIn("backup_offhost_stale", self.codes(stale))
+        self.assertNotIn("backup_offhost_failed", self.codes(stale))
+        self.assertEqual(stale["status"], "ALARM")
 
     def test_failure_watermark_survives_lost_evaluation_and_old_state(self):
         import json

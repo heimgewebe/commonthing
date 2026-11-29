@@ -104,6 +104,7 @@ BACKUP_PROPERTIES = ("Id", "LoadState", "Result", "ExecMainStatus",
                      "ExecMainExitTimestamp")
 BACKUP_OFFHOST_FAILURE_AT = "backup_offhost_failure_at"
 BACKUP_OFFHOST_PULLED_AT = "backup_offhost_pulled_at"
+BACKUP_OFFHOST_COMPLETED_AT = "backup_offhost_completed_at"
 for _component in BACKUP_UNITS:
     for _fault in ("failed", "stale", "unverified"):
         P1_UNVERIFIABLE_ON[f"{_component}_{_fault}"] = {f"{_component}_unverified"}
@@ -262,19 +263,25 @@ def check_backup_health(now, reader, previous, issues):
     name = "backup_offhost"
     unit = BACKUP_UNITS[name]
     try:
-        ok, _stamp = _backup_exit(_backup_fields(reader("offhost_unit")), unit)
+        ok, stamp = _backup_exit(_backup_fields(reader("offhost_unit")), unit)
         if not ok:
             success[BACKUP_OFFHOST_FAILURE_AT] = max(epoch, failure_at or 0)
             report(name, "failed", "systemd reports a failed transfer")
         else:
             created, pulled = _offhost_receipt(reader("offhost_receipt"), epoch)
-            # A manager restart can reset Result to success without a new run.
-            # The same old receipt cannot clear a confirmed transfer failure.
-            if failure_at is not None and pulled <= failure_at:
-                report(name, "failed", "previous transfer failure has no later successful receipt")
+            # An idempotent retry may verify an existing receipt and exit
+            # successfully without rewriting it. A reset manager has no exit
+            # timestamp; an old or implausible exit cannot prove recovery.
+            completed = _backup_epoch(stamp, epoch)
+            if completed is not None and completed < pulled:
+                completed = None
+            if failure_at is not None and max(pulled, completed or 0) <= failure_at:
+                report(name, "failed", "previous transfer failure has no later successful completion")
             else:
                 success.pop(BACKUP_OFFHOST_FAILURE_AT, None)
                 success[BACKUP_OFFHOST_PULLED_AT] = pulled
+                if completed is not None:
+                    success[BACKUP_OFFHOST_COMPLETED_AT] = completed
                 # Re-pulling the same fresh dump can prove transfer recovery,
                 # but must not make the dump itself younger.
                 confirm(name, min(created, pulled))
@@ -332,24 +339,29 @@ def _preserve_offhost_failure(result, previous, previous_heartbeat, old_severe):
             marks.append(epoch)
     failure_at = max(marks, default=epoch)
     pulled = _backup_epoch(observed.get(BACKUP_OFFHOST_PULLED_AT), epoch)
+    completed = _backup_epoch(observed.get(BACKUP_OFFHOST_COMPLETED_AT), epoch)
+    if completed is not None and (pulled is None or completed < pulled):
+        completed = None
     uncertain = {"backup_offhost_unverified", "watcher_execution_failed", "unverifiable_state"}
     observed_codes = {
         item.get("code") for item in result.get("issues", []) if isinstance(item, dict)
     }
-    if (not observed_failure and pulled is not None and pulled > failure_at
+    if (not observed_failure and pulled is not None
+            and max(pulled, completed or 0) > failure_at
             and not uncertain.intersection(observed_codes)):
         return
 
     carried = dict(observed if observed else old)
     carried[BACKUP_OFFHOST_FAILURE_AT] = failure_at
     carried.pop(BACKUP_OFFHOST_PULLED_AT, None)
+    carried.pop(BACKUP_OFFHOST_COMPLETED_AT, None)
     result["backup_success"] = carried
     if prior_failure and not observed_failure and not uncertain.intersection(observed_codes):
         result["issues"].append({
             "code": "backup_offhost_unverified",
             "component": BACKUP_UNITS["backup_offhost"],
-            "actual": "no successful pull receipt after confirmed transfer failure",
-            "expected": "newer successful pull receipt",
+            "actual": "no successful pull completion after confirmed transfer failure",
+            "expected": "newer successful pull completion with valid receipt",
             "source": "heim-pc off-host receipt and systemd",
             "severity": "P2",
         })
