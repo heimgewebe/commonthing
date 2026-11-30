@@ -403,6 +403,83 @@ def verify_routine_source(repository: Path, grant: dict[str, object], target: st
             raise HoldReleaseError("routine release changes a non-UI path; exact approval required")
 
 
+
+def inspect_standing_release_source(
+    repository: Path, base: str, target: str, *, expected_uid: int = 0,
+) -> dict[str, object]:
+    """Project known exceptional change boundaries, not release authority.
+
+    The caller must bind base to the independently verified last healthy
+    deployment (not the last admitted target). Application-level data
+    effects and compatibility cannot be established from filenames; a real
+    compatibility/rollback proof and exact CI/OCI evidence remain necessary.
+    """
+    if not SHA40.fullmatch(base) or not SHA40.fullmatch(target) or base == target:
+        raise HoldReleaseError("standing release requires distinct exact source commits")
+    base_image = read_locked_image_digest(repository, base, expected_uid=expected_uid)
+    target_image = read_locked_image_digest(repository, target, expected_uid=expected_uid)
+    _routine_git(repository, "merge-base", "--is-ancestor", base, target)
+    raw = _routine_git(repository, "diff", "--raw", "-z", "--no-renames",
+                       "--no-ext-diff", "--no-textconv", base, target, "--")
+    entries = raw.split(b"\0")
+    if entries[-1] != b"" or len(entries) % 2 != 1:
+        raise HoldReleaseError("standing release changed file set is ambiguous")
+
+    boundaries: dict[str, list[str]] = {}
+
+    def flag(kind: str, path: str) -> None:
+        boundaries.setdefault(kind, []).append(path)
+
+    seen: set[str] = set()
+    for metadata, raw_path in zip(entries[0:-1:2], entries[1:-1:2], strict=True):
+        fields = metadata.split()
+        if (len(fields) != 5
+                or not re.fullmatch(rb":[0-7]{6}", fields[0])
+                or not re.fullmatch(rb"[0-7]{6}", fields[1])
+                or fields[4] not in (b"A", b"D", b"M", b"T")):
+            raise HoldReleaseError("standing release raw diff entry is invalid")
+        try:
+            path = raw_path.decode("utf-8")
+        except UnicodeError as exc:
+            raise HoldReleaseError("standing release path is not UTF-8") from exc
+        if (not path or any(part in ("", ".", "..") for part in path.split("/"))
+                or any(ord(char) < 32 or ord(char) == 127 for char in path)
+                or path in seen):
+            raise HoldReleaseError("standing release path is ambiguous or invalid")
+        seen.add(path)
+
+        # Executable scripts, links, submodules and mode changes cannot be
+        # silently equated with ordinary application source changes.
+        if (fields[0] not in (b":000000", b":100644")
+                or fields[1] not in (b"000000", b"100644")):
+            flag("nonordinary-file-mode", path)
+        if path.startswith("apps/api/migrations/"):
+            flag("database-migration", path)
+        if path.startswith("scripts/ops/"):
+            flag("production-authority", path)
+        if (path.startswith((".github/", "scripts/preflight/"))
+                or (path.startswith("scripts/ci/") and not path.startswith("scripts/ci/tests/"))):
+            flag("ci-authority", path)
+        if ((path.startswith(("infra/", "runtime/", "platform/", "configs/"))
+                and path != LOCK_SOURCE_PATH)
+                or path in ("apps/api/Dockerfile", "apps/api/entrypoint.sh")
+                or path.startswith(".env")):
+            flag("runtime-infrastructure", path)
+
+    return {
+        "base_commit": base,
+        "target_commit": target,
+        "base_schaubild_image_digest": base_image,
+        "target_schaubild_image_digest": target_image,
+        "changed_path_count": len(seen),
+        "exceptional_boundaries": sorted(boundaries),
+        "boundary_paths": {kind: sorted(paths) for kind, paths in sorted(boundaries.items())},
+        "application_compatibility_proof_required": True,
+        "release_authorized": False,
+    }
+
+
+
 def select_latest_main_ci_run(payload: object, commit: str) -> dict:
     """Return the newest exact push run of the unchanged main CI workflow."""
     if not isinstance(payload, dict) or not isinstance(payload.get("workflow_runs"), list):
@@ -689,17 +766,45 @@ def validate_external_recovery_records(
         raise HoldReleaseError("external Restic receipt is invalid") from exc
     if not isinstance(restic, dict):
         raise HoldReleaseError("external Restic receipt is not an object")
-    _recovery_fields(restic, {
-        "schema_version": 1, "kind": "commonthing.restic-restore-authority.v1",
+    # The current native Restic root probe already owns the repository,
+    # mount and backup-service identity. Its product-specific extension
+    # should never acquire the user's age private key. The separately
+    # authenticated PostgreSQL import above proves decryption/import of the
+    # exact ciphertext whose actual restored bytes are checked below.
+    common = {
         "result": "pass", "host": "heim-pc", "root_execution": True,
         "repository": "/var/lib/heim-pc-backup/restic/heim-pc",
         "restore_mode": "isolated-restic-to-disposable-directory",
         "restic_restore_exit_code": 0, "source_latest_age_pull_receipt_sha256": pull_sha,
-        "decrypted_plaintext_sha256": plain_sha, "gzip_verified": True,
-        "verified_by": "restic-restore-sha256-equality-age-decryption-gzip",
-    })
-    if type(restic.get("postgres_import_performed")) is not bool:
-        raise HoldReleaseError("external Restic import observation is invalid")
+    }
+    restic_kind = restic.get("kind")
+    if restic_kind == "commonthing.restic-artifact-restore.v2":
+        native = {
+            "schema_version": 2, "kind": restic_kind, **common,
+            "repository_id": "85ee278eeb58f42c26745796cb7b23239d4c7c01f5f4d00f2c10e216cefa4972",
+            "backup_uuid": "9b626294-7913-4be0-88fa-96b314e96ee5",
+            "snapshot_host": "heim-pc-nixos", "snapshot_tag": "nixos-seagate",
+            "verified_by": "restic-restore-verify-sha256",
+        }
+        if set(restic) != native.keys() | {
+            "backup_invocation_id", "snapshot_id", "snapshot_created_at",
+            "observed_at", "restored_files",
+        }:
+            raise HoldReleaseError("native Restic artifact proof field matrix is invalid")
+        _recovery_fields(restic, native)
+        invocation = restic["backup_invocation_id"]
+        if not isinstance(invocation, str) or not re.fullmatch(r"[0-9a-f]{32}", invocation):
+            raise HoldReleaseError("native Restic backup invocation identity is invalid")
+    else:
+        # Legacy, manually obtained evidence remains readable for diagnosis.
+        # It is not a replacement for the planned native producer contract.
+        _recovery_fields(restic, {
+            "schema_version": 1, "kind": "commonthing.restic-restore-authority.v1",
+            **common, "decrypted_plaintext_sha256": plain_sha, "gzip_verified": True,
+            "verified_by": "restic-restore-sha256-equality-age-decryption-gzip",
+        })
+        if type(restic.get("postgres_import_performed")) is not bool:
+            raise HoldReleaseError("external Restic import observation is invalid")
     snapshot_id = _recovery_sha(restic.get("snapshot_id"))
     expected_files = {
         str(archive_root / "latest-pull.receipt"): (len(pull_receipt), pull_sha),
@@ -738,6 +843,7 @@ def validate_external_recovery_records(
     return {
         "offhost_age_recovery_sha256": hashlib.sha256(postgres_receipt).hexdigest(),
         "restic_authority_sha256": hashlib.sha256(restic_receipt).hexdigest(),
+        "restic_evidence_kind": restic_kind,
         "ciphertext_sha256": cipher_sha,
         "plaintext_sha256": plain_sha,
         "snapshot_id": snapshot_id,

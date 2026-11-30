@@ -276,3 +276,75 @@ wurde regulär mit serverseitiger Authority publiziert (Revision 1, ready,
 Receipt 7dfa6eb3). Implementierungslane weiterhin c851a3ba0fb98bb12ae014c0c47d1ff2.
 Der aktuelle Produktionsstand wurde noch nicht geändert. Die bestehenden
 Bureau-Übergangs- und Recovery-Produzentenaufgaben bleiben offen.
+
+### Native Restic-Artefakte statt zusätzlicher privilegierter Ausführung
+
+Der vorhandene `heim-pc-restic-recovery-probe.service` in
+`heimgewebe/heim-pc` besitzt bereits die feste Rootbroker-Grenze und prüft
+Mount, Repository-ID, Snapshot und erfolgreiche Systemd-Backup-Invocation.
+Die Erweiterung ist als
+`HEIM-PC-NIXOS-MIGRATION-V1-FU-COMMONTHING-RESTIC-ARTIFACT-PROOF-20261130`
+(Revision 1, ready, Bureau Event 22023) separat registriert, weil dieses
+Repository einer anderen Arbeitsreservierung unterliegt.
+
+Kein zweiter Repository-Integritätscheck, keine neue frei parametrierbare
+Root-Restic-CLI und keine age-Privatschlüsselübertragung. Der vorhandene
+Root-Probe stellt den ciphertext und die drei kleinen Metadatenartefakte
+in einem privaten temporären Ziel tatsächlich wieder her. Sein bisheriger
+Host-Proof bleibt unverändert. Der getrennte Commonthing-Root-Nachweis
+enthält ausschließlich folgende Felder:
+
+- `schema_version: 2`, `kind: commonthing.restic-artifact-restore.v2`,
+  `result: pass`, `host: heim-pc`, `root_execution: true`;
+- `repository: /var/lib/heim-pc-backup/restic/heim-pc`,
+  `repository_id`, `backup_uuid`, `snapshot_host: heim-pc-nixos`,
+  `snapshot_tag: nixos-seagate`, `backup_invocation_id` (32 Hexzeichen);
+  IDs werden aus der bestehenden fest gebundenen Root-Probe übernommen;
+- `snapshot_id` (vollständige 64 Hexzeichen), `snapshot_created_at` und
+  `observed_at` (Zeitzone), `restore_mode: isolated-restic-to-disposable-directory`,
+  `restic_restore_exit_code: 0`,
+  `verified_by: restic-restore-verify-sha256`;
+- `source_latest_age_pull_receipt_sha256` und `restored_files` mit exakt
+  vier Einträgen `archive_path`, `bytes`, `sha256` für die wiederhergestellte
+  `latest-pull.receipt`, die verschlüsselte Dump-Datei und beide Manifeste.
+
+Die produktbezogene Ausgabe darf bei fehlendem oder inkonsistentem
+Commonthing-Backup nicht fälschlich weiter als Erfolg gelten. Fehler der
+allgemeinen Root-Probe widerrufen auch diesen spezifischen Nachweis.
+Eine unabhängige tatsächliche Entschlüsselung und PostgreSQL-Importprüfung
+derselben, per SHA-256 gebundenen ciphertext-Bytes bleibt zwingend.
+Keine Behauptung über Entschlüsselung durch Restic selbst: Der neue
+Root-Nachweis enthält absichtlich keine age- oder PostgreSQL-Felder.
+Der bisherige manuell erzeugte v1-Nachweis bleibt nur als Diagnoseformat
+lesbar. Beide Formate sind noch nicht Produktionsautorität.
+
+Der Consumer für dieses Format ist implementiert und getestet. Der
+native Produzent, authentisierte Transport und die dauerhafte
+Produktionszulassung sind weiterhin offen.
+
+### Quellgrenzen-Projektion für die spätere Routinezulassung
+
+`inspect_standing_release_source` ist rein lesend. Sie bindet zwei exakte
+Git-Objekte, prüft Abstammung und beide unveränderlichen Renderer-Locks
+und zeigt bekannte Sondergrenzen an: Datenbankmigration, Produktions-
+autorität, CI-Autorität, Runtime-Infrastruktur oder nicht gewöhnliche
+Dateimodi. Normale Backend-, Frontend-, Test- und Dependency-Änderungen
+sowie ein neuer unveränderlicher Renderer-Lock sind nicht pauschal
+ausgeschlossen. Ein neuer OCI-Digest benötigt trotzdem seine unabhängige
+Registry- und Release-Evidenz.
+
+Die Baseline muss durch den späteren Aufrufer aus der letzten tatsächlich
+gesund verifizierten Auslieferung stammen, niemals nur aus dem letzten
+Zulassungsreceipt. Die Projektion ist kein Dateipfad-Allowlist-Beweis für
+Datenverträglichkeit: Anwendungscode kann auch ohne SQL-Migration Daten
+irreversibel verändern. Ein belastbarer Kompatibilitäts- und Rückfallnachweis,
+exakte CI, aktuelle externe Recovery und die Root-Entscheidung bleiben
+separat zwingend. Das Ergebnis enthält ausdrücklich
+`release_authorized: false`.
+
+Die reale Projektion am 30.11.2026 zwischen Live `82ea0628` und Main
+`86a65876` hat 67 geänderte Pfade, keine Migrationen, einen neuen
+Renderer-Digest sowie Änderungen an CI- und Produktionsautorität gezeigt.
+Das ist ein einmaliger kontrollierter Adoption-Fall und kein Beweis,
+dass die spätere Normalzulassung zusätzliche manuelle Freigaben braucht.
+Der bestehende Reconciler und seine aktuelle Zulassung bleiben unverändert.

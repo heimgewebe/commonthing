@@ -271,6 +271,70 @@ class HoldReleaseVerificationTests(unittest.TestCase):
         ci.assert_called_once_with(target)
         return receipt
 
+
+    def test_standing_source_projects_normal_backend_and_renderer_change(self) -> None:
+        repo, base = self.fixture_repo()
+        self.change(repo, "apps/api/src/domain_db.rs")
+        self.change(repo, "apps/api/tests/domain.rs")
+        self.change(repo, "apps/web/src/routes/commons/+page.svelte")
+        self.change(repo, "Cargo.lock")
+        lock = repo / verifier.LOCK_SOURCE_PATH
+        record = json.loads(lock.read_text())
+        record["image_digest"] = "sha256:" + "d" * 64
+        lock.write_text(json.dumps(record))
+        target = self.commit(repo)
+        projection = verifier.inspect_standing_release_source(
+            repo, base, target, expected_uid=self.uid,
+        )
+        self.assertEqual(projection["exceptional_boundaries"], [])
+        self.assertEqual(projection["base_commit"], base)
+        self.assertEqual(projection["target_commit"], target)
+        self.assertEqual(projection["target_schaubild_image_digest"], record["image_digest"])
+        self.assertTrue(projection["application_compatibility_proof_required"])
+        self.assertFalse(projection["release_authorized"])
+
+    def test_standing_source_distinguishes_migration_authority_and_ci(self) -> None:
+        repo, base = self.fixture_repo()
+        self.change(repo, "apps/api/migrations/0001.up.sql", "DROP TABLE fixture;")
+        self.change(repo, "scripts/ops/verify_production_hold_release.py")
+        self.change(repo, "scripts/ci/check_required.py")
+        self.change(repo, ".github/workflows/ci.yml")
+        self.change(repo, "infra/compose.yml")
+        target = self.change(repo, "apps/api/src/regular.rs")
+        projection = verifier.inspect_standing_release_source(
+            repo, base, target, expected_uid=self.uid,
+        )
+        self.assertEqual(set(projection["exceptional_boundaries"]), {
+            "database-migration", "production-authority", "ci-authority",
+            "runtime-infrastructure",
+        })
+        self.assertFalse(projection["release_authorized"])
+
+    def test_standing_source_does_not_confuse_admitted_with_healthy_baseline(self) -> None:
+        repo, base = self.fixture_repo()
+        admitted = self.change(repo, "apps/api/src/domain.rs")
+        target = self.change(repo, "apps/api/src/other.rs")
+        with self.assertRaises(verifier.HoldReleaseError):
+            verifier.inspect_standing_release_source(repo, target, admitted,
+                                                      expected_uid=self.uid)
+        self.assertFalse(verifier.inspect_standing_release_source(
+            repo, base, target, expected_uid=self.uid,
+        )["release_authorized"])
+
+    def test_standing_source_exposes_non_regular_file_changes(self) -> None:
+        repo, base = self.fixture_repo()
+        self.change(repo, "apps/api/src/new.rs")
+        file = repo / "apps/api/src/new.rs"
+        file.unlink()
+        file.symlink_to("/tmp/fixture")
+        target = self.commit(repo)
+        projection = verifier.inspect_standing_release_source(
+            repo, base, target, expected_uid=self.uid,
+        )
+        self.assertIn("nonordinary-file-mode", projection["exceptional_boundaries"])
+        self.assertFalse(projection["release_authorized"])
+
+
     def test_standing_grant_is_opt_in_and_exact_receipt_bound(self) -> None:
         repo, base = self.fixture_repo()
         target = self.change(repo, "apps/web/src/routes/commons/+page.svelte")
@@ -674,6 +738,62 @@ class ExternalRecoveryEvidenceTests(unittest.TestCase):
                 with self.assertRaises(verifier.HoldReleaseError):
                     self.verify(changed)
 
+
+
+
+    def native_records(self) -> dict[str, bytes]:
+        records = self.records()
+        restic = json.loads(records["restic_receipt"])
+        for key in ("decrypted_plaintext_sha256", "gzip_verified", "postgres_import_performed"):
+            del restic[key]
+        restic.update(
+            schema_version=2, kind="commonthing.restic-artifact-restore.v2",
+            repository_id="85ee278eeb58f42c26745796cb7b23239d4c7c01f5f4d00f2c10e216cefa4972",
+            backup_uuid="9b626294-7913-4be0-88fa-96b314e96ee5",
+            snapshot_host="heim-pc-nixos", snapshot_tag="nixos-seagate",
+            backup_invocation_id="f" * 32,
+            verified_by="restic-restore-verify-sha256",
+        )
+        records["restic_receipt"] = json.dumps(restic).encode()
+        return records
+
+    def test_native_restic_artifact_proof(self) -> None:
+        records = self.native_records()
+        result = self.verify(records)
+        self.assertEqual(result["restic_evidence_kind"],
+                         "commonthing.restic-artifact-restore.v2")
+        self.assertEqual(result["ciphertext_sha256"], self.cipher)
+        self.assertEqual(result["plaintext_sha256"], self.plain)
+        self.assertEqual(result["restic_authority_sha256"],
+                         hashlib.sha256(records["restic_receipt"]).hexdigest())
+
+    def test_native_restic_artifact_proof_rejects_identity_drift(self) -> None:
+        for field, value in (
+            ("schema_version", True), ("repository_id", "0" * 64),
+            ("backup_uuid", "00000000-0000-0000-0000-000000000000"),
+            ("snapshot_host", "foreign"), ("snapshot_tag", "foreign"),
+            ("backup_invocation_id", "unknown"), ("root_execution", 1),
+            ("verified_by", "restic-ls"), ("restic_restore_exit_code", 1),
+            ("gzip_verified", True), ("decrypted_plaintext_sha256", self.plain),
+        ):
+            with self.subTest(field=field):
+                records = self.native_records()
+                restic = json.loads(records["restic_receipt"])
+                restic[field] = value
+                records["restic_receipt"] = json.dumps(restic).encode()
+                with self.assertRaises(verifier.HoldReleaseError):
+                    self.verify(records)
+
+    def test_native_restic_requires_real_postgres_receipt_for_same_ciphertext(self) -> None:
+        records = self.native_records()
+        records["postgres_receipt"] = records["postgres_receipt"].replace(
+            b"ciphertext_sha256=" + self.cipher.encode(), b"ciphertext_sha256=" + b"0" * 64)
+        with self.assertRaises(verifier.HoldReleaseError):
+            self.verify(records)
+        records = self.native_records()
+        records["postgres_receipt"] = b""
+        with self.assertRaises(verifier.HoldReleaseError):
+            self.verify(records)
 
 
     def test_protected_bundle(self) -> None:
