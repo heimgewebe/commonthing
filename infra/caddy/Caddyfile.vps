@@ -289,3 +289,18 @@ https://www.commonthing.net, https://weltgewebe.net, https://www.weltgewebe.net 
 https://api.commonthing.net, https://api.weltgewebe.net {
 	import api_common
 }
+
+# Manabrew owns its application, access gate and relay. The shared ingress only
+# terminates public TLS and forwards to its dedicated local Unix socket.
+# Missing socket or unavailable backend must never fall back to another app.
+https://magic.commonthing.net {
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "no-referrer"
+	}
+	reverse_proxy unix//run/manabrew-frontdoor/http.sock
+	handle_errors {
+		respond "Manabrew unavailable" 503
+	}
+}
