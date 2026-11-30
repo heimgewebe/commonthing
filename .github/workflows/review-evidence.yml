@@ -37,10 +37,8 @@ env:
   REVIEW_EVIDENCE_CONTEXT: "Review evidence gate"
 
 jobs:
-  review-evidence:
-    # Keep the workflow check-run name distinct from the required commit-status context.
-    # A cancelled concurrency run must never shadow a later exact-head terminal status.
-    name: Review evidence evaluator
+  resolve-targets:
+    name: Resolve review targets
     if: >-
       (
         github.event_name != 'issue_comment' ||
@@ -81,10 +79,47 @@ jobs:
           github.event.workflow_run.head_repository.full_name == github.repository
         )
       )
-    # Job-level concurrency is intentional: events rejected by `if` never enter
-    # this group and therefore cannot replace either running or pending evaluators.
+    permissions:
+      actions: read
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    outputs:
+      matrix: ${{ steps.targets.outputs.matrix }}
+    steps:
+      - name: Checkout trusted target resolver
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # tag: v7.0.1
+        with:
+          ref: main
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Resolve current PR and active group targets
+        id: targets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_PATH: ${{ github.event_path }}
+          DISPATCH_PR_NUMBER: ${{ inputs.pr_number }}
+          REPOSITORY: ${{ github.repository }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          python3 scripts/quality/review_governance.py resolve-review-targets \
+            --repository "${REPOSITORY}" --event-name "${EVENT_NAME}" \
+            --event-file "${EVENT_PATH}" --dispatch-pr-number "${DISPATCH_PR_NUMBER}" \
+            >> "${GITHUB_OUTPUT}"
+
+  review-evidence:
+    # Each current target uses the same trusted evaluator and publication gate.
+    # Group CI completion and later review mutations share one group-SHA lock.
+    name: Review evidence evaluator
+    needs: resolve-targets
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.resolve-targets.outputs.matrix) }}
     concurrency:
-      group: review-evidence-${{ github.event.workflow_run.head_sha || github.event.pull_request.number || github.event.issue.number || inputs.pr_number }}
+      group: review-evidence-${{ matrix.key }}
       cancel-in-progress: true
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -104,9 +139,9 @@ jobs:
         id: evaluate
         env:
           GH_TOKEN: ${{ github.token }}
-          EVENT_NAME: ${{ github.event_name }}
-          EVENT_PATH: ${{ github.event_path }}
-          DISPATCH_PR_NUMBER: ${{ inputs.pr_number }}
+          PR_NUMBER: ${{ matrix.pr_number }}
+          TARGET_GROUP_RUN_ID: ${{ matrix.group_run_id }}
+          TARGET_GROUP_SHA: ${{ matrix.group_sha }}
           REPOSITORY: ${{ github.repository }}
         shell: bash
         run: |
@@ -132,33 +167,14 @@ jobs:
           }
           trap on_error ERR
 
-          group_run_id=""
-          group_sha=""
-          case "${EVENT_NAME}" in
-            pull_request_target|pull_request_review)
-              pr_number="$(jq -r '.pull_request.number' "${EVENT_PATH}")"
-              ;;
-            issue_comment)
-              pr_number="$(jq -r '.issue.number' "${EVENT_PATH}")"
-              ;;
-            workflow_dispatch)
-              pr_number="${DISPATCH_PR_NUMBER}"
-              ;;
-            workflow_run)
-              group_run_id="$(jq -er '.workflow_run.id' "${EVENT_PATH}")"
-              group_sha="$(jq -er '.workflow_run.head_sha' "${EVENT_PATH}")"
-              group_branch="$(jq -er '.workflow_run.head_branch' "${EVENT_PATH}")"
-              [[ "${group_run_id}" =~ ^[1-9][0-9]*$ ]]
-              [[ "${group_sha}" =~ ^[0-9a-f]{40}$ ]]
-              [[ "${group_branch}" =~ ^gh-readonly-queue/main/pr-([1-9][0-9]*)-([0-9a-f]{40})$ ]]
-              pr_number="${BASH_REMATCH[1]}"
-              ;;
-            *)
-              write_internal_failure "unsupported event: ${EVENT_NAME}"
-              exit 2
-              ;;
-          esac
+          pr_number="${PR_NUMBER}"
+          group_run_id="${TARGET_GROUP_RUN_ID}"
+          group_sha="${TARGET_GROUP_SHA}"
           [[ "${pr_number}" =~ ^[1-9][0-9]*$ ]]
+          if [[ -n "${group_run_id}" || -n "${group_sha}" ]]; then
+            [[ "${group_run_id}" =~ ^[1-9][0-9]*$ ]]
+            [[ "${group_sha}" =~ ^[0-9a-f]{40}$ ]]
+          fi
 
           api_header="X-GitHub-Api-Version: ${GH_API_VERSION}"
           pr_api="repos/${REPOSITORY}/pulls/${pr_number}"
@@ -380,7 +396,7 @@ jobs:
 
       - name: Refresh current-head evidence before publication
         id: refresh
-        if: ${{ always() && steps.evaluate.outputs.head_sha != '' }}
+        if: ${{ always() && !cancelled() && steps.evaluate.outputs.head_sha != '' }}
         env:
           GH_TOKEN: ${{ github.token }}
           REPOSITORY: ${{ github.repository }}
@@ -460,7 +476,7 @@ jobs:
           retention-days: 30
 
       - name: Publish exact-head gate status
-        if: ${{ always() && steps.evaluate.outputs.head_sha != '' }}
+        if: ${{ always() && !cancelled() && steps.evaluate.outputs.head_sha != '' }}
         env:
           GH_TOKEN: ${{ github.token }}
           REPOSITORY: ${{ github.repository }}

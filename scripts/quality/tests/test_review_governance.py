@@ -20,6 +20,8 @@ from scripts.quality.review_governance import (
     _verify_queue_delta,
     _queue_reusable_bases,
     _observe_merge_group,
+    _queue_reuse_candidates,
+    resolve_review_targets,
     DiffStats,
     GARN_FONT_BYTES,
     GARN_FONT_GIT_BLOB,
@@ -2006,6 +2008,101 @@ class MergeGroupEvidenceTests(unittest.TestCase):
                 )
 
 
+    def test_many_prior_bases_preserve_exact_current_review_without_reuse(self) -> None:
+        record = _record(self.bundle, reviewer="reviewer", axis="correctness", risk="R1")
+        prior_comments = [
+            _comment({**record, "base_sha": f"{i:040x}"}, comment_id=i)
+            for i in range(1, 10)
+        ]
+        current = _comment(record, comment_id=10)
+        comments = [*prior_comments, current]
+        self.assertEqual(_queue_reuse_candidates(self.bundle, comments, ALLOWED_ATTESTERS), set())
+        result = self._evaluate_group(comments, self._proof(reusable_bases=frozenset()))
+        self.assertTrue(result["pass"], result["reasons"])
+        self.assertEqual(result["accepted_reviews"][0]["reviewed_base_sha"], self.base)
+        self.assertFalse(self._evaluate_group(
+            prior_comments, self._proof(reusable_bases=frozenset()),
+        )["pass"])
+
+    def _resolve(self, event_name="issue_comment", *, refs=None, runs=None):
+        endpoints = {
+            "git/matching-refs/heads/gh-readonly-queue/main/pr-42-":
+                [self.ref] if refs is None else refs,
+            f"actions/workflows/ci.yml/runs?event=merge_group&head_sha={self.group}&per_page=20":
+                {"total_count": 1, "workflow_runs": [self.run]} if runs is None else runs,
+            f"actions/runs/{self.run_id}": self.run,
+            f"git/ref/heads/{self.branch}": self.ref,
+        }
+        event = {
+            "repository": {"full_name": self.repository},
+            "issue": {"number": 42, "pull_request": {}},
+            "pull_request": {"number": 42},
+            "workflow_run": {"id": self.run_id, "head_sha": self.group},
+        }
+        with mock.patch(
+            "scripts.quality.review_governance._queue_api",
+            side_effect=lambda repo, endpoint: endpoints[endpoint],
+        ):
+            return resolve_review_targets(
+                repository=self.repository, event_name=event_name, event=event,
+                dispatch_pr_number="42",
+            )
+
+    def test_review_mutations_recheck_live_group_and_original_head(self) -> None:
+        for event_name in (
+            "issue_comment", "pull_request_review", "pull_request_target", "workflow_dispatch",
+        ):
+            with self.subTest(event_name=event_name):
+                targets = self._resolve(event_name)
+                self.assertEqual(targets, [
+                    {"key": "pr-42", "pr_number": 42, "group_run_id": "", "group_sha": ""},
+                    {"key": f"group-{self.group}", "pr_number": 42,
+                     "group_run_id": str(self.run_id), "group_sha": self.group},
+                ])
+        self.assertEqual(self._resolve("workflow_run"), [targets[1]])
+
+    def test_review_recheck_without_live_or_successful_group_only_targets_head(self) -> None:
+        for options in (
+            {"refs": []},
+            {"runs": {"total_count": 0, "workflow_runs": []}},
+            {"runs": {"total_count": 1, "workflow_runs": [{**self.run, "conclusion": "failure"}]}},
+            {"runs": {"total_count": 1, "workflow_runs": [{**self.run, "status": "in_progress", "conclusion": None}]}},
+        ):
+            with self.subTest(options=options):
+                self.assertEqual(self._resolve(**options), [
+                    {"key": "pr-42", "pr_number": 42, "group_run_id": "", "group_sha": ""},
+                ])
+
+    def test_recheck_rejects_foreign_or_incomplete_group_identity(self) -> None:
+        for options in (
+            {"refs": [{**self.ref, "ref": self.ref["ref"].replace("pr-42-", "pr-43-")}]},
+            {"refs": [self.ref, self.ref]},
+            {"runs": {"total_count": 2, "workflow_runs": [self.run]}},
+            {"runs": {"total_count": 1, "workflow_runs": [{**self.run, "event": "pull_request"}]}},
+            {"runs": {"total_count": 1, "workflow_runs": [{**self.run, "head_sha": self.prior}]}},
+            {"runs": {"total_count": 1, "workflow_runs": [
+                {**self.run, "repository": {"full_name": "other/repo"}},
+            ]}},
+        ):
+            with self.subTest(options=options), self.assertRaises(GovernanceError):
+                self._resolve(**options)
+
+    def test_late_negative_review_recheck_produces_group_failure_receipt(self) -> None:
+        targets = self._resolve("issue_comment")
+        record = _record(self.bundle, reviewer="reviewer", axis="correctness", risk="R1")
+        initial = self._evaluate_group([_comment(record)], self._proof())
+        self.assertTrue(initial["pass"])
+        negative = _comment(_record(
+            self.bundle, reviewer="reviewer", axis="correctness", risk="R1",
+            verdict="BLOCKED",
+        ), comment_id=2)
+        refreshed = self._evaluate_group([_comment(record), negative], self._proof())
+        self.assertFalse(refreshed["pass"])
+        self.assertEqual(refreshed["merge_group"]["group_sha"], targets[1]["group_sha"])
+
+
+
+
 class WorkflowContractTests(unittest.TestCase):
     def setUp(self) -> None:
         self.repo_root = Path(__file__).resolve().parents[3]
@@ -2078,9 +2175,18 @@ class WorkflowContractTests(unittest.TestCase):
         })
         self.assertNotIn("merge_group", self.workflow_data["on"])
         self.assertEqual(self.workflow_data["permissions"]["actions"], "read")
-        self.assertIn("github.event.workflow_run.event == 'merge_group'", self.review_job["if"])
-        self.assertIn("github.event.workflow_run.conclusion == 'success'", self.review_job["if"])
-        self.assertIn("github.event.workflow_run.head_repository.full_name == github.repository", self.review_job["if"])
+        self.assertIn("github.event.workflow_run.event == 'merge_group'", self.workflow_data["jobs"]["resolve-targets"]["if"])
+        self.assertIn("github.event.workflow_run.conclusion == 'success'", self.workflow_data["jobs"]["resolve-targets"]["if"])
+        self.assertIn("github.event.workflow_run.head_repository.full_name == github.repository", self.workflow_data["jobs"]["resolve-targets"]["if"])
+        resolver = self.workflow_data["jobs"]["resolve-targets"]
+        self.assertEqual(resolver["permissions"], {"actions": "read", "contents": "read"})
+        self.assertEqual(self.review_job["needs"], "resolve-targets")
+        self.assertEqual(self.review_job["strategy"]["matrix"],
+                         "${{ fromJSON(needs.resolve-targets.outputs.matrix) }}")
+        self.assertIs(self.review_job["strategy"]["fail-fast"], False)
+        self.assertIn("resolve-review-targets", self.workflow)
+        self.assertIn("TARGET_GROUP_SHA: ${{ matrix.group_sha }}", self.workflow)
+        self.assertIn("TARGET_GROUP_RUN_ID: ${{ matrix.group_run_id }}", self.workflow)
         self.assertEqual(self.workflow.count("--merge-group-run-id"), 2)
         self.assertEqual(self.workflow.count("--pr-files-file"), 2)
         self.assertIn('status_sha="${group_sha:-${head_sha}}"', self.workflow)
@@ -2088,6 +2194,12 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertIn('.binding.head_sha == $head', self.workflow)
         self.assertIn('REFRESH_OUTCOME: ${{ steps.refresh.outcome }}', self.workflow)
         self.assertIn('"${REFRESH_OUTCOME}" == "success"', self.workflow)
+        for step_id in ("refresh", "publish"):
+            step = next(step for step in self.review_job["steps"]
+                        if (step.get("id") == "refresh" if step_id == "refresh"
+                            else step.get("name") == "Publish exact-head gate status"))
+            self.assertIn("!cancelled()", step["if"])
+
 
 
     def test_publisher_targets_only_freshly_verified_exact_commit(self) -> None:
@@ -2106,6 +2218,8 @@ class WorkflowContractTests(unittest.TestCase):
             (group, group, {"pass": True, "binding": {"head_sha": head}, "merge_group": {"group_sha": group}}, "failure", "failure"),
             (group, group, {"pass": True, "binding": {"head_sha": head}, "merge_group": {"group_sha": "0" * 40}}, "success", "failure"),
             ("", head, {"pass": False, "binding": {"head_sha": head}}, "success", "failure"),
+            (group, group, {"pass": False, "binding": {"head_sha": head},
+                            "merge_group": {"group_sha": group}}, "failure", "failure"),
         ):
             with self.subTest(group=group_sha, refresh=refresh, expected=expected, receipt=receipt):
                 with tempfile.TemporaryDirectory() as temporary:
@@ -2168,10 +2282,10 @@ class WorkflowContractTests(unittest.TestCase):
         concurrency = self.review_job["concurrency"]
         self.assertEqual(
             concurrency["group"],
-            "review-evidence-${{ github.event.workflow_run.head_sha || github.event.pull_request.number || github.event.issue.number || inputs.pr_number }}",
+            "review-evidence-${{ matrix.key }}",
         )
         self.assertIs(concurrency["cancel-in-progress"], True)
-        eligibility = self.review_job["if"]
+        eligibility = self.workflow_data["jobs"]["resolve-targets"]["if"]
         self.assertIn("github.event.action == 'edited'", eligibility)
         self.assertIn("github.event_name != 'pull_request_target'", eligibility)
         self.assertIn("github.event_name != 'pull_request_review'", eligibility)

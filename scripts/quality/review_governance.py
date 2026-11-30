@@ -1093,7 +1093,7 @@ def _native_review_evidence(
 
 
 # Native queue proof is deliberately separate from ordinary exact-head reviews.
-# Only the trusted workflow_run publisher requests it; no caller-supplied list
+# Only the trusted review workflow requests it; no caller-supplied list
 # of equivalent bases is accepted by the CLI.
 MERGE_GROUP_BRANCH_RE = re.compile(
     r"gh-readonly-queue/main/pr-([1-9][0-9]*)-([0-9a-f]{40})"
@@ -1264,7 +1264,7 @@ def _queue_reuse_candidates(
         and str(record.get("_comment_author") or "").casefold() in allowed_attesters
     }
     if len(bases) > MAX_REVIEW_REUSE_BASES:
-        _queue_fail("too many prior review bases to verify safely")
+        return set()  # exact-current-base evidence remains sufficient
     return bases
 
 
@@ -1302,6 +1302,143 @@ def _queue_api(repository: str, endpoint: str, *, raw_diff: bool = False) -> Any
     if len(data) > MAX_ARTIFACT_BYTES:
         _queue_fail("API response exceeds artifact limit")
     return data if raw_diff else json.loads(data)
+
+
+MAX_ACTIVE_QUEUE_REFS = 8
+MAX_QUEUE_CI_RUNS = 20
+
+
+def _positive_number(value: Any) -> int:
+    if isinstance(value, bool) or not re.fullmatch(r"[1-9][0-9]*", str(value)):
+        _queue_fail("invalid PR or CI run number")
+    return int(value)
+
+
+def _queue_target(
+    *, repository: str, run: dict[str, Any], ref: dict[str, Any], pr_number: int
+) -> dict[str, Any]:
+    run_id = _positive_number(run.get("id"))
+    group_sha = (ref.get("object") or {}).get("sha")
+    branch, number, _ = _queue_run_identity(
+        run, repository=repository, run_id=run_id, expected_group_sha=group_sha
+    )
+    if (
+        number != pr_number
+        or ref.get("ref") != "refs/heads/" + branch
+        or (ref.get("object") or {}).get("type") != "commit"
+    ):
+        _queue_fail("CI run does not bind the active PR group ref")
+    return {
+        "key": "group-" + group_sha,
+        "pr_number": pr_number,
+        "group_run_id": str(run_id),
+        "group_sha": group_sha,
+    }
+
+
+def _live_group_targets(repository: str, pr_number: int) -> list[dict[str, Any]]:
+    """Resolve successful, still-live group CI runs for a changed PR.
+
+    No status is published here. The same trusted evaluator re-observes the
+    exact group and current review evidence before it can publish success.
+    Groups whose CI has not yet passed get their own workflow_run event.
+    """
+    prefix = f"gh-readonly-queue/main/pr-{pr_number}-"
+    refs = _queue_api(repository, f"git/matching-refs/heads/{prefix}")
+    if not isinstance(refs, list) or len(refs) > MAX_ACTIVE_QUEUE_REFS:
+        _queue_fail("incomplete or excessive active group refs")
+    targets: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for ref in refs:
+        if not isinstance(ref, dict):
+            _queue_fail("malformed active group ref")
+        name = ref.get("ref")
+        obj = ref.get("object") or {}
+        branch = name.removeprefix("refs/heads/") if isinstance(name, str) else ""
+        match = MERGE_GROUP_BRANCH_RE.fullmatch(branch)
+        sha = obj.get("sha")
+        if (
+            match is None
+            or int(match.group(1)) != pr_number
+            or name != "refs/heads/" + branch
+            or obj.get("type") != "commit"
+            or not _queue_sha(sha)
+            or sha in seen
+        ):
+            _queue_fail("invalid or duplicate active group ref")
+        seen.add(sha)
+        runs = _queue_api(
+            repository,
+            f"actions/workflows/ci.yml/runs?event=merge_group&head_sha={sha}"
+            f"&per_page={MAX_QUEUE_CI_RUNS}",
+        )
+        entries = runs.get("workflow_runs")
+        if (
+            not isinstance(entries, list)
+            or len(entries) != runs.get("total_count")
+            or len(entries) > MAX_QUEUE_CI_RUNS
+        ):
+            _queue_fail("incomplete group CI run listing")
+        # Prefer the newest successful run for this exact ref. A rerun still
+        # in progress cannot establish the required CI PASS by itself.
+        successful = [
+            run for run in entries
+            if run.get("status") == "completed" and run.get("conclusion") == "success"
+        ]
+        if successful:
+            run = max(successful, key=lambda entry: _positive_number(entry.get("id")))
+            targets.append(_queue_target(
+                repository=repository, run=run, ref=ref, pr_number=pr_number
+            ))
+    return targets
+
+
+def resolve_review_targets(
+    *, repository: str, event_name: str, event: dict[str, Any],
+    dispatch_pr_number: str = "",
+) -> list[dict[str, Any]]:
+    """Resolve PR and group status targets from authenticated GitHub observations."""
+    if (event.get("repository") or {}).get("full_name") != repository:
+        _queue_fail("foreign event repository")
+    if event_name == "workflow_run":
+        payload = event.get("workflow_run") or {}
+        run_id = _positive_number(payload.get("id"))
+        group_sha = payload.get("head_sha")
+        run = _queue_api(repository, f"actions/runs/{run_id}")
+        branch, pr_number, _ = _queue_run_identity(
+            run, repository=repository, run_id=run_id, expected_group_sha=group_sha
+        )
+        return [_queue_target(
+            repository=repository, run=run,
+            ref=_queue_api(repository, f"git/ref/heads/{branch}"), pr_number=pr_number
+        )]
+    if event_name in {"pull_request_target", "pull_request_review"}:
+        pr_number = _positive_number((event.get("pull_request") or {}).get("number"))
+    elif event_name == "issue_comment":
+        issue = event.get("issue") or {}
+        if issue.get("pull_request") is None:
+            _queue_fail("comment does not belong to a PR")
+        pr_number = _positive_number(issue.get("number"))
+    elif event_name == "workflow_dispatch":
+        pr_number = _positive_number(dispatch_pr_number)
+    else:
+        _queue_fail("unsupported review target event")
+    return [{
+        "key": f"pr-{pr_number}", "pr_number": pr_number,
+        "group_run_id": "", "group_sha": "",
+    }, *_live_group_targets(repository, pr_number)]
+
+
+def _command_resolve_review_targets(args: argparse.Namespace) -> int:
+    targets = resolve_review_targets(
+        repository=args.repository,
+        event_name=args.event_name,
+        event=_load_json(Path(args.event_file)),
+        dispatch_pr_number=args.dispatch_pr_number,
+    )
+    print("matrix=" + json.dumps({"include": targets}, separators=(",", ":")))
+    return 0
+
 
 
 def _observe_merge_group(
@@ -2040,6 +2177,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     subparsers = parser.add_subparsers(dest="command", required=True)
 
+    resolve = subparsers.add_parser("resolve-review-targets")
+    resolve.add_argument("--repository", required=True)
+    resolve.add_argument("--event-name", required=True)
+    resolve.add_argument("--event-file", required=True)
+    resolve.add_argument("--dispatch-pr-number", default="")
+
     bundle = subparsers.add_parser("bundle")
     bundle.add_argument("--repo", required=True)
     bundle.add_argument("--output-dir", required=True)
@@ -2079,6 +2222,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    if args.command == "resolve-review-targets":
+        return _command_resolve_review_targets(args)
     if args.command == "bundle":
         return _command_bundle(args)
     if args.command == "bundle-materialized":

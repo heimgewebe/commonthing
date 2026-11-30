@@ -88,11 +88,11 @@ class CanonicalTruthContractTests(unittest.TestCase):
         concurrency = review_job["concurrency"]
         self.assertEqual(
             concurrency["group"],
-            "review-evidence-${{ github.event.workflow_run.head_sha || github.event.pull_request.number || github.event.issue.number || inputs.pr_number }}",
+            "review-evidence-${{ matrix.key }}",
         )
         self.assertIs(concurrency["cancel-in-progress"], True)
 
-        eligibility = review_job["if"]
+        eligibility = review_data["jobs"]["resolve-targets"]["if"]
         self.assertIn("github.event_name != 'issue_comment'", eligibility)
         self.assertIn("github.event.issue.pull_request != null", eligibility)
         self.assertIn("github.event.comment.author_association", eligibility)
