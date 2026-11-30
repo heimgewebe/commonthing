@@ -515,5 +515,229 @@ class HoldReleaseVerificationTests(unittest.TestCase):
             self.effective(target)
 
 
+
+class ExternalRecoveryEvidenceTests(unittest.TestCase):
+    """The evidence contract does not itself grant deployment authority."""
+
+    def setUp(self) -> None:
+        self.now = datetime(2026, 11, 30, 12, 0, tzinfo=timezone.utc)
+        self.name = "weltgewebe-postgres-20261130T010000Z"
+        self.root = Path("/home/alex/merges/weltgewebe-production-backups")
+        self.cipher = "a" * 64
+        self.plain = "b" * 64
+
+    @staticmethod
+    def kv(record: dict[str, object]) -> bytes:
+        return ("\n".join(f"{key}={value}" for key, value in record.items()) + "\n").encode()
+
+    def records(self) -> dict[str, bytes]:
+        age = self.kv({
+            "contract": "weltgewebe-postgres-backup-age-v1",
+            "created_at": "2026-11-30T01:00:00Z",
+            "file": self.name + ".sql.gz.age", "sha256": self.cipher,
+            "bytes": 100, "format": "age-encryption.org/v1",
+            "plaintext_file": self.name + ".sql.gz",
+            "plaintext_sha256": self.plain, "recipients": "fixture",
+        })
+        plain = self.kv({
+            "contract": "weltgewebe-postgres-backup-v1",
+            "created_at": "2026-11-30T01:00:00Z",
+            "file": self.name + ".sql.gz", "sha256": self.plain,
+            "bytes": 80,
+            "tables": "domain_accounts,domain_nodes,domain_edges,sessions,passkey_credentials,_sqlx_migrations",
+        })
+        pull = self.kv({
+            "contract": "weltgewebe-offhost-backup-pull-v2",
+            "pulled_at": "2026-11-30T02:00:00Z",
+            "remote_host": "commonserver-backup",
+            "file": self.name + ".sql.gz.age", "sha256": self.cipher,
+            "encryption": "age", "recipients": "fixture",
+            "plaintext_sha256": self.plain, "result": "ok",
+        })
+        pg = self.kv({
+            "kind": "commonthing.postgres-offhost-restore.v1", "result": "ok",
+            "host": "heim-pc", "mode": "isolated-postgres16-network-none",
+            "ciphertext": self.name + ".sql.gz.age",
+            "ciphertext_sha256": self.cipher,
+            "compressed_plaintext_sha256": self.plain,
+            "required_tables": 6, "decrypted_by": "local-age-identity",
+            "created_at": "2026-11-30T05:00:00Z",
+            "pull_receipt_sha256": hashlib.sha256(pull).hexdigest(),
+            "postgres_image_digest": "sha256:" + "c" * 64,
+            "disposable_restore_proof_sha256": "d" * 64,
+        })
+        files = [
+            ("latest-pull.receipt", len(pull), hashlib.sha256(pull).hexdigest()),
+            (self.name + ".sql.gz.age", 100, self.cipher),
+            (self.name + ".age.sha256.manifest", len(age), hashlib.sha256(age).hexdigest()),
+            (self.name + ".sha256.manifest", len(plain), hashlib.sha256(plain).hexdigest()),
+        ]
+        restic = json.dumps({
+            "schema_version": 1, "kind": "commonthing.restic-restore-authority.v1",
+            "result": "pass", "host": "heim-pc", "root_execution": True,
+            "repository": "/var/lib/heim-pc-backup/restic/heim-pc",
+            "snapshot_id": "e" * 64,
+            "snapshot_created_at": "2026-11-30T03:00:00Z",
+            "observed_at": "2026-11-30T04:00:00Z",
+            "restore_mode": "isolated-restic-to-disposable-directory",
+            "restic_restore_exit_code": 0,
+            "restored_files": [
+                {"archive_path": str(self.root / name), "bytes": size, "sha256": sha}
+                for name, size, sha in files
+            ],
+            "source_latest_age_pull_receipt_sha256": hashlib.sha256(pull).hexdigest(),
+            "decrypted_plaintext_sha256": self.plain, "gzip_verified": True,
+            "postgres_import_performed": False,
+            "verified_by": "restic-restore-sha256-equality-age-decryption-gzip",
+        }).encode()
+        return dict(age_manifest=age, plaintext_manifest=plain, pull_receipt=pull,
+                    postgres_receipt=pg, restic_receipt=restic)
+
+    def verify(self, records: dict[str, bytes], *, now: datetime | None = None):
+        return verifier.validate_external_recovery_records(
+            **records, archive_root=self.root, now=now or self.now,
+        )
+
+    def test_exact_restore_chain(self) -> None:
+        records = self.records()
+        result = self.verify(records)
+        self.assertEqual(result["offhost_age_recovery_sha256"],
+                         hashlib.sha256(records["postgres_receipt"]).hexdigest())
+        self.assertEqual(result["restic_authority_sha256"],
+                         hashlib.sha256(records["restic_receipt"]).hexdigest())
+        self.assertEqual(result["ciphertext_sha256"], self.cipher)
+        self.assertNotIn("authorized", result)
+
+    def test_age_receipt_cannot_be_substituted(self) -> None:
+        records = self.records()
+        for old, new in ((b"required_tables=6", b"required_tables=5"),
+                         (b"network-none", b"network-host"),
+                         (b"result=ok", b"result=failed"),
+                         (self.cipher.encode(), b"f" * 64),
+                         (b"host=heim-pc", b"host=commonserver")):
+            with self.subTest(old=old):
+                changed = dict(records)
+                changed["postgres_receipt"] = changed["postgres_receipt"].replace(old, new)
+                with self.assertRaises(verifier.HoldReleaseError):
+                    self.verify(changed)
+
+    def test_restic_must_restore_the_exact_artifacts(self) -> None:
+        for mode in ("missing", "duplicate", "foreign", "bad_hash", "bad_size", "not_restored"):
+            with self.subTest(mode=mode):
+                records = self.records()
+                record = json.loads(records["restic_receipt"])
+                files = record["restored_files"]
+                if mode == "missing":
+                    files.pop()
+                elif mode == "duplicate":
+                    files.append(files[0])
+                elif mode == "foreign":
+                    files[0]["archive_path"] = "/foreign/latest-pull.receipt"
+                elif mode == "bad_hash":
+                    files[2]["sha256"] = "f" * 64
+                elif mode == "bad_size":
+                    files[1]["bytes"] = 101
+                else:
+                    record["restic_restore_exit_code"] = 1
+                records["restic_receipt"] = json.dumps(record).encode()
+                with self.assertRaises(verifier.HoldReleaseError):
+                    self.verify(records)
+
+    def test_freshness_is_measured_from_data_and_execution(self) -> None:
+        records = self.records()
+        self.verify(records, now=self.now + timedelta(hours=36))
+        with self.assertRaises(verifier.HoldReleaseError):
+            self.verify(records, now=self.now + timedelta(hours=39))
+        with self.assertRaises(verifier.HoldReleaseError):
+            self.verify(records, now=self.now - timedelta(hours=8))
+
+    def test_snapshot_cannot_precede_pull_or_follow_observation(self) -> None:
+        for stamp in ("2026-11-30T01:30:00Z", "2026-11-30T04:30:00Z"):
+            records = self.records()
+            record = json.loads(records["restic_receipt"])
+            record["snapshot_created_at"] = stamp
+            records["restic_receipt"] = json.dumps(record).encode()
+            with self.assertRaises(verifier.HoldReleaseError):
+                self.verify(records)
+
+    def test_reject_duplicate_and_unparseable_records(self) -> None:
+        records = self.records()
+        for name, value in (
+            ("pull_receipt", records["pull_receipt"] + b"result=ok\n"),
+            ("restic_receipt", b'{"schema_version":1,"schema_version":1}'),
+            ("age_manifest", b""),
+            ("postgres_receipt", b"\xff"),
+        ):
+            with self.subTest(name=name):
+                changed = dict(records)
+                changed[name] = value
+                with self.assertRaises(verifier.HoldReleaseError):
+                    self.verify(changed)
+
+
+
+    def test_protected_bundle(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            parent = root / "weltgewebe"
+            parent.mkdir(mode=0o700)
+            target = parent / "production-external-recovery.json"
+            bundle = {
+                "schema_version": 1, "kind": "commonthing.external-recovery-evidence.v1",
+                **{name: value.decode("utf-8") for name, value in self.records().items()},
+            }
+            def check():
+                return verifier.read_external_recovery_evidence(
+                    root, expected_uid=os.getuid(), archive_root=self.root, now=self.now,
+                )
+            def write(data):
+                target.write_text(json.dumps(data), encoding="utf-8")
+                target.chmod(0o600)
+            with self.assertRaises(verifier.HoldReleaseError):
+                check()
+            write(bundle)
+            self.assertEqual(check()["ciphertext_sha256"], self.cipher)
+            target.chmod(0o644)
+            with self.assertRaises(verifier.HoldReleaseError):
+                check()
+            target.chmod(0o600)
+            link = parent / "alias"
+            os.link(target, link)
+            with self.assertRaises(verifier.HoldReleaseError):
+                check()
+            link.unlink()
+            target.rename(link)
+            target.symlink_to(link)
+            with self.assertRaises(verifier.HoldReleaseError):
+                check()
+            target.unlink()
+            link.unlink()
+            for changed in (
+                {**bundle, "authorized": True},
+                {**bundle, "schema_version": True},
+                {**bundle, "postgres_receipt": {}},
+                {**bundle, "restic_receipt": "x" * 70000},
+            ):
+                write(changed)
+                with self.assertRaises(verifier.HoldReleaseError):
+                    check()
+
+    def test_read_only_cli_does_not_admit_release(self) -> None:
+        result = self.verify(self.records())
+        buffer = io.StringIO()
+        with mock.patch.object(verifier.os, "geteuid", return_value=0):
+            with mock.patch.object(verifier, "read_external_recovery_evidence", return_value=result):
+                with mock.patch.object(verifier, "read_authorization") as grant:
+                    with mock.patch.object(verifier, "admit_routine_release") as admit:
+                        with redirect_stdout(buffer):
+                            self.assertEqual(verifier.main(["--check-external-recovery"]), 0)
+                    admit.assert_not_called()
+                grant.assert_not_called()
+        receipt = json.loads(buffer.getvalue())
+        self.assertEqual(receipt["status"], "evidence_valid")
+        self.assertFalse(receipt["release_authorized"])
+
+
+
 if __name__ == "__main__":
     unittest.main()

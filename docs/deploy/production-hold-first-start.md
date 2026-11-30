@@ -134,3 +134,145 @@ behaupten, dass ein Mensch eine Nachricht gelesen hat.
 **Verboten:** Die bestehende HOLD-Sperre durch `systemctl enable --now`,
 direktes `docker compose up`, alte Klartext-Pulls oder eine synthetische
 Offline-Identity zu umgehen.
+
+## P0-Zielvertrag (Entwurf, noch nicht aktiviert)
+
+Der vorstehende v1-Vertrag beschreibt den gegenwärtig installierten Freigabepfad.
+Die strukturelle Reparatur vom 30. November 2026 ersetzt nicht den Reconciler,
+sondern dessen versionsgebundene Dauerfreigabe. Bis zur nachgewiesenen
+Aktivierung bleibt v1 unverändert wirksam.
+
+### Dauerentscheidung und exact admission
+
+- Die bestehende root-geschützte Entscheidung wird versionskompatibel um eine
+  ausdrückliche dauerhafte Produktionspolicy erweitert. Einmalige kontrollierte
+  Adoption des neuen Verifiers; kein erneuter Root-CAS für normale Nachfolger.
+  HOLD, Widerruf, fehlende oder beschädigte Policy sperren weiterhin jede neue
+  Deploymentwirkung. Kein Installer und kein Kandidatencommit erteilt sich
+  selbst die Produktionsbefugnis.
+- Der installierte, vertrauensgebundene Validator prüft unter dem vorhandenen
+  Produktionslock den exakten aktuellen Main, vollständige erforderliche
+  CI-Evidenz, Git-/OCI-Identität inklusive Renderer-Wechsel, Recovery-Frische
+  und Änderungsrisiko. Er bindet das Ergebnis atomar an Zielcommit, OCI-Digests,
+  Policy-Version und die tatsächlich geprüften Recovery-Evidenzen. Kein
+  caller-gelieferter PASS und keine ungeprüften Hashfelder. Die vorhandenen
+  Eintrittspunkte (Reconciler, Installer, Aktivator, direkter Deploy-Helfer)
+  bleiben dieselbe Autoritätsgrenze; ein ausdrückliches HOLD entwertet die
+  abgeleitete Zulassung vor jeder weiteren Wirkung.
+- Normale Frontend- und Backendänderungen, gewöhnliche Build-/Dependency-
+  Änderungen und verifizierte immutable Images sind der normale Zulassungsfall.
+  Nicht pauschal jede API-Datei oder jeden OCI-Wechsel als Ausnahme behandeln.
+  Unbekannte bzw. außergewöhnliche, schwer rückgängig zu machende Änderungen
+  (insbesondere destruktive Datenmigration, nicht rückwärtskompatible
+  Persistenzänderung und Erweiterung der Produktionsautorität) separat
+  entscheiden. CI- und Policy-Änderungen dürfen nicht die Prüfung ihrer
+  eigenen Freigabe abschwächen. Keine bloße Pfadliste als Beweis semantischer
+  Rückrollbarkeit. Risikoevidenz und tatsächlicher Diff vom zuletzt erfolgreich
+  ausgelieferten Stand sind maßgeblich; ein nur zugelassener, aber fehlgeschlagener
+  Stand ist keine neue Last-known-good-Baseline.
+
+### Externe Recovery als wiederkehrender, tatsächlich ausgeführter Nachweis
+
+- Die bestehenden Off-host-Pull- und Restic-Dienste auf dem Heim-PC nutzen;
+  keine zweite Backupinfrastruktur. Aus der jüngsten geeigneten Restic-Sicherung
+  die exakte verschlüsselte Kopie und zugehörigen Manifeste in ein isoliertes
+  temporäres Verzeichnis restaurieren, entschlüsseln, Prüfsummen abgleichen und
+  die restaurierten Bytes wirklich in einem Netzwerk-none-PostgreSQL-Container
+  importieren. Erforderliche Tabellen und Wiederherstellungsergebnis prüfen,
+  Container und temporären Klartext entfernen. Ein kombinierter Restore kann
+  beide bisherigen Recovery-Aussagen beweisen; ein bloßer Pull, gzip-Test
+  oder lokaler Produktions-Restore nicht.
+- Aktuellen Off-host-Pull und Alter der restaurierten Daten separat beobachten.
+  Vorgeschlagene Anfangswerte: täglicher echter Restore, maximal 36 Stunden
+  Alter des jüngsten Off-host-Pulls/Backups und 48 Stunden für restaurierte
+  Snapshotdaten sowie den echten externen Restore. Diese Werte sind eine
+  Betriebsentscheidung, vor Aktivierung anhand realer Backupzeitfenster zu
+  prüfen; die bestehenden lokalen 26/192-Stunden-Prüfungen nicht als Ersatz
+  verwenden. Keine Abhängigkeit vom jederzeit eingeschalteten Heim-PC.
+- Nur nichtgeheime, maschinenlesbare, quellgebundene Nachweise über einen
+  vorhandenen authentisierten, eng begrenzten Transport zur Produktion
+  übermitteln. Root-geschützter Import und Validator prüfen Inhalt,
+  Integrität, Quelle, Zeitstempel und Bindung an die restaurierten Artefakte.
+  Kein privater age-/Restic-Schlüssel auf commonserver und keine
+  beliebige Root-Schreibbefugnis des Recovery-Produzenten. Secret-Zugang
+  ausschließlich über den dafür autorisierten technischen Pfad; der aktuelle
+  task_start-Secret-Guard wird nicht durch umformulierte Befehle umgangen.
+
+### Rollout und Abnahme
+
+- Vor Änderungen letzten tatsächlich gesunden Release samt benötigten
+  Artefakten und Rückfallpfad sichern. Nur rückwärtskompatible Migrationen
+  automatisch zulassen, wenn die vorherige Version weiterhin funktioniert.
+  Nach fehlgeschlagener Live-Verifikation kontrolliert zum letzten gesunden
+  kompatiblen Stand zurückkehren; kein automatischer destruktiver DB-Restore.
+  Root-HOLD und Deploymentlock bleiben respektiert.
+- Bestehende State-/Receipt-Ausgabe und unabhängigen Produktionswatcher nutzen:
+  konkrete blockierende Bedingung, Zielidentity und Reparaturauftrag statt
+  neuer Scheduler-/Queue-Wahrheit. Bureau-Intake-Reparatur
+  BUREAU-CONTROL-PLANE-V3-FU-INTAKE-AUTHORITY-CONVERGENCE-20261126 nicht
+  duplizieren; Candidate-Aufnahme ist keine Task-Publikation.
+- Regressionen: normales Backend und verifizierter OCI-Wechsel passieren;
+  falscher Head, fehlende/fehlgeschlagene Required-CI, falsche Imageidentität,
+  stale/missing/manipulierte Recovery-Belege, expliziter HOLD, Widerruf zwischen
+  Admission und Effect, nicht rückrollbare Migration, Main-Advance und
+  Fehler beim Live-Smoke werden kontrolliert behandelt. Für den Rückfallpfad
+  realen isolierten Fehlerfall mit altem funktionsfähigem Stand prüfen.
+- Produktivabnahme: Ausgangsstand Main 86a65876, CI 46306468346 erfolgreich,
+  API live 82ea0628, Reconciler Exit 76. Die Zielrevision zum Zeitpunkt der
+  Auslieferung erneut aus Main bestimmen; keinen bereits überholten SHA
+  erzwingen. Neuer Reconciler muss installiert und auf aktiver Version
+  nachgewiesen sein; reguläre automatische Admission und Rollout ohne
+  erneuten manuellen Root-CAS beobachten. Web/API, tatsächliche OCI-Identität,
+  öffentlicher nativer Schaubild-Renderer im Browser, unabhängiger Watcher
+  und terminale Receipts müssen konvergieren. Eine zweite normale
+  Nachfolgeauslieferung ohne Policyänderung beweist Dauerbefugnis.
+  Keine Merge-/CI-/Health-Gleichsetzung mit Produktivabnahme.
+
+Ist-Stand 30.11.2026: Bureau-Kandidat 21947, Implementierungslane
+c851a3ba0fb98bb12ae014c0c47d1ff2. Frischer echter Off-host-PostgreSQL-Restore
+(Task 982db6aa70d54590b588a5c5) PASS; separater Restic-Zugang derzeit durch
+Secret-Guard vor Ausführung blockiert. Dieser Abschnitt ist ein
+Implementierungsentwurf, keine bereits aktive Produktionspolicy.
+
+### Umgesetzte Recovery-Validierung (Kandidat, nicht produktiv aktiviert)
+
+Der bestehende Python-Verifier besitzt jetzt eine reine Prüfung der tatsächlichen
+Original-Receipts. Keine vorhandene HOLD- oder Routinezulassung verwendet sie
+bereits als neue Autorität.
+
+- Die fünf bereits verwendeten Belegtypen (age- und Klartext-Manifest, Pull-
+  Receipt, tatsächlicher PostgreSQL-Restore und Restic-Restore-Authority)
+  werden als Originalbytes miteinander verbunden. Snapshot, Artefaktpfade,
+  Größen, SHA-256, Containeridentität, Tabellennachweis, Zeitordnung und
+  tatsächliches Restore-Ergebnis müssen zusammenpassen. Verschiedene
+  Backups werden nicht zu einem scheinbar erfolgreichen Restore kombiniert.
+- Der isolierte PostgreSQL-Import und der tatsächliche Restic-Restore dürfen
+  getrennt ausgeführt werden, sofern nachgewiesen dieselben verschlüsselten
+  und entschlüsselten Bytes vorliegen. Das vermeidet einen zweiten Import
+  ohne Informationsgewinn. Der Restic-gzip-Test allein reicht nicht.
+- Die root-geschützte, atomar importierbare Datei
+  `/etc/weltgewebe/production-external-recovery.json` enthält genau
+  `schema_version: 1`, `kind: commonthing.external-recovery-evidence.v1`
+  und fünf Textfelder `age_manifest`, `plaintext_manifest`,
+  `pull_receipt`, `postgres_receipt`, `restic_receipt` mit unveränderten
+  UTF-8-Originalrecords einschließlich ihrer Zeilenenden. Der Reader
+  verwendet die vorhandene sichere Eigentümer-/Dateiprüfung, akzeptiert
+  keine externen Pfad-, UID- oder Uhr-Overrides und beschränkt die Größe.
+  Kein vom Client behaupteter Freigabestatus wird akzeptiert.
+- Der read-only CLI-Modus `--check-external-recovery` liefert bei gültiger
+  Evidenz JSON mit den abgeleiteten Digests und `release_authorized: false`.
+  Er schreibt weder das HOLD noch eine Routinezulassung. Die maximale
+  Nachweis-/Datenfrische von 48 Stunden ist hier zunächst nur im
+  Kandidatenvertrag enthalten; der jüngste laufende Off-host-Pull
+  (36 Stunden) bleibt separat zu prüfen.
+- Der root-geschützte Import ersetzt keine Authentisierung des entfernten
+  Recovery-Produzenten. Der noch zu implementierende begrenzte Importpfad
+  muss die Quelle und tatsächliche Ausführung prüfen; kein beliebiger
+  Benutzer darf die Datei erzeugen oder freigeben. Der private Schlüssel
+  bleibt auf dem Recovery-Host. Kein Secret-Guard-Bypass.
+
+Bureau-Aufgabe `WELTGEWEBE-OS-V1-FU-COMMONTHING-PRODUCTION-ADMISSION-20261130`
+wurde regulär mit serverseitiger Authority publiziert (Revision 1, ready,
+Receipt 7dfa6eb3). Implementierungslane weiterhin c851a3ba0fb98bb12ae014c0c47d1ff2.
+Der aktuelle Produktionsstand wurde noch nicht geändert. Die bestehenden
+Bureau-Übergangs- und Recovery-Produzentenaufgaben bleiben offen.

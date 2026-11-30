@@ -75,7 +75,7 @@ def _check_directory(fd: int, uid: int) -> None:
 
 
 def _read_protected_json(root: Path, filename: str, expected_uid: int, *,
-                         missing_ok: bool = False) -> dict[str, object] | None:
+                         missing_ok: bool = False, max_bytes: int = 4096) -> dict[str, object] | None:
     """Read a single root-controlled JSON object without following links."""
     flags = os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK
     dir_flags = flags | os.O_DIRECTORY
@@ -91,11 +91,11 @@ def _read_protected_json(root: Path, filename: str, expected_uid: int, *,
         before = os.fstat(file_fd)
         if (not stat.S_ISREG(before.st_mode) or before.st_uid != expected_uid
                 or before.st_nlink != 1 or stat.S_IMODE(before.st_mode) != 0o600
-                or not (1 <= before.st_size <= 4096)):
+                or not (1 <= before.st_size <= max_bytes)):
             raise HoldReleaseError("authorization must be an owner-only regular file")
-        raw = os.read(file_fd, 4097)
+        raw = os.read(file_fd, max_bytes + 1)
         after = os.fstat(file_fd)
-        if (len(raw) != before.st_size or len(raw) > 4096 or
+        if (len(raw) != before.st_size or len(raw) > max_bytes or
                 (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns)
                 != (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns)):
             raise HoldReleaseError("authorization changed during read")
@@ -553,6 +553,244 @@ def verify_local_recovery(backup_root: Path = Path("/var/backups/weltgewebe/post
         raise HoldReleaseError("backup or restore evidence unavailable") from exc
 
 
+
+
+# The producer/import boundary must authenticate these records before invoking
+# this validator. Matching self-reported digests alone are not authorization.
+_EXTERNAL_RECOVERY_MAX_HOURS = 48
+_EXTERNAL_TABLES = (
+    "domain_accounts,domain_nodes,domain_edges,sessions,passkey_credentials,_sqlx_migrations"
+)
+
+
+def _recovery_kv(raw: bytes) -> dict[str, str]:
+    if not isinstance(raw, bytes) or not 1 <= len(raw) <= 4096:
+        raise HoldReleaseError("external recovery record size is invalid")
+    try:
+        lines = raw.decode("ascii").removesuffix("\n").split("\n")
+    except UnicodeError as exc:
+        raise HoldReleaseError("external recovery record is not ASCII") from exc
+    pairs: dict[str, str] = {}
+    for line in lines:
+        key, sep, value = line.partition("=")
+        if (not sep or not re.fullmatch(r"[a-z][a-z0-9_]*", key) or key in pairs
+                or not value or any(not 32 <= ord(ch) <= 126 for ch in value)):
+            raise HoldReleaseError("external recovery record has invalid or duplicate fields")
+        pairs[key] = value
+    return pairs
+
+
+def _recovery_stamp(value: object) -> datetime:
+    if not isinstance(value, str):
+        raise HoldReleaseError("external recovery timestamp is missing")
+    try:
+        stamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if stamp.tzinfo is None or stamp.utcoffset() is None:
+            raise ValueError("timezone missing")
+        return stamp.astimezone(timezone.utc)
+    except (ValueError, OverflowError) as exc:
+        raise HoldReleaseError("external recovery timestamp is invalid") from exc
+
+
+def _recovery_fields(record: dict, expected: dict) -> None:
+    for key, value in expected.items():
+        actual = record.get(key)
+        if type(actual) is not type(value) or actual != value:
+            raise HoldReleaseError(f"external recovery field mismatch: {key}")
+
+
+def _recovery_sha(value: object, *, image: bool = False) -> str:
+    if not isinstance(value, str) or not (DIGEST if image else SHA256).fullmatch(value):
+        raise HoldReleaseError("external recovery digest is invalid")
+    return value
+
+
+def _recovery_bytes(value: object) -> int:
+    if not isinstance(value, str) or not re.fullmatch(r"[1-9][0-9]{0,17}", value):
+        raise HoldReleaseError("external recovery artifact size is invalid")
+    return int(value)
+
+
+def validate_external_recovery_records(
+    *, age_manifest: bytes, plaintext_manifest: bytes, pull_receipt: bytes,
+    postgres_receipt: bytes, restic_receipt: bytes, archive_root: Path,
+    now: datetime | None = None,
+) -> dict[str, object]:
+    """Cross-bind existing off-host and Restic evidence; never authorize release.
+
+    Input is the original receipt bytes, not caller-selected hashes. The
+    trusted recovery producer/importer is responsible for authenticating them
+    and obtaining the actual restore results. Independent restore of exactly
+    the same ciphertext plus an actual PostgreSQL import of that ciphertext
+    is sufficient; a gzip check or a producer-local proof alone is not.
+    The archived pull belongs to the restored snapshot. Freshness of the
+    newest ongoing pull must be checked separately at production admission.
+    """
+    now = now or datetime.now(timezone.utc)
+    if now.tzinfo is None or now.utcoffset() is None:
+        raise HoldReleaseError("external recovery reference time lacks timezone")
+    if not archive_root.is_absolute() or ".." in archive_root.parts:
+        raise HoldReleaseError("external recovery archive root is invalid")
+    age = _recovery_kv(age_manifest)
+    plain = _recovery_kv(plaintext_manifest)
+    pull = _recovery_kv(pull_receipt)
+    pg = _recovery_kv(postgres_receipt)
+
+    cipher_name = age.get("file", "")
+    if (len(cipher_name) > 200 or ".." in cipher_name
+            or not re.fullmatch(r"weltgewebe-postgres-[A-Za-z0-9._-]+\.sql\.gz\.age", cipher_name)):
+        raise HoldReleaseError("external recovery backup filename is invalid")
+    plain_name = cipher_name.removesuffix(".age")
+    stem = plain_name.removesuffix(".sql.gz")
+    cipher_sha = _recovery_sha(age.get("sha256"))
+    plain_sha = _recovery_sha(plain.get("sha256"))
+    cipher_size = _recovery_bytes(age.get("bytes"))
+    _recovery_bytes(plain.get("bytes"))
+    _recovery_fields(age, {
+        "contract": "weltgewebe-postgres-backup-age-v1",
+        "format": "age-encryption.org/v1", "plaintext_file": plain_name,
+        "plaintext_sha256": plain_sha,
+    })
+    _recovery_fields(plain, {
+        "contract": "weltgewebe-postgres-backup-v1",
+        "file": plain_name, "tables": _EXTERNAL_TABLES,
+    })
+    for name in ("publication_sequence", "git_commit"):
+        if age.get(name) != plain.get(name):
+            raise HoldReleaseError(f"external recovery manifest mismatch: {name}")
+    if "git_commit" in age and not SHA40.fullmatch(age["git_commit"]):
+        raise HoldReleaseError("external recovery backup source identity is invalid")
+    if "publication_sequence" in age:
+        _recovery_bytes(age["publication_sequence"])
+    _recovery_fields(pull, {
+        "contract": "weltgewebe-offhost-backup-pull-v2",
+        "remote_host": "commonserver-backup", "file": cipher_name,
+        "sha256": cipher_sha, "encryption": "age", "plaintext_sha256": plain_sha,
+        "result": "ok",
+    })
+    if not age.get("recipients") or pull.get("recipients") != age["recipients"]:
+        raise HoldReleaseError("external recovery recipient binding mismatch")
+    pull_sha = hashlib.sha256(pull_receipt).hexdigest()
+    _recovery_fields(pg, {
+        "kind": "commonthing.postgres-offhost-restore.v1", "result": "ok",
+        "host": "heim-pc", "mode": "isolated-postgres16-network-none",
+        "ciphertext": cipher_name, "ciphertext_sha256": cipher_sha,
+        "compressed_plaintext_sha256": plain_sha, "required_tables": "6",
+        "decrypted_by": "local-age-identity", "pull_receipt_sha256": pull_sha,
+    })
+    _recovery_sha(pg.get("postgres_image_digest"), image=True)
+    _recovery_sha(pg.get("disposable_restore_proof_sha256"))
+
+    if not isinstance(restic_receipt, bytes) or not 1 <= len(restic_receipt) <= 8192:
+        raise HoldReleaseError("external Restic receipt size is invalid")
+    try:
+        restic = json.loads(restic_receipt.decode("utf-8"), object_pairs_hook=_unique_pairs)
+    except (ValueError, UnicodeError) as exc:
+        raise HoldReleaseError("external Restic receipt is invalid") from exc
+    if not isinstance(restic, dict):
+        raise HoldReleaseError("external Restic receipt is not an object")
+    _recovery_fields(restic, {
+        "schema_version": 1, "kind": "commonthing.restic-restore-authority.v1",
+        "result": "pass", "host": "heim-pc", "root_execution": True,
+        "repository": "/var/lib/heim-pc-backup/restic/heim-pc",
+        "restore_mode": "isolated-restic-to-disposable-directory",
+        "restic_restore_exit_code": 0, "source_latest_age_pull_receipt_sha256": pull_sha,
+        "decrypted_plaintext_sha256": plain_sha, "gzip_verified": True,
+        "verified_by": "restic-restore-sha256-equality-age-decryption-gzip",
+    })
+    if type(restic.get("postgres_import_performed")) is not bool:
+        raise HoldReleaseError("external Restic import observation is invalid")
+    snapshot_id = _recovery_sha(restic.get("snapshot_id"))
+    expected_files = {
+        str(archive_root / "latest-pull.receipt"): (len(pull_receipt), pull_sha),
+        str(archive_root / cipher_name): (cipher_size, cipher_sha),
+        str(archive_root / (stem + ".age.sha256.manifest")):
+            (len(age_manifest), hashlib.sha256(age_manifest).hexdigest()),
+        str(archive_root / (stem + ".sha256.manifest")):
+            (len(plaintext_manifest), hashlib.sha256(plaintext_manifest).hexdigest()),
+    }
+    restored = restic.get("restored_files")
+    if not isinstance(restored, list) or len(restored) != len(expected_files):
+        raise HoldReleaseError("external Restic artifact set is incomplete")
+    for item in restored:
+        if (not isinstance(item, dict) or set(item) != {"archive_path", "bytes", "sha256"}
+                or not isinstance(item["archive_path"], str)):
+            raise HoldReleaseError("external Restic artifact entry is invalid")
+        expected = expected_files.pop(item["archive_path"], None)
+        if expected is None:
+            raise HoldReleaseError("external Restic artifact path is duplicate or unexpected")
+        _recovery_fields(item, {"bytes": expected[0], "sha256": expected[1]})
+
+    backup_at = _recovery_stamp(age.get("created_at"))
+    if backup_at != _recovery_stamp(plain.get("created_at")):
+        raise HoldReleaseError("external recovery backup timestamp mismatch")
+    pull_at = _recovery_stamp(pull.get("pulled_at"))
+    pg_at = _recovery_stamp(pg.get("created_at"))
+    snapshot_at = _recovery_stamp(restic.get("snapshot_created_at"))
+    restic_at = _recovery_stamp(restic.get("observed_at"))
+    if not (backup_at <= pull_at <= pg_at <= now
+            and pull_at <= snapshot_at <= restic_at <= now):
+        raise HoldReleaseError("external recovery observation chronology is invalid")
+    if any((now - stamp).total_seconds() > _EXTERNAL_RECOVERY_MAX_HOURS * 3600
+           for stamp in (backup_at, snapshot_at, pg_at, restic_at)):
+        raise HoldReleaseError("external recovery data or restore evidence is stale")
+
+    return {
+        "offhost_age_recovery_sha256": hashlib.sha256(postgres_receipt).hexdigest(),
+        "restic_authority_sha256": hashlib.sha256(restic_receipt).hexdigest(),
+        "ciphertext_sha256": cipher_sha,
+        "plaintext_sha256": plain_sha,
+        "snapshot_id": snapshot_id,
+        "backup_created_at": backup_at.isoformat(),
+        "postgres_restored_at": pg_at.isoformat(),
+        "restic_restored_at": restic_at.isoformat(),
+    }
+
+
+
+
+_EXTERNAL_RECOVERY_FILE = "production-external-recovery.json"
+_EXTERNAL_RECOVERY_RECORDS = frozenset({
+    "age_manifest", "plaintext_manifest", "pull_receipt",
+    "postgres_receipt", "restic_receipt",
+})
+
+
+def read_external_recovery_evidence(
+    root: Path = HOLD_ROOT, *, expected_uid: int = 0,
+    archive_root: Path = Path("/home/alex/merges/weltgewebe-production-backups"),
+    now: datetime | None = None,
+) -> dict[str, object]:
+    """Read an atomically imported bundle from the existing trusted root directory.
+
+    Only the future authenticated recovery importer may publish this file.
+    This reader does not authenticate a remote producer, issue a grant or
+    change the existing production policy. The CLI exposes no caller-selected
+    source path, uid, archive root or clock.
+    """
+    bundle = _read_protected_json(
+        root, _EXTERNAL_RECOVERY_FILE, expected_uid, max_bytes=65536,
+    )
+    if (bundle is None
+            or set(bundle) != _EXTERNAL_RECOVERY_RECORDS | {"schema_version", "kind"}):
+        raise HoldReleaseError("external recovery bundle field matrix is invalid")
+    _recovery_fields(bundle, {
+        "schema_version": 1, "kind": "commonthing.external-recovery-evidence.v1",
+    })
+    records = {}
+    for key in _EXTERNAL_RECOVERY_RECORDS:
+        value = bundle[key]
+        if not isinstance(value, str):
+            raise HoldReleaseError("external recovery bundle record is not text")
+        try:
+            records[key] = value.encode("utf-8")
+        except UnicodeError as exc:
+            raise HoldReleaseError("external recovery bundle record encoding is invalid") from exc
+    return validate_external_recovery_records(
+        **records, archive_root=archive_root, now=now,
+    )
+
+
 def admit_routine_release(
     repository: Path, target: str, *, root: Path = HOLD_ROOT,
     expected_uid: int = 0,
@@ -615,6 +853,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--preflight", action="store_true")
+    mode.add_argument("--check-external-recovery", action="store_true")
     mode.add_argument("--approved-commit", action="store_true")
     mode.add_argument("--routine-enabled", action="store_true")
     mode.add_argument("--admit-routine")
@@ -635,6 +874,11 @@ def main(argv: list[str] | None = None) -> int:
         print("production HOLD release verifier must run as root", file=sys.stderr)
         return 1
     try:
+        if args.check_external_recovery:
+            evidence = read_external_recovery_evidence()
+            print(json.dumps({**evidence, "status": "evidence_valid",
+                              "release_authorized": False}, sort_keys=True))
+            return 0
         if args.routine_enabled:
             if read_authorization().get("routine_web_releases") is not True:
                 return 1
