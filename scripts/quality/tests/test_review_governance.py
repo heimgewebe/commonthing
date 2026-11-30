@@ -1937,6 +1937,39 @@ class MergeGroupEvidenceTests(unittest.TestCase):
         )
         self.assertFalse(self._evaluate_group([current_fail, prior_pass], self._proof())["pass"])
 
+    def test_later_negative_on_verified_prior_base_still_blocks(self) -> None:
+        current_pass = _comment(
+            _record(self.bundle, reviewer="reviewer", axis="correctness", risk="R1"),
+            comment_id=1,
+        )
+        prior_fail = _comment({
+            **_record(self.bundle, reviewer="reviewer", axis="correctness", risk="R1", verdict="BLOCKED"),
+            "base_sha": self.prior,
+        }, comment_id=2)
+        for comments in ([current_pass, prior_fail], [prior_fail, current_pass]):
+            self.assertFalse(self._evaluate_group(comments, self._proof())["pass"])
+
+    def test_newer_current_pass_resolves_older_prior_negative(self) -> None:
+        prior_fail = _comment({
+            **_record(self.bundle, reviewer="reviewer", axis="correctness", risk="R1", verdict="BLOCKED"),
+            "base_sha": self.prior,
+        }, comment_id=1)
+        current_pass = _comment(
+            _record(self.bundle, reviewer="reviewer", axis="correctness", risk="R1"),
+            comment_id=2,
+        )
+        self.assertTrue(self._evaluate_group([prior_fail, current_pass], self._proof())["pass"])
+
+    def test_unknown_prior_comparison_disables_all_reuse(self) -> None:
+        valid = self._compare(self.prior, self.base, [
+            {"filename": "docs/other.md", "status": "modified", "sha": "3" * 40},
+        ])
+        unknown = self._compare("4" * 40, self.base, [])
+        unknown["total_commits"] = 2
+        self.assertEqual(_queue_reusable_bases(
+            bundle=self.bundle, prior_comparisons={self.prior: valid, "4" * 40: unknown},
+        ), frozenset())
+
     def test_forwarded_prior_review_reuses_only_exact_head_and_diff(self) -> None:
         comment = _forwarded_comment(
             replace(self.bundle, base_sha=self.prior), reviewer="reviewer", axis="correctness",

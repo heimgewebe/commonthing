@@ -1280,7 +1280,10 @@ def _queue_reusable_bases(
         try:
             files = _queue_compare_files(comparison, base=prior, head=bundle.base_sha)
         except GovernanceError:
-            continue  # no positive authority from an incomplete observation
+            # Do not combine a positive older review with an unknown older
+            # context that may contain a relevant negative verdict. Ordinary
+            # exact-current-base evaluation remains available.
+            return frozenset()
         reviewed_paths = set(bundle.stats.changed_files) | set(bundle.stats.attention_files)
         if _queue_paths(files).isdisjoint(reviewed_paths):
             result.add(prior)
@@ -1652,28 +1655,33 @@ def evaluate_evidence(
         exact.append(record)
 
     latest: dict[tuple[str, str], dict[str, Any]] = {}
-    for record in exact:
-        key = (record["reviewer"].casefold(), record["review_axis"])
-        ordering = (
-            record.get("base_sha") == bundle.base_sha,
+    current_latest: dict[tuple[str, str], dict[str, Any]] = {}
+
+    def ordering(record: dict[str, Any]) -> tuple:
+        return (
             _github_timestamp(record.get("_updated_at")),
             int(record.get("_comment_id", 0)),
             int(record.get("_comment_index", 0)),
             int(record.get("_block_index", 0)),
         )
+
+    for record in exact:
+        key = (record["reviewer"].casefold(), record["review_axis"])
         previous = latest.get(key)
-        if previous is None:
+        if previous is None or ordering(record) >= ordering(previous):
             latest[key] = record
-            continue
-        previous_ordering = (
-            previous.get("base_sha") == bundle.base_sha,
-            _github_timestamp(previous.get("_updated_at")),
-            int(previous.get("_comment_id", 0)),
-            int(previous.get("_comment_index", 0)),
-            int(previous.get("_block_index", 0)),
-        )
-        if ordering >= previous_ordering:
-            latest[key] = record
+        if record.get("base_sha") == bundle.base_sha:
+            previous_current = current_latest.get(key)
+            if previous_current is None or ordering(record) >= ordering(previous_current):
+                current_latest[key] = record
+
+    # A reused positive must never overrule a current-base negative, even
+    # when the older-base attestation is edited later. A later negative on
+    # a verified reusable base still blocks an earlier current-base PASS.
+    if merge_group_proof is not None:
+        for key, record in current_latest.items():
+            if record["verdict"] != "PASS" and latest[key]["verdict"] == "PASS":
+                latest[key] = record
 
     blocking = [record for record in latest.values() if record["verdict"] != "PASS"]
     if blocking:
