@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+from dataclasses import replace
 import hashlib
 import json
+import os
+import shutil
 import re
 import subprocess
 import tempfile
@@ -13,6 +16,10 @@ import yaml
 
 from scripts.quality.review_governance import (
     Bundle,
+    MergeGroupProof,
+    _verify_queue_delta,
+    _queue_reusable_bases,
+    _observe_merge_group,
     DiffStats,
     GARN_FONT_BYTES,
     GARN_FONT_GIT_BLOB,
@@ -1764,6 +1771,208 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(result["unauthorized_evidence_count"], 1)
 
 
+
+class MergeGroupEvidenceTests(unittest.TestCase):
+    repository = "heimgewebe/commonthing"
+    run_id = 1234
+    group = "f" * 40
+    prior = "1" * 40
+
+    def setUp(self) -> None:
+        self.diff = b"diff --git a/docs/example.md b/docs/example.md\n"
+        self.bundle = replace(
+            _bundle(), diff_sha256=hashlib.sha256(self.diff).hexdigest()
+        )
+        self.base = self.bundle.base_sha
+        self.head = self.bundle.head_sha
+        self.branch = f"gh-readonly-queue/main/pr-42-{self.base}"
+        repo = {"full_name": self.repository}
+        self.run = {
+            "id": self.run_id,
+            "event": "merge_group",
+            "path": ".github/workflows/ci.yml",
+            "status": "completed",
+            "conclusion": "success",
+            "repository": repo,
+            "head_repository": repo,
+            "head_sha": self.group,
+            "head_branch": self.branch,
+        }
+        self.pr = {
+            "number": 42, "state": "open", "draft": False,
+            "base": {"sha": self.base, "ref": "main", "repo": repo},
+            "head": {"sha": self.head, "repo": repo},
+            "changed_files": 1,
+        }
+        self.commit = {
+            "sha": self.group,
+            "parents": [{"sha": self.base}, {"sha": self.head}],
+        }
+        self.ref = {
+            "ref": "refs/heads/" + self.branch,
+            "object": {"type": "commit", "sha": self.group},
+        }
+        self.files = [
+            {"filename": "docs/example.md", "status": "modified", "sha": "2" * 40}
+        ]
+        self.comparison = self._compare(self.base, self.group, self.files)
+
+    @staticmethod
+    def _compare(base: str, head: str, files: list[dict]) -> dict:
+        return {
+            "status": "ahead",
+            "base_commit": {"sha": base},
+            "merge_base_commit": {"sha": base},
+            "total_commits": 1,
+            "commits": [{"sha": head}],
+            "files": files,
+        }
+
+    def _verify(self, **overrides) -> None:
+        inputs = {
+            "run": self.run, "repository": self.repository,
+            "run_id": self.run_id, "expected_group_sha": self.group,
+            "bundle": self.bundle, "pr": self.pr, "commit": self.commit,
+            "ref": self.ref, "pr_files": self.files,
+            "comparison": self.comparison, "group_diff": self.diff,
+        }
+        inputs.update(overrides)
+        _verify_queue_delta(**inputs)
+
+    def test_exact_single_pr_merge_delta(self) -> None:
+        self._verify()
+
+    def test_wrong_run_repository_event_workflow_head_or_state(self) -> None:
+        for changes in (
+            {"id": 999}, {"event": "pull_request"},
+            {"path": ".github/workflows/other.yml"}, {"status": "in_progress"},
+            {"conclusion": "failure"}, {"head_sha": "0" * 40},
+            {"head_repository": {"full_name": "other/repo"}},
+            {"head_branch": "main"}, {"head_branch": self.branch + "/extra"},
+            {"head_branch": self.branch.replace("pr-42-", "pr-43-")},
+        ):
+            with self.subTest(changes=changes), self.assertRaises(GovernanceError):
+                self._verify(run={**self.run, **changes})
+
+    def test_wrong_pr_or_multiple_parents_or_obsolete_ref(self) -> None:
+        for overrides in (
+            {"pr": {**self.pr, "state": "closed"}},
+            {"pr": {**self.pr, "draft": True}},
+            {"pr": {**self.pr, "base": {**self.pr["base"], "sha": self.prior}}},
+            {"pr": {**self.pr, "head": {**self.pr["head"], "sha": self.prior}}},
+            {"commit": {**self.commit, "parents": self.commit["parents"] + [{"sha": self.prior}]}},
+            {"commit": {**self.commit, "parents": list(reversed(self.commit["parents"]))}},
+            {"ref": {**self.ref, "object": {"type": "commit", "sha": self.prior}}},
+        ):
+            with self.subTest(overrides=overrides), self.assertRaises(GovernanceError):
+                self._verify(**overrides)
+
+    def test_changed_group_delta_rejects_even_when_pr_head_unchanged(self) -> None:
+        for overrides in (
+            {"group_diff": self.diff + b"unexpected"},
+            {"comparison": {**self.comparison, "files": [{**self.files[0], "sha": "3" * 40}]}},
+            {"comparison": {**self.comparison, "files": self.files * 2}},
+            {"comparison": {**self.comparison, "total_commits": 2}},
+            {"comparison": {**self.comparison, "commits": [{"sha": self.prior}]}},
+            {"comparison": {**self.comparison, "merge_base_commit": {"sha": self.prior}}},
+        ):
+            with self.subTest(overrides=overrides), self.assertRaises(GovernanceError):
+                self._verify(**overrides)
+
+    def test_reuse_only_for_complete_ancestor_compare_without_overlap(self) -> None:
+        disjoint = [
+            {"filename": "docs/other.md", "status": "modified", "sha": "3" * 40}
+        ]
+        compare = self._compare(self.prior, self.base, disjoint)
+        self.assertEqual(
+            _queue_reusable_bases(bundle=self.bundle, prior_comparisons={self.prior: compare}),
+            frozenset({self.prior}),
+        )
+        for invalid in (
+            {**compare, "status": "diverged"},
+            {**compare, "total_commits": 2},
+            {**compare, "files": self.files},
+            {**compare, "files": [{**disjoint[0], "status": "renamed", "previous_filename": "docs/example.md"}]},
+            {**compare, "files": [{"filename": f"docs/{i}.md", "status": "modified", "sha": "3" * 40} for i in range(300)]},
+        ):
+            with self.subTest(invalid=invalid):
+                self.assertEqual(
+                    _queue_reusable_bases(bundle=self.bundle, prior_comparisons={self.prior: invalid}),
+                    frozenset(),
+                )
+
+    def _proof(self, **changes) -> MergeGroupProof:
+        proof = MergeGroupProof(
+            run_id=self.run_id, group_sha=self.group, base_sha=self.base,
+            pr_number=42, head_sha=self.head, diff_sha256=self.bundle.diff_sha256,
+            reusable_bases=frozenset({self.prior}),
+        )
+        return replace(proof, **changes)
+
+    def _evaluate_group(self, comments: list[dict], proof: MergeGroupProof | None) -> dict:
+        return evaluate_evidence(
+            bundle=self.bundle, risk_class="R1", comments=comments,
+            allowed_attesters=ALLOWED_ATTESTERS, merge_group_proof=proof,
+        )
+
+    def test_prior_attestation_reuse_requires_verified_group_proof(self) -> None:
+        record = _record(self.bundle, reviewer="reviewer", axis="correctness", risk="R1")
+        comment = _comment({**record, "base_sha": self.prior})
+        self.assertFalse(self._evaluate_group([comment], None)["pass"])
+        self.assertFalse(self._evaluate_group([comment], self._proof(reusable_bases=frozenset()))["pass"])
+        result = self._evaluate_group([comment], self._proof())
+        self.assertTrue(result["pass"], result["reasons"])
+        self.assertEqual(result["accepted_reviews"][0]["reviewed_base_sha"], self.prior)
+        self.assertEqual(result["merge_group"]["group_sha"], self.group)
+        self.assertEqual(result["binding"]["base_sha"], self.base)
+        with self.assertRaises(GovernanceError):
+            self._evaluate_group([comment], self._proof(head_sha=self.prior))
+
+    def test_current_blocked_review_cannot_be_overwritten_by_reused_pass(self) -> None:
+        record = _record(self.bundle, reviewer="reviewer", axis="correctness", risk="R1")
+        prior_pass = _comment({**record, "base_sha": self.prior}, comment_id=2)
+        current_fail = _comment(
+            _record(self.bundle, reviewer="reviewer", axis="correctness", risk="R1", verdict="BLOCKED"),
+            comment_id=1,
+        )
+        self.assertFalse(self._evaluate_group([current_fail, prior_pass], self._proof())["pass"])
+
+    def test_forwarded_prior_review_reuses_only_exact_head_and_diff(self) -> None:
+        comment = _forwarded_comment(
+            replace(self.bundle, base_sha=self.prior), reviewer="reviewer", axis="correctness",
+        )
+        self.assertFalse(self._evaluate_group([comment], None)["pass"])
+        self.assertTrue(self._evaluate_group([comment], self._proof())["pass"])
+
+    def test_live_ref_drift_after_comparison_is_rejected(self) -> None:
+        # All API observations are materialized fixtures, never a production PASS.
+        calls = {
+            f"actions/runs/{self.run_id}": self.run,
+            "pulls/42": self.pr,
+            f"commits/{self.group}": self.commit,
+            f"compare/{self.base}...{self.group}": self.comparison,
+        }
+        reads = 0
+
+        def api(repo, endpoint, *, raw_diff=False):
+            nonlocal reads
+            self.assertEqual(repo, self.repository)
+            if raw_diff:
+                return self.diff
+            if endpoint == f"git/ref/heads/{self.branch}":
+                reads += 1
+                return self.ref if reads == 1 else {**self.ref, "object": {"type": "commit", "sha": self.prior}}
+            return calls[endpoint]
+
+        with mock.patch("scripts.quality.review_governance._queue_api", side_effect=api):
+            with self.assertRaisesRegex(GovernanceError, "live queue ref changed"):
+                _observe_merge_group(
+                    repository=self.repository, run_id=self.run_id,
+                    expected_group_sha=self.group, bundle=self.bundle,
+                    pr_files=self.files, comments=[], allowed_attesters=ALLOWED_ATTESTERS,
+                )
+
+
 class WorkflowContractTests(unittest.TestCase):
     def setUp(self) -> None:
         self.repo_root = Path(__file__).resolve().parents[3]
@@ -1829,6 +2038,76 @@ class WorkflowContractTests(unittest.TestCase):
             self.workflow,
         )
 
+    def test_queue_review_uses_trusted_workflow_run_and_exact_final_receipt(self) -> None:
+        self.assertEqual(self.workflow_data["on"]["workflow_run"], {
+            "workflows": ["CI"], "types": ["completed"],
+            "branches": ["gh-readonly-queue/main/pr-*"],
+        })
+        self.assertNotIn("merge_group", self.workflow_data["on"])
+        self.assertEqual(self.workflow_data["permissions"]["actions"], "read")
+        self.assertIn("github.event.workflow_run.event == 'merge_group'", self.review_job["if"])
+        self.assertIn("github.event.workflow_run.conclusion == 'success'", self.review_job["if"])
+        self.assertIn("github.event.workflow_run.head_repository.full_name == github.repository", self.review_job["if"])
+        self.assertEqual(self.workflow.count("--merge-group-run-id"), 2)
+        self.assertEqual(self.workflow.count("--pr-files-file"), 2)
+        self.assertIn('status_sha="${group_sha:-${head_sha}}"', self.workflow)
+        self.assertIn('.merge_group.group_sha == $group', self.workflow)
+        self.assertIn('.binding.head_sha == $head', self.workflow)
+        self.assertIn('REFRESH_OUTCOME: ${{ steps.refresh.outcome }}', self.workflow)
+        self.assertIn('"${REFRESH_OUTCOME}" == "success"', self.workflow)
+
+
+    def test_publisher_targets_only_freshly_verified_exact_commit(self) -> None:
+        if not shutil.which("jq"):
+            self.skipTest("jq required to exercise the actual publication script")
+        step = next(
+            step for step in self.review_job["steps"]
+            if step.get("name") == "Publish exact-head gate status"
+        )
+        head = "b" * 40
+        group = "f" * 40
+        for group_sha, status_sha, receipt, refresh, expected in (
+            ("", head, {"pass": True, "binding": {"head_sha": head}}, "success", "success"),
+            (group, group, {"pass": True, "binding": {"head_sha": head}, "merge_group": {"group_sha": group}}, "success", "success"),
+            (group, group, {"pass": True, "binding": {"head_sha": head}}, "success", "failure"),
+            (group, group, {"pass": True, "binding": {"head_sha": head}, "merge_group": {"group_sha": group}}, "failure", "failure"),
+            (group, group, {"pass": True, "binding": {"head_sha": head}, "merge_group": {"group_sha": "0" * 40}}, "success", "failure"),
+            ("", head, {"pass": False, "binding": {"head_sha": head}}, "success", "failure"),
+        ):
+            with self.subTest(group=group_sha, refresh=refresh, expected=expected, receipt=receipt):
+                with tempfile.TemporaryDirectory() as temporary:
+                    root = Path(temporary)
+                    (root / "evaluation.json").write_text(json.dumps(receipt))
+                    gh = root / "gh"
+                    gh.write_text("#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$CAPTURE\"\n")
+                    gh.chmod(0o700)
+                    capture = root / "args"
+                    env = {
+                        **os.environ,
+                        "PATH": str(root) + os.pathsep + os.environ["PATH"],
+                        "CAPTURE": str(capture),
+                        "REPOSITORY": "heimgewebe/commonthing",
+                        "HEAD_SHA": head,
+                        "STATUS_SHA": status_sha,
+                        "GROUP_SHA": group_sha,
+                        "REFRESH_OUTCOME": refresh,
+                        "OUTPUT_DIR": str(root),
+                        "GH_API_VERSION": "2022-11-28",
+                        "REVIEW_EVIDENCE_CONTEXT": "Review evidence gate",
+                        "GITHUB_SERVER_URL": "https://github.com",
+                        "GITHUB_RUN_ID": "1234",
+                    }
+                    subprocess.run(
+                        ["bash", "-c", step["run"]], env=env,
+                        check=True, capture_output=True, text=True,
+                    )
+                    args = capture.read_text().splitlines()
+                    self.assertIn(f"repos/heimgewebe/commonthing/statuses/{status_sha}", args)
+                    self.assertIn(f"state={expected}", args)
+                    self.assertIn("context=Review evidence gate", args)
+                    if group_sha:
+                        self.assertNotIn(f"repos/heimgewebe/commonthing/statuses/{head}", args)
+
     def test_all_actions_are_pinned_to_full_commit_sha(self) -> None:
         action_lines = [
             line.strip()
@@ -1856,7 +2135,7 @@ class WorkflowContractTests(unittest.TestCase):
         concurrency = self.review_job["concurrency"]
         self.assertEqual(
             concurrency["group"],
-            "review-evidence-${{ github.event.pull_request.number || github.event.issue.number || inputs.pr_number }}",
+            "review-evidence-${{ github.event.workflow_run.head_sha || github.event.pull_request.number || github.event.issue.number || inputs.pr_number }}",
         )
         self.assertIs(concurrency["cancel-in-progress"], True)
         eligibility = self.review_job["if"]
@@ -1874,14 +2153,14 @@ class WorkflowContractTests(unittest.TestCase):
             for step in self.review_job["steps"]
             if step.get("name") == "Publish exact-head gate status"
         )
-        self.assertIn("statuses/${head_sha}", evaluate_step["run"])
+        self.assertIn("statuses/${status_sha}", evaluate_step["run"])
         self.assertIn("-f state=pending", evaluate_step["run"])
         self.assertIn('-f context="${REVIEW_EVIDENCE_CONTEXT}"', evaluate_step["run"])
         self.assertEqual(
             publish_step["env"]["HEAD_SHA"],
             "${{ steps.evaluate.outputs.head_sha }}",
         )
-        self.assertIn("statuses/${HEAD_SHA}", publish_step["run"])
+        self.assertIn("statuses/${STATUS_SHA}", publish_step["run"])
         self.assertIn('-f state="${state}"', publish_step["run"])
         self.assertIn("state=success", publish_step["run"])
         self.assertIn("state=failure", publish_step["run"])

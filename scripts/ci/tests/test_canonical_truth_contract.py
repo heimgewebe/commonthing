@@ -88,7 +88,7 @@ class CanonicalTruthContractTests(unittest.TestCase):
         concurrency = review_job["concurrency"]
         self.assertEqual(
             concurrency["group"],
-            "review-evidence-${{ github.event.pull_request.number || github.event.issue.number || inputs.pr_number }}",
+            "review-evidence-${{ github.event.workflow_run.head_sha || github.event.pull_request.number || github.event.issue.number || inputs.pr_number }}",
         )
         self.assertIs(concurrency["cancel-in-progress"], True)
 
@@ -118,14 +118,14 @@ class CanonicalTruthContractTests(unittest.TestCase):
             for step in review_job["steps"]
             if step.get("name") == "Publish exact-head gate status"
         )
-        self.assertIn('statuses/${head_sha}', evaluate_step["run"])
+        self.assertIn('statuses/${status_sha}', evaluate_step["run"])
         self.assertIn('-f state=pending', evaluate_step["run"])
         self.assertIn('-f context="${REVIEW_EVIDENCE_CONTEXT}"', evaluate_step["run"])
         self.assertEqual(
             publish_step["env"]["HEAD_SHA"],
             "${{ steps.evaluate.outputs.head_sha }}",
         )
-        self.assertIn('statuses/${HEAD_SHA}', publish_step["run"])
+        self.assertIn('statuses/${STATUS_SHA}', publish_step["run"])
         self.assertIn('-f state="${state}"', publish_step["run"])
         self.assertIn("state=success", publish_step["run"])
         self.assertIn("state=failure", publish_step["run"])
