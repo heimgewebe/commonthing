@@ -348,3 +348,47 @@ Renderer-Digest sowie Änderungen an CI- und Produktionsautorität gezeigt.
 Das ist ein einmaliger kontrollierter Adoption-Fall und kein Beweis,
 dass die spätere Normalzulassung zusätzliche manuelle Freigaben braucht.
 Der bestehende Reconciler und seine aktuelle Zulassung bleiben unverändert.
+
+### Authentisierter atomarer Recovery-Import (implementierter Kandidat)
+
+Der bestehende Verifier akzeptiert einen signierten Evidence-Envelope über
+`--import-external-recovery` (begrenztes stdin, root-only). Die Signatur
+bindet die unveränderten UTF-8-Bytes des oben definierten Bundles; das
+Transportprotokoll selbst muss keine zusätzlichen Vertrauensbehauptungen
+liefern. Dafür werden OpenSSH-SSHSIG und ein separat gepinnter Ed25519-
+Recovery-Signer verwendet, keine neue allgemeine SSH- oder Rootfreigabe.
+
+Der Envelope enthält exakt `schema_version: 1`,
+`kind: commonthing.signed-recovery-evidence.v1`, `bundle` (originaler
+JSON-Text) und `signature` (armierte SSH-Signatur).
+Namespace: `commonthing-production-recovery-v1`; Principal:
+`heim-pc-commonthing-recovery`. Die root-geschützte Datei
+`/etc/weltgewebe/production-recovery-signer.json` enthält genau
+`schema_version: 1`, `kind: commonthing.recovery-signer.v1` und
+`public_key` (ein Ed25519-Public-Key ohne Kommentar). Diese Datei wird
+ausschließlich über die kontrollierte Adoption eingerichtet; weder
+Envelope noch CLI können einen Schlüssel wählen, erzeugen oder ersetzen.
+
+Der Import prüft Signatur und komplette native v2-Restore-Evidenz, weist
+Rückschritte gegenüber einem noch gültigen authentisierten Beleg ab,
+veröffentlicht nur in der vorhandenen root-geschützten Evidence-Datei,
+atomar und mit fsync und Readback. Identischer Bundle-Inhalt ist idempotent.
+Jeder spätere Read prüft die Signatur gegen den aktuellen Pin erneut; das
+Entfernen oder Ändern des Pins widerruft den alten Nachweis. Das ältere
+unsignierte Diagnoseformat wird ausdrücklich mit
+`source_authenticated: false` ausgewiesen; signed v1-Restic-Diagnosebelege
+werden nicht als native Produzentenevidenz importiert. Die Ausgabe des
+Imports bleibt `release_authorized: false`.
+
+**Noch nicht eingerichtet:** Ein fest gebundener, vertrauenswürdiger
+Recovery-Produzent auf dem Heim-PC muss die tatsächlichen Ausführungen
+und den nativen Root-Nachweis selbst prüfen, bevor er mit einem
+zweckgebundenen Schlüssel signiert. Ein beliebig beschreibbares User-
+Receipt oder ein dem Operator frei zugänglicher Signaturschlüssel ist
+kein hinreichender Produzentenbeweis. Private Schlüssel bleiben außerhalb
+von Git, ChatGPT, Produktionshost und den exportierten Receipts. Der
+vorhandene Backup-Transport ist bislang nur in Richtung Heim-PC
+nachgewiesen; der genaue automatisierte Zustellpfad und die kontrollierte
+Pin-Provisionierung sind noch zu integrieren. Kein zusätzlicher allgemeiner
+SSH-Zugriff wird vorausgesetzt. Auch die aktuelle lokale Produktion hat
+den neuen Verifier noch nicht adoptiert.

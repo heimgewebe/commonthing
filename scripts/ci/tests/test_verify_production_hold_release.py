@@ -842,6 +842,163 @@ class ExternalRecoveryEvidenceTests(unittest.TestCase):
                 with self.assertRaises(verifier.HoldReleaseError):
                     check()
 
+
+    def signed_fixture(self, directory: Path, records: dict[str, bytes]):
+        import shutil
+
+        ssh_keygen = shutil.which("ssh-keygen")
+        if ssh_keygen is None:
+            self.skipTest("OpenSSH ssh-keygen unavailable")
+        key = directory / "fixture-signing-key"
+        subprocess.run([ssh_keygen, "-q", "-t", "ed25519", "-N", "", "-f", str(key)],
+                       check=True, capture_output=True)
+        public_key = key.with_suffix(".pub").read_text().split()
+        root = directory / "etc"
+        parent = root / "weltgewebe"
+        parent.mkdir(parents=True, mode=0o700)
+        signer = parent / "production-recovery-signer.json"
+        signer.write_text(json.dumps({
+            "schema_version": 1, "kind": "commonthing.recovery-signer.v1",
+            "public_key": " ".join(public_key[:2]),
+        }))
+        signer.chmod(0o600)
+        bundle = json.dumps({
+            "schema_version": 1, "kind": "commonthing.external-recovery-evidence.v1",
+            **{name: value.decode("utf-8") for name, value in records.items()},
+        })
+        def sign(text: str, *, namespace="commonthing-production-recovery-v1") -> bytes:
+            result = subprocess.run(
+                [ssh_keygen, "-Y", "sign", "-f", str(key), "-n", namespace],
+                input=text.encode(), check=True, capture_output=True,
+            )
+            return json.dumps({
+                "schema_version": 1, "kind": "commonthing.signed-recovery-evidence.v1",
+                "bundle": text, "signature": result.stdout.decode("ascii"),
+            }).encode()
+        def install(raw: bytes):
+            return verifier.import_external_recovery_evidence(
+                raw, root=root, expected_uid=os.getuid(), archive_root=self.root,
+                now=self.now, ssh_keygen=ssh_keygen,
+            )
+        def read():
+            return verifier.read_external_recovery_evidence(
+                root, expected_uid=os.getuid(), archive_root=self.root,
+                now=self.now, ssh_keygen=ssh_keygen,
+            )
+        return parent, signer, bundle, sign, install, read
+
+    def test_signed_recovery_import(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            parent, signer, bundle, sign, install, read = self.signed_fixture(
+                Path(directory), self.native_records(),
+            )
+            raw = sign(bundle)
+            result = install(raw)
+            self.assertTrue(result["source_authenticated"])
+            self.assertTrue(read()["source_authenticated"])
+            self.assertEqual(read()["ciphertext_sha256"], self.cipher)
+            target = parent / "production-external-recovery.json"
+            self.assertEqual(target.stat().st_mode & 0o777, 0o600)
+            before = target.read_bytes()
+            self.assertEqual(install(raw)["bundle_sha256"], result["bundle_sha256"])
+            self.assertEqual(target.read_bytes(), before)
+            self.assertFalse((parent / "production-hold-release.json").exists())
+            self.assertFalse((parent / verifier.ROUTINE_FILE).exists())
+            signer.unlink()
+            with self.assertRaises(verifier.HoldReleaseError):
+                read()
+
+    def test_signed_recovery_import_rejects_tampering_and_wrong_namespace(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            parent, _, bundle, sign, install, read = self.signed_fixture(
+                Path(directory), self.native_records(),
+            )
+            good = sign(bundle)
+            install(good)
+            target = parent / "production-external-recovery.json"
+            before = target.read_bytes()
+            tampered = json.loads(good)
+            tampered["bundle"] += " "
+            for invalid in (
+                json.dumps(tampered).encode(), sign(bundle, namespace="unrelated"),
+                bundle.encode(), b'{"schema_version":1,"schema_version":1}',
+                b"x" * 131073,
+            ):
+                with self.assertRaises(verifier.HoldReleaseError):
+                    install(invalid)
+                self.assertEqual(target.read_bytes(), before)
+            self.assertTrue(read()["source_authenticated"])
+
+    def test_signed_recovery_import_rejects_older_valid_evidence(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            parent, _, bundle, sign, install, _ = self.signed_fixture(
+                Path(directory), self.native_records(),
+            )
+            install(sign(bundle))
+            old = json.loads(bundle)
+            old["postgres_receipt"] = old["postgres_receipt"].replace(
+                "2026-11-30T05:00:00Z", "2026-11-30T04:30:00Z")
+            target = parent / "production-external-recovery.json"
+            before = target.read_bytes()
+            with self.assertRaises(verifier.HoldReleaseError):
+                install(sign(json.dumps(old)))
+            self.assertEqual(target.read_bytes(), before)
+
+
+    def test_signed_recovery_import_rejects_snapshot_regression(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            parent, _, bundle, sign, install, _ = self.signed_fixture(
+                Path(directory), self.native_records(),
+            )
+            install(sign(bundle))
+            old = json.loads(bundle)
+            old["restic_receipt"] = old["restic_receipt"].replace(
+                "2026-11-30T03:00:00Z", "2026-11-30T02:30:00Z")
+            target = parent / "production-external-recovery.json"
+            before = target.read_bytes()
+            with self.assertRaises(verifier.HoldReleaseError):
+                install(sign(json.dumps(old)))
+            self.assertEqual(target.read_bytes(), before)
+
+    def test_signed_recovery_import_rejects_wrong_pinned_key_and_unsafe_signer(self) -> None:
+        import shutil
+
+        with tempfile.TemporaryDirectory() as directory:
+            parent, signer, bundle, sign, install, read = self.signed_fixture(
+                Path(directory), self.native_records(),
+            )
+            raw = sign(bundle)
+            install(raw)
+            target = parent / "production-external-recovery.json"
+            before = target.read_bytes()
+            signer.chmod(0o644)
+            with self.assertRaises(verifier.HoldReleaseError):
+                read()
+            with self.assertRaises(verifier.HoldReleaseError):
+                install(raw)
+            signer.chmod(0o600)
+            other = Path(directory) / "other-fixture-key"
+            subprocess.run([shutil.which("ssh-keygen"), "-q", "-t", "ed25519",
+                            "-N", "", "-f", str(other)], check=True, capture_output=True)
+            data = json.loads(signer.read_text())
+            data["public_key"] = " ".join(other.with_suffix(".pub").read_text().split()[:2])
+            signer.write_text(json.dumps(data))
+            with self.assertRaises(verifier.HoldReleaseError):
+                read()
+            with self.assertRaises(verifier.HoldReleaseError):
+                install(raw)
+            self.assertEqual(target.read_bytes(), before)
+
+
+    def test_signed_recovery_import_requires_native_producer(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            _, _, bundle, sign, install, _ = self.signed_fixture(
+                Path(directory), self.records(),
+            )
+            with self.assertRaises(verifier.HoldReleaseError):
+                install(sign(bundle))
+
+
     def test_read_only_cli_does_not_admit_release(self) -> None:
         result = self.verify(self.records())
         buffer = io.StringIO()

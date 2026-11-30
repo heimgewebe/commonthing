@@ -847,6 +847,7 @@ def validate_external_recovery_records(
         "ciphertext_sha256": cipher_sha,
         "plaintext_sha256": plain_sha,
         "snapshot_id": snapshot_id,
+        "snapshot_created_at": snapshot_at.isoformat(),
         "backup_created_at": backup_at.isoformat(),
         "postgres_restored_at": pg_at.isoformat(),
         "restic_restored_at": restic_at.isoformat(),
@@ -862,39 +863,217 @@ _EXTERNAL_RECOVERY_RECORDS = frozenset({
 })
 
 
-def read_external_recovery_evidence(
-    root: Path = HOLD_ROOT, *, expected_uid: int = 0,
-    archive_root: Path = Path("/home/alex/merges/weltgewebe-production-backups"),
-    now: datetime | None = None,
-) -> dict[str, object]:
-    """Read an atomically imported bundle from the existing trusted root directory.
+_RECOVERY_SIGNER_FILE = "production-recovery-signer.json"
+_RECOVERY_SIGNER = "heim-pc-commonthing-recovery"
+_RECOVERY_NAMESPACE = "commonthing-production-recovery-v1"
+_SIGNED_RECOVERY_KIND = "commonthing.signed-recovery-evidence.v1"
+_RECOVERY_ENVELOPE_MAX_BYTES = 131072
+_RECOVERY_BUNDLE_MAX_BYTES = 65536
+_RECOVERY_SSH_KEYGEN = "/usr/bin/ssh-keygen"
 
-    Only the future authenticated recovery importer may publish this file.
-    This reader does not authenticate a remote producer, issue a grant or
-    change the existing production policy. The CLI exposes no caller-selected
-    source path, uid, archive root or clock.
-    """
-    bundle = _read_protected_json(
-        root, _EXTERNAL_RECOVERY_FILE, expected_uid, max_bytes=65536,
-    )
-    if (bundle is None
-            or set(bundle) != _EXTERNAL_RECOVERY_RECORDS | {"schema_version", "kind"}):
+
+def _decode_recovery_json(raw: bytes, limit: int) -> dict[str, object]:
+    if not isinstance(raw, bytes) or not 1 <= len(raw) <= limit:
+        raise HoldReleaseError("external recovery JSON size is invalid")
+    try:
+        record = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_pairs)
+    except (ValueError, UnicodeError, RecursionError) as exc:
+        raise HoldReleaseError("external recovery JSON is invalid") from exc
+    if not isinstance(record, dict):
+        raise HoldReleaseError("external recovery JSON is not an object")
+    return record
+
+
+def _recovery_text_bytes(value: object, limit: int) -> bytes:
+    if not isinstance(value, str):
+        raise HoldReleaseError("external recovery record is not text")
+    try:
+        raw = value.encode("utf-8")
+    except UnicodeError as exc:
+        raise HoldReleaseError("external recovery record encoding is invalid") from exc
+    if not 1 <= len(raw) <= limit:
+        raise HoldReleaseError("external recovery record size is invalid")
+    return raw
+
+
+def _validate_recovery_bundle(
+    bundle: dict[str, object], *, archive_root: Path, now: datetime | None,
+) -> dict[str, object]:
+    if set(bundle) != _EXTERNAL_RECOVERY_RECORDS | {"schema_version", "kind"}:
         raise HoldReleaseError("external recovery bundle field matrix is invalid")
     _recovery_fields(bundle, {
         "schema_version": 1, "kind": "commonthing.external-recovery-evidence.v1",
     })
-    records = {}
-    for key in _EXTERNAL_RECOVERY_RECORDS:
-        value = bundle[key]
-        if not isinstance(value, str):
-            raise HoldReleaseError("external recovery bundle record is not text")
-        try:
-            records[key] = value.encode("utf-8")
-        except UnicodeError as exc:
-            raise HoldReleaseError("external recovery bundle record encoding is invalid") from exc
+    records = {key: _recovery_text_bytes(bundle[key], 8192)
+               for key in _EXTERNAL_RECOVERY_RECORDS}
     return validate_external_recovery_records(
         **records, archive_root=archive_root, now=now,
     )
+
+
+def _read_recovery_signer(root: Path, expected_uid: int) -> dict[str, object]:
+    signer = _read_protected_json(root, _RECOVERY_SIGNER_FILE, expected_uid)
+    assert signer is not None
+    if set(signer) != {"schema_version", "kind", "public_key"}:
+        raise HoldReleaseError("external recovery signer field matrix is invalid")
+    _recovery_fields(signer, {"schema_version": 1, "kind": "commonthing.recovery-signer.v1"})
+    key = signer["public_key"]
+    if (not isinstance(key, str)
+            or not re.fullmatch(r"ssh-ed25519 [A-Za-z0-9+/]{40,160}={0,2}", key)):
+        raise HoldReleaseError("external recovery signer public key is invalid")
+    return signer
+
+
+def _verify_signed_recovery_envelope(
+    envelope: dict[str, object], *, signer: dict[str, object],
+    archive_root: Path, now: datetime | None, ssh_keygen: str,
+) -> dict[str, object]:
+    if set(envelope) != {"schema_version", "kind", "bundle", "signature"}:
+        raise HoldReleaseError("signed recovery envelope field matrix is invalid")
+    _recovery_fields(envelope, {"schema_version": 1, "kind": _SIGNED_RECOVERY_KIND})
+    raw = _recovery_text_bytes(envelope["bundle"], _RECOVERY_BUNDLE_MAX_BYTES)
+    signature = _recovery_text_bytes(envelope["signature"], 16384)
+    if (not signature.startswith(b"-----BEGIN SSH SIGNATURE-----\n")
+            or not signature.endswith(b"-----END SSH SIGNATURE-----\n")):
+        raise HoldReleaseError("external recovery signature format is invalid")
+    # OpenSSH receives the exact signed bytes via stdin. The identity,
+    # namespace and key are not chosen by the envelope or command caller.
+    try:
+        with tempfile.TemporaryDirectory(prefix="commonthing-recovery-signature-") as stage:
+            allowed = Path(stage) / "allowed_signers"
+            detached = Path(stage) / "signature"
+            allowed.write_text(f"{_RECOVERY_SIGNER} {signer['public_key']}\n", encoding="ascii")
+            detached.write_bytes(signature)
+            result = subprocess.run(
+                [ssh_keygen, "-Y", "verify", "-f", str(allowed),
+                 "-I", _RECOVERY_SIGNER, "-n", _RECOVERY_NAMESPACE, "-s", str(detached)],
+                input=raw, capture_output=True, check=False, timeout=15,
+            )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise HoldReleaseError("external recovery signature verification unavailable") from exc
+    if result.returncode != 0:
+        raise HoldReleaseError("external recovery signature verification failed")
+    bundle = _decode_recovery_json(raw, _RECOVERY_BUNDLE_MAX_BYTES)
+    evidence = _validate_recovery_bundle(bundle, archive_root=archive_root, now=now)
+    if evidence["restic_evidence_kind"] != "commonthing.restic-artifact-restore.v2":
+        raise HoldReleaseError("signed external recovery requires native Restic artifact evidence")
+    return {**evidence, "source_authenticated": True,
+            "bundle_sha256": hashlib.sha256(raw).hexdigest()}
+
+
+def read_external_recovery_evidence(
+    root: Path = HOLD_ROOT, *, expected_uid: int = 0,
+    archive_root: Path = Path("/home/alex/merges/weltgewebe-production-backups"),
+    now: datetime | None = None, ssh_keygen: str = _RECOVERY_SSH_KEYGEN,
+) -> dict[str, object]:
+    """Read the root-controlled bundle; revalidate its source on every read.
+
+    The legacy unsigned bundle remains diagnostic-only. Signed evidence
+    requires the current root-pinned recovery signing key, not a key
+    supplied by the bundle. This reader cannot grant release authority.
+    """
+    bundle = _read_protected_json(
+        root, _EXTERNAL_RECOVERY_FILE, expected_uid, max_bytes=_RECOVERY_ENVELOPE_MAX_BYTES,
+    )
+    assert bundle is not None
+    if bundle.get("kind") == _SIGNED_RECOVERY_KIND:
+        signer = _read_recovery_signer(root, expected_uid)
+        return _verify_signed_recovery_envelope(
+            bundle, signer=signer, archive_root=archive_root, now=now, ssh_keygen=ssh_keygen,
+        )
+    evidence = _validate_recovery_bundle(bundle, archive_root=archive_root, now=now)
+    return {**evidence, "source_authenticated": False}
+
+
+def import_external_recovery_evidence(
+    raw: bytes, *, root: Path = HOLD_ROOT, expected_uid: int = 0,
+    archive_root: Path = Path("/home/alex/merges/weltgewebe-production-backups"),
+    now: datetime | None = None, ssh_keygen: str = _RECOVERY_SSH_KEYGEN,
+) -> dict[str, object]:
+    """Validate a signed envelope and atomically replace only the recovery input.
+
+    The pinned signer must be provisioned by the controlled adoption path.
+    Neither the envelope nor the root-only import mode changes HOLD, grants,
+    routine admission, signer configuration or deployment state.
+    """
+    now = now or datetime.now(timezone.utc)
+    envelope = _decode_recovery_json(raw, _RECOVERY_ENVELOPE_MAX_BYTES)
+    signer = _read_recovery_signer(root, expected_uid)
+    result = _verify_signed_recovery_envelope(
+        envelope, signer=signer, archive_root=archive_root, now=now, ssh_keygen=ssh_keygen,
+    )
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    root_fd = parent_fd = -1
+    temp_name = None
+    temp_created = False
+    try:
+        root_fd = os.open(root, flags)
+        _check_directory(root_fd, expected_uid)
+        parent_fd = os.open("weltgewebe", flags, dir_fd=root_fd)
+        _check_directory(parent_fd, expected_uid)
+        # Serialize imports, not deployments. Readers see either the entire
+        # previous envelope or the entire newly validated one.
+        fcntl.flock(parent_fd, fcntl.LOCK_EX)
+        previous = _read_protected_json(
+            root, _EXTERNAL_RECOVERY_FILE, expected_uid, missing_ok=True,
+            max_bytes=_RECOVERY_ENVELOPE_MAX_BYTES,
+        )
+        if previous is not None and previous.get("kind") == _SIGNED_RECOVERY_KIND:
+            try:
+                old = _verify_signed_recovery_envelope(
+                    previous, signer=signer, archive_root=archive_root,
+                    now=now, ssh_keygen=ssh_keygen,
+                )
+            except HoldReleaseError:
+                # A stale or revoked envelope does not prevent a fresh,
+                # authenticated replacement. Unsafe file metadata above does.
+                old = None
+            if old is not None:
+                if old["bundle_sha256"] == result["bundle_sha256"]:
+                    if _read_recovery_signer(root, expected_uid) != signer:
+                        raise HoldReleaseError("external recovery signer changed during import")
+                    return result
+                for field in ("backup_created_at", "snapshot_created_at",
+                              "postgres_restored_at", "restic_restored_at"):
+                    if _recovery_stamp(result[field]) < _recovery_stamp(old[field]):
+                        raise HoldReleaseError("external recovery import would regress valid evidence")
+        if _read_recovery_signer(root, expected_uid) != signer:
+            raise HoldReleaseError("external recovery signer changed during import")
+        # A fresh O_EXCL name under the same descriptor prevents path
+        # substitution and makes the replacement durable.
+        import secrets
+        temp_name = ".external-recovery-" + secrets.token_hex(16)
+        descriptor = os.open(
+            temp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+            0o600, dir_fd=parent_fd,
+        )
+        temp_created = True
+        with os.fdopen(descriptor, "wb") as stream:
+            os.fchmod(stream.fileno(), 0o600)
+            stream.write(raw)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temp_name, _EXTERNAL_RECOVERY_FILE, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+        temp_created = False
+        os.fsync(parent_fd)
+        persisted = _read_protected_json(
+            root, _EXTERNAL_RECOVERY_FILE, expected_uid,
+            max_bytes=_RECOVERY_ENVELOPE_MAX_BYTES,
+        )
+        if persisted != envelope or _read_recovery_signer(root, expected_uid) != signer:
+            raise HoldReleaseError("external recovery import readback differs")
+    except OSError as exc:
+        raise HoldReleaseError("external recovery import failed") from exc
+    finally:
+        if temp_created and temp_name is not None and parent_fd >= 0:
+            try:
+                os.unlink(temp_name, dir_fd=parent_fd)
+            except FileNotFoundError:
+                pass
+        for fd in (parent_fd, root_fd):
+            if fd >= 0:
+                os.close(fd)
+    return result
 
 
 def admit_routine_release(
@@ -960,6 +1139,7 @@ def main(argv: list[str] | None = None) -> int:
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--preflight", action="store_true")
     mode.add_argument("--check-external-recovery", action="store_true")
+    mode.add_argument("--import-external-recovery", action="store_true")
     mode.add_argument("--approved-commit", action="store_true")
     mode.add_argument("--routine-enabled", action="store_true")
     mode.add_argument("--admit-routine")
@@ -980,6 +1160,13 @@ def main(argv: list[str] | None = None) -> int:
         print("production HOLD release verifier must run as root", file=sys.stderr)
         return 1
     try:
+        if args.import_external_recovery:
+            evidence = import_external_recovery_evidence(
+                sys.stdin.buffer.read(_RECOVERY_ENVELOPE_MAX_BYTES + 1),
+            )
+            print(json.dumps({**evidence, "status": "evidence_imported",
+                              "release_authorized": False}, sort_keys=True))
+            return 0
         if args.check_external_recovery:
             evidence = read_external_recovery_evidence()
             print(json.dumps({**evidence, "status": "evidence_valid",
