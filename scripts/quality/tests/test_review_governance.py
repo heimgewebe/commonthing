@@ -2041,7 +2041,7 @@ class MergeGroupEvidenceTests(unittest.TestCase):
         }
         with mock.patch(
             "scripts.quality.review_governance._queue_api",
-            side_effect=lambda repo, endpoint: endpoints[endpoint],
+            side_effect=lambda repo, endpoint, **kwargs: endpoints[endpoint],
         ):
             return resolve_review_targets(
                 repository=self.repository, event_name=event_name, event=event,
@@ -2073,19 +2073,43 @@ class MergeGroupEvidenceTests(unittest.TestCase):
                     {"key": "pr-42", "pr_number": 42, "group_run_id": "", "group_sha": ""},
                 ])
 
-    def test_recheck_rejects_foreign_or_incomplete_group_identity(self) -> None:
-        for options in (
-            {"refs": [{**self.ref, "ref": self.ref["ref"].replace("pr-42-", "pr-43-")}]},
-            {"refs": [self.ref, self.ref]},
-            {"runs": {"total_count": 2, "workflow_runs": [self.run]}},
-            {"runs": {"total_count": 1, "workflow_runs": [{**self.run, "event": "pull_request"}]}},
-            {"runs": {"total_count": 1, "workflow_runs": [{**self.run, "head_sha": self.prior}]}},
-            {"runs": {"total_count": 1, "workflow_runs": [
-                {**self.run, "repository": {"full_name": "other/repo"}},
-            ]}},
+    def test_discovery_failure_preserves_pr_and_blocks_known_groups(self) -> None:
+        pr = {"key": "pr-42", "pr_number": 42, "group_run_id": "",
+              "group_sha": "", "discovery_failed": "true"}
+        group = {"key": f"group-{self.group}", "pr_number": 42,
+                 "group_run_id": "", "group_sha": self.group, "discovery_failed": "true"}
+        foreign = {**self.ref, "ref": self.ref["ref"].replace("pr-42-", "pr-43-")}
+        for options, expected in (
+            ({"refs": [foreign]}, [pr]),
+            ({"refs": [self.ref, self.ref]}, [pr, group]),
+            ({"runs": {"total_count": 2, "workflow_runs": [self.run]}}, [pr, group]),
+            ({"runs": {"total_count": 1, "workflow_runs": [
+                {**self.run, "event": "pull_request"}]}}, [pr, group]),
+            ({"runs": {"total_count": 1, "workflow_runs": [
+                {**self.run, "head_sha": self.prior}]}}, [pr, group]),
+            ({"runs": {"total_count": 1, "workflow_runs": [
+                {**self.run, "repository": {"full_name": "other/repo"}}]}}, [pr, group]),
         ):
-            with self.subTest(options=options), self.assertRaises(GovernanceError):
-                self._resolve(**options)
+            with self.subTest(options=options):
+                self.assertEqual(self._resolve(**options), expected)
+
+    def test_discovery_api_errors_do_not_erase_status_targets(self) -> None:
+        event = {"repository": {"full_name": self.repository},
+                 "issue": {"number": 42, "pull_request": {}}}
+        pr = {"key": "pr-42", "pr_number": 42, "group_run_id": "",
+              "group_sha": "", "discovery_failed": "true"}
+        group = {"key": f"group-{self.group}", "pr_number": 42,
+                 "group_run_id": "", "group_sha": self.group, "discovery_failed": "true"}
+        for error in (subprocess.CalledProcessError(1, ["gh", "api"]),
+                      subprocess.TimeoutExpired(["gh", "api"], 45)):
+            for observations, expected in (([error], [pr]), ([[self.ref], error], [pr, group])):
+                with self.subTest(error=type(error).__name__, observations=len(observations)):
+                    with mock.patch(
+                        "scripts.quality.review_governance._queue_api", side_effect=observations
+                    ):
+                        self.assertEqual(resolve_review_targets(
+                            repository=self.repository, event_name="issue_comment", event=event,
+                        ), expected)
 
     def test_late_negative_review_recheck_produces_group_failure_receipt(self) -> None:
         targets = self._resolve("issue_comment")
@@ -2187,6 +2211,16 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertIn("resolve-review-targets", self.workflow)
         self.assertIn("TARGET_GROUP_SHA: ${{ matrix.group_sha }}", self.workflow)
         self.assertIn("TARGET_GROUP_RUN_ID: ${{ matrix.group_run_id }}", self.workflow)
+        self.assertIn("DISCOVERY_FAILED: ${{ matrix.discovery_failed }}", self.workflow)
+        self.assertIn('echo "discovery_failed=${DISCOVERY_FAILED}"', self.workflow)
+        self.assertIn('write_internal_failure "active merge group discovery incomplete"', self.workflow)
+        self.assertIn("steps.evaluate.outputs.discovery_failed != 'true'", self.workflow)
+        publisher = next(step for step in self.review_job["steps"]
+                         if step.get("name") == "Publish exact-head gate status")
+        self.assertIn("steps.evaluate.outputs.status_sha != ''", publisher["if"])
+        self.assertIn('-n "${HEAD_SHA}"', publisher["run"])
+
+
         self.assertEqual(self.workflow.count("--merge-group-run-id"), 2)
         self.assertEqual(self.workflow.count("--pr-files-file"), 2)
         self.assertIn('status_sha="${group_sha:-${head_sha}}"', self.workflow)
@@ -2201,6 +2235,54 @@ class WorkflowContractTests(unittest.TestCase):
             self.assertIn("!cancelled()", step["if"])
 
 
+
+    def test_known_group_discovery_failure_publishes_without_pr_api(self) -> None:
+        if not shutil.which("jq"):
+            self.skipTest("jq required to exercise the actual publication scripts")
+        evaluate = next(step for step in self.review_job["steps"]
+                        if step.get("id") == "evaluate")
+        publish = next(step for step in self.review_job["steps"]
+                       if step.get("name") == "Publish exact-head gate status")
+        group = "f" * 40
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            gh = root / "gh"
+            gh.write_text("#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$CAPTURE\"\n")
+            gh.chmod(0o700)
+            capture = root / "args"
+            env = {
+                **os.environ,
+                "PATH": str(root) + os.pathsep + os.environ["PATH"],
+                "CAPTURE": str(capture),
+                "RUNNER_TEMP": str(root),
+                "GITHUB_OUTPUT": str(root / "outputs"),
+                "REPOSITORY": "heimgewebe/commonthing",
+                "PR_NUMBER": "42",
+                "TARGET_GROUP_RUN_ID": "",
+                "TARGET_GROUP_SHA": group,
+                "DISCOVERY_FAILED": "true",
+                "GH_API_VERSION": "2022-11-28",
+                "REVIEW_EVIDENCE_CONTEXT": "Review evidence gate",
+                "GITHUB_SERVER_URL": "https://github.com",
+                "GITHUB_RUN_ID": "1234",
+            }
+            result = subprocess.run(["bash", "-c", evaluate["run"]], env=env,
+                                    capture_output=True, text=True)
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertFalse(capture.exists(), "failure-only group must not need a PR API read")
+            outputs = dict(line.split("=", 1) for line in
+                           (root / "outputs").read_text().splitlines())
+            self.assertEqual(outputs["status_sha"], group)
+            self.assertNotIn("head_sha", outputs)
+            self.assertEqual(outputs["discovery_failed"], "true")
+            env.update(HEAD_SHA="", GROUP_SHA=outputs["group_sha"],
+                       STATUS_SHA=outputs["status_sha"], REFRESH_OUTCOME="skipped",
+                       OUTPUT_DIR=outputs["output_dir"])
+            subprocess.run(["bash", "-c", publish["run"]], env=env,
+                           check=True, capture_output=True, text=True)
+            args = capture.read_text().splitlines()
+            self.assertIn(f"repos/heimgewebe/commonthing/statuses/{group}", args)
+            self.assertIn("state=failure", args)
 
     def test_publisher_targets_only_freshly_verified_exact_commit(self) -> None:
         if not shutil.which("jq"):
@@ -2220,6 +2302,10 @@ class WorkflowContractTests(unittest.TestCase):
             ("", head, {"pass": False, "binding": {"head_sha": head}}, "success", "failure"),
             (group, group, {"pass": False, "binding": {"head_sha": head},
                             "merge_group": {"group_sha": group}}, "failure", "failure"),
+            ("", head, {"pass": False, "reasons": ["active merge group discovery incomplete"]},
+             "skipped", "failure"),
+            (group, group, {"pass": False, "reasons": ["active merge group discovery incomplete"]},
+             "skipped", "failure"),
         ):
             with self.subTest(group=group_sha, refresh=refresh, expected=expected, receipt=receipt):
                 with tempfile.TemporaryDirectory() as temporary:

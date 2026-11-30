@@ -142,6 +142,7 @@ jobs:
           PR_NUMBER: ${{ matrix.pr_number }}
           TARGET_GROUP_RUN_ID: ${{ matrix.group_run_id }}
           TARGET_GROUP_SHA: ${{ matrix.group_sha }}
+          DISCOVERY_FAILED: ${{ matrix.discovery_failed }}
           REPOSITORY: ${{ github.repository }}
         shell: bash
         run: |
@@ -171,9 +172,28 @@ jobs:
           group_run_id="${TARGET_GROUP_RUN_ID}"
           group_sha="${TARGET_GROUP_SHA}"
           [[ "${pr_number}" =~ ^[1-9][0-9]*$ ]]
-          if [[ -n "${group_run_id}" || -n "${group_sha}" ]]; then
+          if [[ "${DISCOVERY_FAILED}" == "true" ]]; then
+            [[ -z "${group_run_id}" ]]
+            [[ -z "${group_sha}" || "${group_sha}" =~ ^[0-9a-f]{40}$ ]]
+          elif [[ -n "${group_run_id}" || -n "${group_sha}" ]]; then
             [[ "${group_run_id}" =~ ^[1-9][0-9]*$ ]]
             [[ "${group_sha}" =~ ^[0-9a-f]{40}$ ]]
+          fi
+
+          # A trusted resolver has already identified this exact group ref.
+          # Retain its negative publication target even if later PR reads fail.
+          if [[ -n "${group_sha}" ]]; then
+            {
+              echo "discovery_failed=${DISCOVERY_FAILED}"
+              echo "group_sha=${group_sha}"
+              echo "status_sha=${group_sha}"
+              echo "pr_number=${pr_number}"
+              echo "output_dir=${output_dir}"
+            } >> "${GITHUB_OUTPUT}"
+            if [[ "${DISCOVERY_FAILED}" == "true" ]]; then
+              write_internal_failure "active merge group discovery incomplete"
+              exit 1
+            fi
           fi
 
           api_header="X-GitHub-Api-Version: ${GH_API_VERSION}"
@@ -190,6 +210,7 @@ jobs:
 
           status_sha="${group_sha:-${head_sha}}"
           {
+            echo "discovery_failed=${DISCOVERY_FAILED}"
             echo "group_run_id=${group_run_id}"
             echo "group_sha=${group_sha}"
             echo "status_sha=${status_sha}"
@@ -206,6 +227,11 @@ jobs:
             -f description='Exact diff and review evidence are being verified.' \
             -f target_url="${GITHUB_SERVER_URL}/${REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
             >/dev/null
+
+          if [[ "${DISCOVERY_FAILED}" == "true" ]]; then
+            write_internal_failure "active merge group discovery incomplete"
+            exit 1
+          fi
 
           gh api -H "${api_header}" -H 'Accept: application/vnd.github.diff' \
             "${pr_api}" > "${RUNNER_TEMP}/pr.diff"
@@ -396,7 +422,9 @@ jobs:
 
       - name: Refresh current-head evidence before publication
         id: refresh
-        if: ${{ always() && !cancelled() && steps.evaluate.outputs.head_sha != '' }}
+        if: >-
+          ${{ always() && !cancelled() && steps.evaluate.outputs.head_sha != '' &&
+              steps.evaluate.outputs.discovery_failed != 'true' }}
         env:
           GH_TOKEN: ${{ github.token }}
           REPOSITORY: ${{ github.repository }}
@@ -476,7 +504,7 @@ jobs:
           retention-days: 30
 
       - name: Publish exact-head gate status
-        if: ${{ always() && !cancelled() && steps.evaluate.outputs.head_sha != '' }}
+        if: ${{ always() && !cancelled() && steps.evaluate.outputs.status_sha != '' }}
         env:
           GH_TOKEN: ${{ github.token }}
           REPOSITORY: ${{ github.repository }}
@@ -489,7 +517,7 @@ jobs:
         run: |
           set -euo pipefail
           evaluation="${OUTPUT_DIR}/evaluation.json"
-          if [[ "${REFRESH_OUTCOME}" == "success" && -f "${evaluation}" ]] && \
+          if [[ "${REFRESH_OUTCOME}" == "success" && -n "${HEAD_SHA}" && -f "${evaluation}" ]] && \
              jq -e --arg head "${HEAD_SHA}" --arg status "${STATUS_SHA}" --arg group "${GROUP_SHA}" '
                .pass == true and .binding.head_sha == $head and
                (if $group == "" then $status == $head and (.merge_group == null)

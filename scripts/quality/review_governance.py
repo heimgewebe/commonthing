@@ -1290,14 +1290,16 @@ def _queue_reusable_bases(
     return frozenset(result)
 
 
-def _queue_api(repository: str, endpoint: str, *, raw_diff: bool = False) -> Any:
+def _queue_api(
+    repository: str, endpoint: str, *, raw_diff: bool = False, timeout: int = 45,
+) -> Any:
     if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository):
         _queue_fail("invalid repository")
     command = ["gh", "api", "-H", "X-GitHub-Api-Version: 2022-11-28"]
     if raw_diff:
         command += ["-H", "Accept: application/vnd.github.diff"]
     data = subprocess.check_output(
-        command + [f"repos/{repository}/{endpoint}"], timeout=45
+        command + [f"repos/{repository}/{endpoint}"], timeout=timeout
     )
     if len(data) > MAX_ARTIFACT_BYTES:
         _queue_fail("API response exceeds artifact limit")
@@ -1306,6 +1308,7 @@ def _queue_api(repository: str, endpoint: str, *, raw_diff: bool = False) -> Any
 
 MAX_ACTIVE_QUEUE_REFS = 8
 MAX_QUEUE_CI_RUNS = 20
+QUEUE_DISCOVERY_TIMEOUT = 10  # at most 9 calls, below the 3-minute resolver job limit
 
 
 def _positive_number(value: Any) -> int:
@@ -1336,61 +1339,86 @@ def _queue_target(
     }
 
 
-def _live_group_targets(repository: str, pr_number: int) -> list[dict[str, Any]]:
-    """Resolve successful, still-live group CI runs for a changed PR.
+# API failures must never erase the ordinary PR status target. Only
+# validated repository-owned group refs can become failure-status targets.
+_QUEUE_DISCOVERY_ERRORS = (
+    GovernanceError, subprocess.SubprocessError, OSError, ValueError,
+    TypeError, AttributeError,
+)
 
-    No status is published here. The same trusted evaluator re-observes the
-    exact group and current review evidence before it can publish success.
-    Groups whose CI has not yet passed get their own workflow_run event.
-    """
+
+def _live_group_targets(
+    repository: str, pr_number: int,
+) -> tuple[list[dict[str, Any]], bool]:
+    """Observe bounded active groups, retaining known targets on API failure."""
     prefix = f"gh-readonly-queue/main/pr-{pr_number}-"
-    refs = _queue_api(repository, f"git/matching-refs/heads/{prefix}")
+    refs = _queue_api(
+        repository, f"git/matching-refs/heads/{prefix}", timeout=QUEUE_DISCOVERY_TIMEOUT,
+    )
     if not isinstance(refs, list) or len(refs) > MAX_ACTIVE_QUEUE_REFS:
         _queue_fail("incomplete or excessive active group refs")
     targets: list[dict[str, Any]] = []
-    seen: set[str] = set()
+    observed: dict[str, dict[str, Any]] = {}
+    failed = False
     for ref in refs:
         if not isinstance(ref, dict):
-            _queue_fail("malformed active group ref")
+            failed = True
+            continue
         name = ref.get("ref")
-        obj = ref.get("object") or {}
+        obj = ref.get("object")
         branch = name.removeprefix("refs/heads/") if isinstance(name, str) else ""
         match = MERGE_GROUP_BRANCH_RE.fullmatch(branch)
-        sha = obj.get("sha")
+        sha = obj.get("sha") if isinstance(obj, dict) else None
         if (
             match is None
             or int(match.group(1)) != pr_number
             or name != "refs/heads/" + branch
+            or not isinstance(obj, dict)
             or obj.get("type") != "commit"
             or not _queue_sha(sha)
-            or sha in seen
+            or sha in observed
         ):
-            _queue_fail("invalid or duplicate active group ref")
-        seen.add(sha)
-        runs = _queue_api(
-            repository,
-            f"actions/workflows/ci.yml/runs?event=merge_group&head_sha={sha}"
-            f"&per_page={MAX_QUEUE_CI_RUNS}",
-        )
-        entries = runs.get("workflow_runs")
-        if (
-            not isinstance(entries, list)
-            or len(entries) != runs.get("total_count")
-            or len(entries) > MAX_QUEUE_CI_RUNS
-        ):
-            _queue_fail("incomplete group CI run listing")
-        # Prefer the newest successful run for this exact ref. A rerun still
-        # in progress cannot establish the required CI PASS by itself.
-        successful = [
-            run for run in entries
-            if run.get("status") == "completed" and run.get("conclusion") == "success"
-        ]
-        if successful:
-            run = max(successful, key=lambda entry: _positive_number(entry.get("id")))
-            targets.append(_queue_target(
-                repository=repository, run=run, ref=ref, pr_number=pr_number
-            ))
-    return targets
+            failed = True
+            continue
+        observed[sha] = ref
+
+    for sha, ref in observed.items():
+        try:
+            runs = _queue_api(
+                repository,
+                f"actions/workflows/ci.yml/runs?event=merge_group&head_sha={sha}"
+                f"&per_page={MAX_QUEUE_CI_RUNS}",
+                timeout=QUEUE_DISCOVERY_TIMEOUT,
+            )
+            entries = runs.get("workflow_runs")
+            if (
+                not isinstance(entries, list)
+                or len(entries) != runs.get("total_count")
+                or len(entries) > MAX_QUEUE_CI_RUNS
+                or not all(isinstance(entry, dict) for entry in entries)
+            ):
+                _queue_fail("incomplete group CI run listing")
+            successful = [
+                run for run in entries
+                if run.get("status") == "completed" and run.get("conclusion") == "success"
+            ]
+            if successful:
+                run = max(successful, key=lambda entry: _positive_number(entry.get("id")))
+                targets.append(_queue_target(
+                    repository=repository, run=run, ref=ref, pr_number=pr_number
+                ))
+        except _QUEUE_DISCOVERY_ERRORS:
+            failed = True
+
+    if failed:
+        # A partial listing cannot authorize positive publication. All known
+        # exact group refs receive failure-only targets, even without CI IDs.
+        # Unknown refs cannot be addressed safely; the PR head is blocked too.
+        return [{
+            "key": "group-" + sha, "pr_number": pr_number,
+            "group_run_id": "", "group_sha": sha, "discovery_failed": "true",
+        } for sha in observed], True
+    return targets, False
 
 
 def resolve_review_targets(
@@ -1423,10 +1451,21 @@ def resolve_review_targets(
         pr_number = _positive_number(dispatch_pr_number)
     else:
         _queue_fail("unsupported review target event")
-    return [{
+    pr_target = {
         "key": f"pr-{pr_number}", "pr_number": pr_number,
         "group_run_id": "", "group_sha": "",
-    }, *_live_group_targets(repository, pr_number)]
+    }
+    try:
+        targets, failed = _live_group_targets(repository, pr_number)
+    except _QUEUE_DISCOVERY_ERRORS:
+        targets, failed = [], True
+    if failed:
+        # Do not let a previously green PR status survive a failed discovery.
+        # No positive group status may be inferred from absent observations.
+        pr_target["discovery_failed"] = "true"
+        print("merge group discovery incomplete; blocking known targets",
+              file=sys.stderr)
+    return [pr_target, *targets]
 
 
 def _command_resolve_review_targets(args: argparse.Namespace) -> int:
