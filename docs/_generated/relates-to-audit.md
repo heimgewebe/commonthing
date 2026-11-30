@@ -14,10 +14,10 @@ Generated automatically. Do not edit.
 
 | Metrik | Wert |
 | --- | --- |
-| Relationen gesamt | 764 |
+| Relationen gesamt | 767 |
 | — depends_on | 34 |
 | — implements | 1 |
-| — relates_to | 707 |
+| — relates_to | 710 |
 | — supersedes | 13 |
 | — verifies | 9 |
 | relates_to Anteil | 93% |
@@ -32,7 +32,7 @@ _Keine Lücken erkannt._
 
 > Zusammenhängende Gruppen im relates_to-Graphen.
 
-**Cluster 1** (301 Dokumente):
+**Cluster 1** (302 Dokumente):
 
 - `.github/workflows/api.yml`
 - `.github/workflows/basemap-runtime-proof.yml`
@@ -131,6 +131,7 @@ _Keine Lücken erkannt._
 - `docs/deploy/heimserver.deployment.md`
 - `docs/deploy/heimserver.integration.md`
 - `docs/deploy/kubernetes-production-cutover-t044.md`
+- `docs/deploy/manabrew-frontdoor.md`
 - `docs/deploy/map-html-canonical-route.md`
 - `docs/deploy/merge-to-live.md`
 - `docs/deploy/production-hold-first-start.md`

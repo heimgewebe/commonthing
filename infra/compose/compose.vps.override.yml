@@ -106,6 +106,8 @@ services:
       - ../../apps/web/build:/srv/weltgewebe-web:ro
       - caddy_data:/data
       - caddy_config:/config
+      # Dedicated app socket, no additional Docker network or shared app data.
+      - /var/lib/manabrew-frontdoor:/run/manabrew-frontdoor:ro
     environment:
       WELTGEWEBE_BUILD: ${WELTGEWEBE_BUILD:?WELTGEWEBE_BUILD must be set}
     # Caddy sits only on `ingress`, so `api` and `schaubild` resolve to their
