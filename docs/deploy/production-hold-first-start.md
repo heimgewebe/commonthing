@@ -318,17 +318,21 @@ Root-Nachweis enthält absichtlich keine age- oder PostgreSQL-Felder.
 Der bisherige manuell erzeugte v1-Nachweis bleibt nur als Diagnoseformat
 lesbar. Beide Formate sind noch nicht Produktionsautorität.
 
-Der Consumer für dieses Format ist implementiert und getestet. Der
-native Produzent, authentisierte Transport und die dauerhafte
-Produktionszulassung sind weiterhin offen.
+Der native Produzent ist seit Heim-PC #527 (`f350b264`) aktiv installiert.
+Ein echter Root-Restic-Restore und ein echter isolierter PostgreSQL-Import
+derselben Bytes wurden anhand der fünf Originalbelege mit diesem
+Consumer validiert. Der signierte Transport, die produktive Consumer-
+Adoption und die dauerhafte Produktionszulassung sind weiterhin offen.
 
 ### Quellgrenzen-Projektion für die spätere Routinezulassung
 
 `inspect_standing_release_source` ist rein lesend. Sie bindet zwei exakte
 Git-Objekte, prüft Abstammung und beide unveränderlichen Renderer-Locks
-und zeigt bekannte Sondergrenzen an: Datenbankmigration, Produktions-
-autorität, CI-Autorität, Runtime-Infrastruktur oder nicht gewöhnliche
-Dateimodi. Normale Backend-, Frontend-, Test- und Dependency-Änderungen
+und zeigt Sondergrenzen an: Datenbankmigration, Produktions-
+autorität, CI-Autorität, Runtime-Infrastruktur, nicht gewöhnliche
+Dateimodi und unklassifizierte Quellpfade. Unbekannte Pfade sind kein
+Nachweis gewöhnlicher Änderungen. Normale Backend-, Frontend-, Test-
+und Dependency-Änderungen
 sowie ein neuer unveränderlicher Renderer-Lock sind nicht pauschal
 ausgeschlossen. Ein neuer OCI-Digest benötigt trotzdem seine unabhängige
 Registry- und Release-Evidenz.

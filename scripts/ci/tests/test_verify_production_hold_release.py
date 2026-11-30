@@ -310,6 +310,24 @@ class HoldReleaseVerificationTests(unittest.TestCase):
         })
         self.assertFalse(projection["release_authorized"])
 
+    def test_standing_source_flags_unclassified_and_build_authority_paths(self) -> None:
+        repo, base = self.fixture_repo()
+        self.change(repo, "Makefile")
+        self.change(repo, "scripts/backup-producer.py")
+        self.change(repo, "apps/web/Dockerfile")
+        self.change(repo, "apps/api/build.rs")
+        self.change(repo, "apps/web/package.json")
+        self.change(repo, "apps/api/src/domain.rs")
+        target = self.change(repo, "docs/release.md")
+        projection = verifier.inspect_standing_release_source(
+            repo, base, target, expected_uid=self.uid,
+        )
+        self.assertEqual(projection["boundary_paths"], {
+            "runtime-infrastructure": ["apps/api/build.rs", "apps/web/Dockerfile"],
+            "unclassified-source": ["Makefile", "scripts/backup-producer.py"],
+        })
+        self.assertFalse(projection["release_authorized"])
+
     def test_standing_source_does_not_confuse_admitted_with_healthy_baseline(self) -> None:
         repo, base = self.fixture_repo()
         admitted = self.change(repo, "apps/api/src/domain.rs")
@@ -1018,6 +1036,35 @@ class ExternalRecoveryEvidenceTests(unittest.TestCase):
             self.assertEqual(target.read_bytes(), before)
 
 
+    def test_signed_recovery_import_rejects_pull_regression(self) -> None:
+        records = self.native_records()
+        with tempfile.TemporaryDirectory() as directory:
+            parent, _, bundle, sign, install, _ = self.signed_fixture(Path(directory), records)
+            install(sign(bundle))
+            old_pull = records["pull_receipt"]
+            new_pull = old_pull.replace(b"2026-11-30T02:00:00Z", b"2026-11-30T01:45:00Z")
+            old_sha = hashlib.sha256(old_pull).hexdigest()
+            new_sha = hashlib.sha256(new_pull).hexdigest()
+            records["pull_receipt"] = new_pull
+            records["postgres_receipt"] = records["postgres_receipt"].replace(
+                old_sha.encode(), new_sha.encode(),
+            )
+            restic = json.loads(records["restic_receipt"])
+            restic["source_latest_age_pull_receipt_sha256"] = new_sha
+            for item in restic["restored_files"]:
+                if item["archive_path"].endswith("/latest-pull.receipt"):
+                    item.update(bytes=len(new_pull), sha256=new_sha)
+            records["restic_receipt"] = json.dumps(restic).encode()
+            self.assertEqual(self.verify(records)["pull_completed_at"],
+                             "2026-11-30T01:45:00+00:00")
+            earlier = json.loads(bundle)
+            earlier.update({name: value.decode("utf-8") for name, value in records.items()})
+            target = parent / "production-external-recovery.json"
+            before = target.read_bytes()
+            with self.assertRaisesRegex(verifier.HoldReleaseError, "regress"):
+                install(sign(json.dumps(earlier)))
+            self.assertEqual(target.read_bytes(), before)
+
     def test_signed_recovery_import_rejects_snapshot_regression(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             parent, _, bundle, sign, install, _ = self.signed_fixture(
@@ -1085,6 +1132,56 @@ class ExternalRecoveryEvidenceTests(unittest.TestCase):
             ), evidence)
             read.assert_called_once_with(self.root, expected_uid=os.getuid(), now=self.now)
             local.assert_called_once_with(expected_uid=os.getuid(), now=self.now)
+
+    def test_standing_recovery_real_signed_and_local_fixture_chain(self) -> None:
+        import functools
+        import shutil
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            parent, _, bundle, sign, install, _ = self.signed_fixture(
+                root, self.native_records(),
+            )
+            installed = install(sign(bundle))
+            backup = root / "local-backup"
+            proofs = backup / "proofs"
+            proofs.mkdir(parents=True, mode=0o700)
+            backup.chmod(0o700)
+            stem = "weltgewebe-postgres-local-fixture"
+            dump = backup / (stem + ".sql.gz")
+            dump.write_bytes(b"fixture local backup")
+            digest = hashlib.sha256(dump.read_bytes()).hexdigest()
+            (backup / (stem + ".sha256.manifest")).write_bytes(self.kv({
+                "contract": "weltgewebe-postgres-backup-v1",
+                "created_at": (self.now - timedelta(hours=2)).isoformat(),
+                "file": dump.name, "sha256": digest, "bytes": dump.stat().st_size,
+            }))
+            local_proof = proofs / (stem + ".restore-proof")
+            local_proof.write_bytes(self.kv({
+                "contract": "weltgewebe-postgres-restore-proof-v1",
+                "created_at": (self.now - timedelta(hours=1)).isoformat(),
+                "backup_file": dump.name, "backup_sha256": digest, "result": "ok",
+            }))
+            # Redirect only filesystem/tool locations. Both production
+            # validators run their real parsing, signature and digest checks.
+            read_actual = functools.partial(
+                verifier.read_external_recovery_evidence,
+                archive_root=self.root, ssh_keygen=shutil.which("ssh-keygen"),
+            )
+            local_actual = functools.partial(verifier.verify_local_recovery, backup)
+            with (mock.patch.object(verifier, "read_external_recovery_evidence",
+                                    wraps=read_actual),
+                  mock.patch.object(verifier, "verify_local_recovery", wraps=local_actual)):
+                result = verifier.verify_standing_recovery(
+                    root=parent.parent, expected_uid=os.getuid(), now=self.now,
+                )
+                self.assertEqual(result["bundle_sha256"], installed["bundle_sha256"])
+                self.assertTrue(result["source_authenticated"])
+                local_proof.unlink()
+                with self.assertRaises(verifier.HoldReleaseError):
+                    verifier.verify_standing_recovery(
+                        root=parent.parent, expected_uid=os.getuid(), now=self.now,
+                    )
 
     def test_standing_recovery_refuses_unsigned_legacy_or_old_pull(self) -> None:
         evidence = {

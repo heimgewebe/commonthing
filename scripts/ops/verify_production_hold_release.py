@@ -407,7 +407,7 @@ def verify_routine_source(repository: Path, grant: dict[str, object], target: st
 def inspect_standing_release_source(
     repository: Path, base: str, target: str, *, expected_uid: int = 0,
 ) -> dict[str, object]:
-    """Project known exceptional change boundaries, not release authority.
+    """Project exceptional and unclassified change boundaries, not release authority.
 
     The caller must bind base to the independently verified last healthy
     deployment (not the last admitted target). Application-level data
@@ -453,18 +453,43 @@ def inspect_standing_release_source(
         if (fields[0] not in (b":000000", b":100644")
                 or fields[1] not in (b"000000", b"100644")):
             flag("nonordinary-file-mode", path)
+        known_boundary = False
         if path.startswith("apps/api/migrations/"):
             flag("database-migration", path)
+            known_boundary = True
         if path.startswith("scripts/ops/"):
             flag("production-authority", path)
+            known_boundary = True
         if (path.startswith((".github/", "scripts/preflight/"))
                 or (path.startswith("scripts/ci/") and not path.startswith("scripts/ci/tests/"))):
             flag("ci-authority", path)
+            known_boundary = True
         if ((path.startswith(("infra/", "runtime/", "platform/", "configs/"))
                 and path != LOCK_SOURCE_PATH)
-                or path in ("apps/api/Dockerfile", "apps/api/entrypoint.sh")
-                or path.startswith(".env")):
+                or path in ("apps/api/Dockerfile", "apps/api/entrypoint.sh",
+                            "apps/api/build.rs", "apps/web/Dockerfile",
+                            "apps/web/Caddyfile.container", "apps/web/.npmrc")
+                or path.startswith((".env", "apps/web/.env"))):
             flag("runtime-infrastructure", path)
+            known_boundary = True
+        # Unknown source paths must never become ordinary merely because
+        # they were omitted from the list of known exceptional boundaries.
+        # Ordinary application/dependency paths still need a separate
+        # compatibility proof. This projection itself never authorizes.
+        ordinary = (
+            path.startswith(("apps/api/src/", "apps/api/tests/",
+                             "apps/web/src/", "apps/web/tests/", "apps/web/static/",
+                             "scripts/ci/tests/"))
+            or (path.startswith("docs/") and path.endswith(".md"))
+            or path in (LOCK_SOURCE_PATH, "Cargo.toml", "Cargo.lock",
+                        "apps/api/Cargo.toml", "apps/api/Cargo.lock",
+                        "apps/web/package.json", "apps/web/pnpm-lock.yaml",
+                        "package.json", "pnpm-lock.yaml", "README.md",
+                        "apps/api/README.md", "apps/web/README.md",
+                        "policies/performance.v1.json")
+        )
+        if not known_boundary and not ordinary:
+            flag("unclassified-source", path)
 
     return {
         "base_commit": base,
@@ -1120,8 +1145,9 @@ def import_external_recovery_evidence(
                     if _read_recovery_signer(root, expected_uid) != signer:
                         raise HoldReleaseError("external recovery signer changed during import")
                     return result
-                for field in ("backup_created_at", "snapshot_created_at",
-                              "postgres_restored_at", "restic_restored_at"):
+                for field in ("backup_created_at", "pull_completed_at",
+                              "snapshot_created_at", "postgres_restored_at",
+                              "restic_restored_at"):
                     if _recovery_stamp(result[field]) < _recovery_stamp(old[field]):
                         raise HoldReleaseError("external recovery import would regress valid evidence")
         if _read_recovery_signer(root, expected_uid) != signer:
