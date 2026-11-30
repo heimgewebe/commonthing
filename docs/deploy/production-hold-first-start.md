@@ -392,3 +392,33 @@ nachgewiesen; der genaue automatisierte Zustellpfad und die kontrollierte
 Pin-Provisionierung sind noch zu integrieren. Kein zusätzlicher allgemeiner
 SSH-Zugriff wird vorausgesetzt. Auch die aktuelle lokale Produktion hat
 den neuen Verifier noch nicht adoptiert.
+
+### Exakter Required-Gate-Attempt und Recovery-Frische
+
+Der bestehende `verify_main_ci`-Pfad prüft zusätzlich zur erfolgreichen
+Workflow-Conclusion den tatsächlichen Job `Required merge gate` des
+exakten jüngsten Main-Push-Attempts. Die GitHub-Jobs-Antwort muss vollständig
+sein; Job, Run-ID, Attempt, Head-SHA und Erfolg müssen übereinstimmen.
+Ein erneutes Lesen des Run-Zustands verweigert Zulassung bei einem
+zwischenzeitlich begonnenen oder abgeschlossenen neueren Attempt.
+Das bisherige v1-Routine-Receipt behält sein ABI (CI-Run-ID).
+Dies ist keine zusätzliche Review- oder manuelle Freigabeanforderung.
+
+`verify_standing_recovery` verbindet die authentisierte native Restic-
+und PostgreSQL-Evidenz mit dem bereits vorhandenen lokalen Backup- und
+Restore-Vertrag. Der archivierte, tatsächlich restaurierte Pull und
+sein Backup müssen beide höchstens 36 Stunden alt sein. Die 48-Stunden-
+Diagnosegrenze bleibt unverändert. Ein frischer archivierter Pull beweist
+mindestens einen aktuellen erfolgreichen Pull, nicht zwingend den
+allerneuesten laufenden Pull. Wenn nur ein neuerer, noch nicht im
+Restic-Snapshot gebundener Pull die 36-Stunden-Grenze erfüllt, ist
+zusätzliche authentisierte aktuelle Pull-Evidenz erforderlich; der
+Kandidat behauptet diese derzeit nicht.
+
+Der neue Recovery-Evaluator ist noch nicht an aktive Routinezulassung
+angeschlossen. Dauerhaftes Root-Opt-in, tatsächlich gesunde Baseline,
+Kompatibilitäts- und Rückfallnachweis, OCI-Evidenz und produktive
+Adoption bleiben notwendige Integrationsarbeiten. Der bestehende
+Deploy-Helper erzwingt Main und kann keinen älteren gesunden Release
+als Rollback aktivieren; ein bloßer alter SHA ist deshalb kein
+funktionsfähiger Rückfallplan.

@@ -453,6 +453,79 @@ class HoldReleaseVerificationTests(unittest.TestCase):
             with self.assertRaises(verifier.HoldReleaseError):
                 verifier.select_main_ci_run({"workflow_runs": [run, pending]}, COMMIT)
 
+    @staticmethod
+    def main_ci_run_fixture() -> dict:
+        return {
+            "head_sha": COMMIT, "head_branch": "main", "event": "push",
+            "path": ".github/workflows/ci.yml",
+            "repository": {"full_name": "heimgewebe/commonthing"},
+            "head_repository": {"full_name": "heimgewebe/commonthing"},
+            "run_number": 10, "run_attempt": 2, "id": 123,
+            "status": "completed", "conclusion": "success",
+        }
+
+    @staticmethod
+    def required_gate_fixture() -> dict:
+        return {
+            "id": 456, "name": "Required merge gate", "head_sha": COMMIT,
+            "run_id": 123, "run_attempt": 2, "status": "completed",
+            "conclusion": "success",
+        }
+
+    def test_required_main_gate_exact_attempt(self) -> None:
+        run = self.main_ci_run_fixture()
+        job = self.required_gate_fixture()
+        runs = {"workflow_runs": [run]}
+        jobs = {"total_count": 1, "jobs": [job]}
+        with (mock.patch.object(verifier, "fetch_main_ci_runs", return_value=runs) as fetch,
+              mock.patch.object(verifier, "fetch_main_ci_jobs", return_value=jobs) as fetch_jobs):
+            self.assertEqual(verifier.verify_required_main_ci(COMMIT), {
+                "ci_run_id": 123, "ci_run_attempt": 2, "required_gate_job_id": 456,
+            })
+            self.assertEqual(fetch.call_args_list, [mock.call(COMMIT), mock.call(COMMIT)])
+            fetch_jobs.assert_called_once_with(123, 2)
+            self.assertEqual(verifier.verify_main_ci(COMMIT), 123)
+
+    def test_required_main_gate_rejects_missing_stale_or_skipped_job(self) -> None:
+        job = self.required_gate_fixture()
+        for field, value in (
+            ("head_sha", "f" * 40), ("run_id", 124), ("run_attempt", 1),
+            ("status", "queued"), ("conclusion", "skipped"), ("conclusion", "failure"),
+            ("id", True), ("name", "Other job"),
+        ):
+            with self.subTest(field=field, value=value):
+                changed = dict(job, **{field: value})
+                with self.assertRaises(verifier.HoldReleaseError):
+                    verifier.select_required_main_ci_job(
+                        {"total_count": 1, "jobs": [changed]}, COMMIT, 123, 2,
+                    )
+        for payload in (
+            {"total_count": 0, "jobs": []},
+            {"total_count": 2, "jobs": [job]},
+            {"total_count": 2, "jobs": [job, job]},
+            {"total_count": 101, "jobs": [job]},
+            {"total_count": True, "jobs": [job]},
+        ):
+            with self.subTest(payload=payload):
+                with self.assertRaises(verifier.HoldReleaseError):
+                    verifier.select_required_main_ci_job(payload, COMMIT, 123, 2)
+
+    def test_required_main_gate_rerun_race_denies_admission(self) -> None:
+        run = self.main_ci_run_fixture()
+        job = self.required_gate_fixture()
+        for newer in (
+            dict(run, run_attempt=3, status="in_progress", conclusion=None),
+            dict(run, run_attempt=3),
+            dict(run, run_number=11, id=124, run_attempt=1),
+        ):
+            with self.subTest(newer=newer):
+                with (mock.patch.object(verifier, "fetch_main_ci_runs", side_effect=[
+                    {"workflow_runs": [run]}, {"workflow_runs": [run, newer]},
+                ]), mock.patch.object(verifier, "fetch_main_ci_jobs",
+                                      return_value={"total_count": 1, "jobs": [job]})):
+                    with self.assertRaises(verifier.HoldReleaseError):
+                        verifier.verify_required_main_ci(COMMIT)
+
     def test_local_recovery_requires_current_real_file_and_restore_record(self) -> None:
         backup = self.root / "backups"
         backup.mkdir()
@@ -998,6 +1071,54 @@ class ExternalRecoveryEvidenceTests(unittest.TestCase):
             with self.assertRaises(verifier.HoldReleaseError):
                 install(sign(bundle))
 
+
+    def test_standing_recovery_uses_authenticated_native_chain_and_local_recovery(self) -> None:
+        evidence = {
+            **self.verify(self.native_records()), "source_authenticated": True,
+            "bundle_sha256": "f" * 64,
+        }
+        with (mock.patch.object(verifier, "read_external_recovery_evidence",
+                                return_value=evidence) as read,
+              mock.patch.object(verifier, "verify_local_recovery") as local):
+            self.assertEqual(verifier.verify_standing_recovery(
+                root=self.root, expected_uid=os.getuid(), now=self.now,
+            ), evidence)
+            read.assert_called_once_with(self.root, expected_uid=os.getuid(), now=self.now)
+            local.assert_called_once_with(expected_uid=os.getuid(), now=self.now)
+
+    def test_standing_recovery_refuses_unsigned_legacy_or_old_pull(self) -> None:
+        evidence = {
+            **self.verify(self.native_records()), "source_authenticated": True,
+            "bundle_sha256": "f" * 64,
+        }
+        for changed in (
+            dict(evidence, source_authenticated=False),
+            dict(evidence, source_authenticated=1),
+            dict(evidence, restic_evidence_kind="commonthing.restic-restore-authority.v1"),
+            dict(evidence, bundle_sha256=""),
+            dict(evidence, pull_completed_at=(self.now - timedelta(hours=37)).isoformat()),
+            dict(evidence, backup_created_at=(self.now - timedelta(hours=37)).isoformat()),
+            dict(evidence, pull_completed_at=(self.now + timedelta(seconds=1)).isoformat()),
+        ):
+            with self.subTest(changed=changed):
+                with (mock.patch.object(verifier, "read_external_recovery_evidence",
+                                        return_value=changed),
+                      mock.patch.object(verifier, "verify_local_recovery") as local):
+                    with self.assertRaises(verifier.HoldReleaseError):
+                        verifier.verify_standing_recovery(now=self.now)
+                    local.assert_not_called()
+
+    def test_standing_recovery_requires_current_local_backup_and_restore(self) -> None:
+        evidence = {
+            **self.verify(self.native_records()), "source_authenticated": True,
+            "bundle_sha256": "f" * 64,
+        }
+        with (mock.patch.object(verifier, "read_external_recovery_evidence",
+                                return_value=evidence),
+              mock.patch.object(verifier, "verify_local_recovery",
+                                side_effect=verifier.HoldReleaseError("local restore missing"))):
+            with self.assertRaisesRegex(verifier.HoldReleaseError, "local restore missing"):
+                verifier.verify_standing_recovery(now=self.now)
 
     def test_read_only_cli_does_not_admit_release(self) -> None:
         result = self.verify(self.records())

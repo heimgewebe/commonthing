@@ -531,8 +531,70 @@ def fetch_main_ci_runs(commit: str, *, token: str | None = None) -> object:
     return payload
 
 
+def select_required_main_ci_job(payload: object, commit: str,
+                                run_id: int, attempt: int) -> int:
+    """Verify the required gate in the exact workflow attempt, not a prior run."""
+    if (not SHA40.fullmatch(commit) or type(run_id) is not int or run_id <= 0
+            or type(attempt) is not int or attempt <= 0
+            or not isinstance(payload, dict) or not isinstance(payload.get("jobs"), list)
+            or type(payload.get("total_count")) is not int
+            or not 1 <= payload["total_count"] <= 100
+            or payload["total_count"] != len(payload["jobs"])):
+        raise HoldReleaseError("exact main CI jobs response is incomplete or invalid")
+    matches = [
+        job for job in payload["jobs"]
+        if isinstance(job, dict) and job.get("name") == "Required merge gate"
+    ]
+    if len(matches) != 1:
+        raise HoldReleaseError("exact main required merge gate missing or ambiguous")
+    gate = matches[0]
+    if (gate.get("head_sha") != commit
+            or type(gate.get("run_id")) is not int or gate["run_id"] != run_id
+            or type(gate.get("run_attempt")) is not int or gate["run_attempt"] != attempt
+            or gate.get("status") != "completed" or gate.get("conclusion") != "success"
+            or type(gate.get("id")) is not int or gate["id"] <= 0):
+        raise HoldReleaseError("exact main required merge gate has not succeeded")
+    return gate["id"]
+
+
+def fetch_main_ci_jobs(run_id: int, attempt: int) -> object:
+    if type(run_id) is not int or run_id <= 0 or type(attempt) is not int or attempt <= 0:
+        raise HoldReleaseError("invalid main CI attempt identity")
+    url = ("https://api.github.com/repos/heimgewebe/commonthing/actions/runs/"
+           f"{run_id}/attempts/{attempt}/jobs?per_page=100")
+    request = urllib.request.Request(url, headers={
+        "Accept": "application/vnd.github+json",
+        "User-Agent": "commonthing-production-reconciler",
+    })
+    try:
+        with urllib.request.urlopen(request, timeout=12) as response:
+            raw = response.read(2_097_153)
+        if len(raw) > 2_097_152:
+            raise HoldReleaseError("main CI jobs evidence exceeds budget")
+        return json.loads(raw, object_pairs_hook=_unique_pairs)
+    except (OSError, ValueError, urllib.error.URLError) as exc:
+        raise HoldReleaseError("main CI jobs evidence unavailable") from exc
+
+
+def verify_required_main_ci(commit: str) -> dict[str, int]:
+    runs = fetch_main_ci_runs(commit)
+    run_id = select_main_ci_run(runs, commit)
+    latest = select_latest_main_ci_run(runs, commit)
+    attempt = latest["run_attempt"]
+    gate_id = select_required_main_ci_job(fetch_main_ci_jobs(run_id, attempt),
+                                         commit, run_id, attempt)
+    # A rerun may have started while fetching its predecessor's jobs.
+    current = fetch_main_ci_runs(commit)
+    if (select_main_ci_run(current, commit) != run_id
+            or select_latest_main_ci_run(current, commit)["run_attempt"] != attempt):
+        raise HoldReleaseError("exact main CI attempt changed during verification")
+    return {"ci_run_id": run_id, "ci_run_attempt": attempt, "required_gate_job_id": gate_id}
+
+
 def verify_main_ci(commit: str) -> int:
-    return select_main_ci_run(fetch_main_ci_runs(commit), commit)
+    # Preserve the existing admission receipt ABI while proving the required
+    # job itself, not only the workflow's overall conclusion.
+    return verify_required_main_ci(commit)["ci_run_id"]
 
 
 def verify_local_recovery(backup_root: Path = Path("/var/backups/weltgewebe/postgres"),
@@ -849,6 +911,7 @@ def validate_external_recovery_records(
         "snapshot_id": snapshot_id,
         "snapshot_created_at": snapshot_at.isoformat(),
         "backup_created_at": backup_at.isoformat(),
+        "pull_completed_at": pull_at.isoformat(),
         "postgres_restored_at": pg_at.isoformat(),
         "restic_restored_at": restic_at.isoformat(),
     }
@@ -983,6 +1046,30 @@ def read_external_recovery_evidence(
         )
     evidence = _validate_recovery_bundle(bundle, archive_root=archive_root, now=now)
     return {**evidence, "source_authenticated": False}
+
+
+def verify_standing_recovery(*, root: Path = HOLD_ROOT, expected_uid: int = 0,
+                             now: datetime | None = None) -> dict[str, object]:
+    """Require authenticated real recovery evidence for future standing releases.
+
+    A snapshot-bound successful pull and backup within 36 hours is sufficient
+    evidence of a recent successful pull. An older restored chain can remain
+    valid for diagnosis for 48 hours, but cannot establish current admission
+    until separately authenticated newer pull evidence is available.
+    """
+    now = now or datetime.now(timezone.utc)
+    evidence = read_external_recovery_evidence(root, expected_uid=expected_uid, now=now)
+    if (evidence.get("source_authenticated") is not True
+            or evidence.get("restic_evidence_kind") != "commonthing.restic-artifact-restore.v2"
+            or not isinstance(evidence.get("bundle_sha256"), str)
+            or not SHA256.fullmatch(evidence["bundle_sha256"])):
+        raise HoldReleaseError("standing release requires authenticated native external recovery")
+    for field in ("backup_created_at", "pull_completed_at"):
+        age = (now - _recovery_stamp(evidence.get(field))).total_seconds()
+        if not 0 <= age <= 36 * 3600:
+            raise HoldReleaseError("standing release recent off-host backup/pull evidence is stale")
+    verify_local_recovery(expected_uid=expected_uid, now=now)
+    return evidence
 
 
 def import_external_recovery_evidence(
