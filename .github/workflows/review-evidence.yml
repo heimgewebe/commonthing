@@ -105,10 +105,39 @@ jobs:
         shell: bash
         run: |
           set -Eeuo pipefail
-          python3 scripts/quality/review_governance.py resolve-review-targets \
-            --repository "${REPOSITORY}" --event-name "${EVENT_NAME}" \
-            --event-file "${EVENT_PATH}" --dispatch-pr-number "${DISPATCH_PR_NUMBER}" \
-            >> "${GITHUB_OUTPUT}"
+          # During adoption, pull_request_review can load this newer workflow
+          # while the trusted main checkout still has the previous CLI. Never
+          # execute candidate Python or treat a failed new resolver as legacy.
+          resolver_help="$(python3 scripts/quality/review_governance.py --help)"
+          if [[ "${resolver_help}" == *resolve-review-targets* ]]; then
+            python3 scripts/quality/review_governance.py resolve-review-targets \
+              --repository "${REPOSITORY}" --event-name "${EVENT_NAME}" \
+              --event-file "${EVENT_PATH}" --dispatch-pr-number "${DISPATCH_PR_NUMBER}" \
+              >> "${GITHUB_OUTPUT}"
+          else
+            [[ "${EVENT_NAME}" == "pull_request_review" ]]
+            [[ "${resolver_help}" == *bundle-materialized* &&
+               "${resolver_help}" == *evaluate-materialized* ]]
+            pr_number="$(jq -er --arg repo "${REPOSITORY}" '
+              select(.repository.full_name == $repo and
+                .pull_request.head.repo.full_name == $repo and
+                .pull_request.base.repo.full_name == $repo and
+                .pull_request.base.ref == "main")
+              | .pull_request.number' "${EVENT_PATH}")"
+            [[ "${pr_number}" =~ ^[1-9][0-9]*$ ]]
+            # Legacy main can evaluate only the ordinary exact PR. Require an
+            # observed empty group-ref listing, never infer absence on error.
+            discovery_failed=true
+            if refs="$(timeout 10s gh api -H "X-GitHub-Api-Version: ${GH_API_VERSION}" \
+                "repos/${REPOSITORY}/git/matching-refs/heads/gh-readonly-queue/main/pr-${pr_number}-")" &&
+                jq -e 'type == "array" and length == 0' <<< "${refs}" >/dev/null; then
+              discovery_failed=false
+            fi
+            matrix="$(jq -cn --arg pr "${pr_number}" --arg failed "${discovery_failed}" '
+              {include: [{key: ("pr-" + $pr), pr_number: ($pr | tonumber),
+                group_run_id: "", group_sha: "", discovery_failed: $failed}]}')"
+            echo "matrix=${matrix}" >> "${GITHUB_OUTPUT}"
+          fi
 
   review-evidence:
     # Each current target uses the same trusted evaluator and publication gate.

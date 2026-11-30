@@ -1510,8 +1510,14 @@ def _observe_merge_group(
         group_diff=_queue_api(repository, compare, raw_diff=True),
     )
     prior_comparisons = {}
-    for prior in sorted(_queue_reuse_candidates(bundle, comments, allowed_attesters)):
-        prior_comparisons[prior] = _queue_api(repository, f"compare/{prior}...{base}")
+    try:
+        for prior in sorted(_queue_reuse_candidates(bundle, comments, allowed_attesters)):
+            prior_comparisons[prior] = _queue_api(repository, f"compare/{prior}...{base}")
+    except _QUEUE_DISCOVERY_ERRORS:
+        # Optional historical evidence must not block exact current reviews.
+        # Discard ALL reuse if any candidate base cannot be observed. The
+        # mandatory combined-tree and final live identity checks remain fatal.
+        prior_comparisons = {}
     live_ref = _queue_api(repository, f"git/ref/heads/{branch}")
     if (
         live_ref.get("ref") != "refs/heads/" + branch

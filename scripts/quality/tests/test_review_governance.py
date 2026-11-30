@@ -2008,6 +2008,39 @@ class MergeGroupEvidenceTests(unittest.TestCase):
                 )
 
 
+    def test_optional_prior_lookup_failure_preserves_fresh_reviews(self) -> None:
+        record = _record(self.bundle, reviewer="reviewer", axis="correctness", risk="R1")
+        older = _comment({**record, "base_sha": self.prior}, comment_id=1)
+        current = _comment(record, comment_id=2)
+        calls = {
+            f"actions/runs/{self.run_id}": self.run,
+            "pulls/42": self.pr,
+            f"commits/{self.group}": self.commit,
+            f"git/ref/heads/{self.branch}": self.ref,
+            f"compare/{self.base}...{self.group}": self.comparison,
+        }
+
+        def api(repo, endpoint, *, raw_diff=False):
+            self.assertEqual(repo, self.repository)
+            if raw_diff:
+                return self.diff
+            if endpoint == f"compare/{self.prior}...{self.base}":
+                raise OSError("historical comparison unavailable")
+            return calls[endpoint]
+
+        with mock.patch("scripts.quality.review_governance._queue_api", side_effect=api) as lookup:
+            proof = _observe_merge_group(
+                repository=self.repository, run_id=self.run_id,
+                expected_group_sha=self.group, bundle=self.bundle,
+                pr_files=self.files, comments=[older, current], allowed_attesters=ALLOWED_ATTESTERS,
+            )
+        self.assertEqual(proof.reusable_bases, frozenset())
+        self.assertIn(f"compare/{self.prior}...{self.base}", [call.args[1] for call in lookup.call_args_list])
+        self.assertTrue(self._evaluate_group([older, current], proof)["pass"])
+        self.assertFalse(self._evaluate_group([older], proof)["pass"])
+        self.assertEqual(lookup.call_args_list[-1].args[1], "pulls/42")
+        self.assertEqual(lookup.call_args_list[-2].args[1], f"git/ref/heads/{self.branch}")
+
     def test_many_prior_bases_preserve_exact_current_review_without_reuse(self) -> None:
         record = _record(self.bundle, reviewer="reviewer", axis="correctness", risk="R1")
         prior_comments = [
@@ -2235,6 +2268,83 @@ class WorkflowContractTests(unittest.TestCase):
             self.assertIn("!cancelled()", step["if"])
 
 
+
+    def test_legacy_trusted_main_resolves_only_ordinary_pr_after_empty_group_listing(self) -> None:
+        if not shutil.which("jq") or not shutil.which("timeout"):
+            self.skipTest("jq and timeout required for actual resolver script")
+        resolver = next(step for step in self.workflow_data["jobs"]["resolve-targets"]["steps"]
+                        if step.get("id") == "targets")
+        cases = (
+            ("pull_request_review", "[]", 0, "legacy", True, "false"),
+            ("pull_request_review", "[{}]", 0, "legacy", True, "true"),
+            ("pull_request_review", "invalid", 0, "legacy", True, "true"),
+            ("pull_request_review", "", 1, "legacy", True, "true"),
+            ("pull_request_review", "[]", 0, "legacy", False, None),
+            ("workflow_run", "[]", 0, "legacy", True, None),
+            ("pull_request_review", "[]", 0, "new-failure", True, None),
+        )
+        for event_name, refs, api_rc, cli, own_repo, expected in cases:
+            with self.subTest(event=event_name, refs=refs, rc=api_rc, cli=cli, own_repo=own_repo):
+                with tempfile.TemporaryDirectory() as temporary:
+                    root = Path(temporary)
+                    python = root / "python3"
+                    python.write_text(
+                        '#!/bin/sh\n'
+                        'if [ "$2" = "--help" ]; then\n'
+                        '  if [ "$CLI" = "new-failure" ]; then echo resolve-review-targets;\n'
+                        '  else echo "bundle-materialized,evaluate-materialized"; fi\n'
+                        '  exit 0\n'
+                        'fi\nexit 2\n'
+                    )
+                    python.chmod(0o700)
+                    gh = root / "gh"
+                    gh.write_text(
+                        '#!/bin/sh\nprintf "%s\\n" "$@" > "$CAPTURE"\n'
+                        'printf "%s" "$REFS"\nexit "$API_RC"\n'
+                    )
+                    gh.chmod(0o700)
+                    repo = "heimgewebe/commonthing"
+                    event = {
+                        "repository": {"full_name": repo},
+                        "pull_request": {
+                            "number": 42,
+                            "head": {"repo": {"full_name": repo if own_repo else "foreign/repo"}},
+                            "base": {"ref": "main", "repo": {"full_name": repo}},
+                        },
+                    }
+                    event_path = root / "event.json"
+                    event_path.write_text(json.dumps(event))
+                    output = root / "output"
+                    capture = root / "capture"
+                    env = {
+                        **os.environ,
+                        "PATH": str(root) + os.pathsep + os.environ["PATH"],
+                        "EVENT_NAME": event_name,
+                        "EVENT_PATH": str(event_path),
+                        "REPOSITORY": repo,
+                        "DISPATCH_PR_NUMBER": "",
+                        "GH_API_VERSION": "2022-11-28",
+                        "GITHUB_OUTPUT": str(output),
+                        "REFS": refs, "API_RC": str(api_rc), "CLI": cli,
+                        "CAPTURE": str(capture),
+                    }
+                    result = subprocess.run(["bash", "-c", resolver["run"]], env=env,
+                                            capture_output=True, text=True)
+                    if expected is None:
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertFalse(output.exists() and output.read_text())
+                        self.assertFalse(capture.exists())
+                    else:
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        self.assertEqual(json.loads(output.read_text().split("=", 1)[1]), {
+                            "include": [{
+                                "key": "pr-42", "pr_number": 42,
+                                "group_run_id": "", "group_sha": "",
+                                "discovery_failed": expected,
+                            }],
+                        })
+                        self.assertIn("repos/heimgewebe/commonthing/git/matching-refs/heads/"
+                                      "gh-readonly-queue/main/pr-42-", capture.read_text())
 
     def test_known_group_discovery_failure_publishes_without_pr_api(self) -> None:
         if not shutil.which("jq"):
