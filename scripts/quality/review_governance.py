@@ -1226,6 +1226,8 @@ def _verify_queue_delta(
         or bundle.base_sha != base
         or (pr.get("head") or {}).get("sha") != bundle.head_sha
         or commit.get("sha") != expected_group_sha
+        # Initial deployment requires merge method MERGE, build concurrency
+        # one and group size one. Stacked or squashed groups are unsupported.
         or [parent.get("sha") for parent in commit.get("parents", [])]
         != [base, bundle.head_sha]
         or ref.get("ref") != "refs/heads/" + branch
@@ -1279,13 +1281,14 @@ def _queue_reusable_bases(
             _queue_fail("invalid prior review base")
         try:
             files = _queue_compare_files(comparison, base=prior, head=bundle.base_sha)
-        except GovernanceError:
+            paths = _queue_paths(files)
+        except _QUEUE_DISCOVERY_ERRORS:
             # Do not combine a positive older review with an unknown older
             # context that may contain a relevant negative verdict. Ordinary
             # exact-current-base evaluation remains available.
             return frozenset()
         reviewed_paths = set(bundle.stats.changed_files) | set(bundle.stats.attention_files)
-        if _queue_paths(files).isdisjoint(reviewed_paths):
+        if paths.isdisjoint(reviewed_paths):
             result.add(prior)
     return frozenset(result)
 
@@ -1432,14 +1435,28 @@ def resolve_review_targets(
         payload = event.get("workflow_run") or {}
         run_id = _positive_number(payload.get("id"))
         group_sha = payload.get("head_sha")
-        run = _queue_api(repository, f"actions/runs/{run_id}")
-        branch, pr_number, _ = _queue_run_identity(
-            run, repository=repository, run_id=run_id, expected_group_sha=group_sha
-        )
-        return [_queue_target(
-            repository=repository, run=run,
-            ref=_queue_api(repository, f"git/ref/heads/{branch}"), pr_number=pr_number
-        )]
+        try:
+            run = _queue_api(repository, f"actions/runs/{run_id}")
+            branch, pr_number, _ = _queue_run_identity(
+                run, repository=repository, run_id=run_id, expected_group_sha=group_sha
+            )
+            return [_queue_target(
+                repository=repository, run=run,
+                ref=_queue_api(repository, f"git/ref/heads/{branch}"), pr_number=pr_number
+            )]
+        except _QUEUE_DISCOVERY_ERRORS:
+            # Only a complete, authenticated workflow_run event can identify
+            # a failure-only group target when its live API observations fail.
+            # An invalid/ambiguous payload still fails without publishing.
+            _, pr_number, _ = _queue_run_identity(
+                payload, repository=repository, run_id=run_id,
+                expected_group_sha=group_sha,
+            )
+            return [{
+                "key": "group-" + group_sha, "pr_number": pr_number,
+                "group_run_id": "", "group_sha": group_sha,
+                "discovery_failed": "true",
+            }]
     if event_name in {"pull_request_target", "pull_request_review"}:
         pr_number = _positive_number((event.get("pull_request") or {}).get("number"))
     elif event_name == "issue_comment":
@@ -1676,6 +1693,7 @@ def evaluate_evidence(
             or isinstance(schema_version, bool)
             or not isinstance(pr_number, int)
             or isinstance(pr_number, bool)
+            or not _queue_sha(record.get("base_sha"))
         ):
             malformed += 1
             continue
@@ -1800,7 +1818,8 @@ def evaluate_evidence(
             malformed += 1
             continue
         schema_version = record.get("schema_version")
-        if not isinstance(schema_version, int) or isinstance(schema_version, bool):
+        if (not isinstance(schema_version, int) or isinstance(schema_version, bool)
+                or not _queue_sha(record.get("base_sha"))):
             malformed += 1
             continue
         if (

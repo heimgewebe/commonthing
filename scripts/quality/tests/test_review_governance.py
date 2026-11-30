@@ -1602,6 +1602,22 @@ class EvidenceTests(unittest.TestCase):
         self.assertFalse(result["pass"])
         self.assertGreaterEqual(result["malformed_evidence_count"], 2)
 
+    def test_invalid_base_sha_is_diagnostic_in_both_review_formats(self) -> None:
+        bundle = _bundle(paths=("config/example.json",))
+        valid = _comment(_record(bundle, reviewer="Reviewer A", axis="correctness", risk="R1"))
+        for invalid in ([], {}, 17, None, "not-a-sha"):
+            for bad in (
+                _comment({**_record(bundle, reviewer="Reviewer B", axis="correctness", risk="R1"),
+                          "base_sha": invalid}, comment_id=2),
+                _forwarded_comment(replace(bundle, base_sha=invalid),
+                                   reviewer="Reviewer B", axis="correctness", comment_id=2),
+            ):
+                with self.subTest(invalid=invalid, body=bad["body"]):
+                    result = _evaluate(bundle=bundle, risk_class="R1", comments=[valid, bad])
+                    self.assertTrue(result["pass"], result["reasons"])
+                    self.assertEqual(result["malformed_evidence_count"], 1)
+                    self.assertFalse(_evaluate(bundle=bundle, risk_class="R1", comments=[bad])["pass"])
+
     def test_evidence_json_may_contain_html_comment_terminator_text(self) -> None:
         bundle = _bundle(paths=("config/example.json",))
         result = _evaluate(
@@ -1869,6 +1885,14 @@ class MergeGroupEvidenceTests(unittest.TestCase):
             with self.subTest(overrides=overrides), self.assertRaises(GovernanceError):
                 self._verify(**overrides)
 
+    def test_initial_queue_contract_rejects_stacked_and_non_merge_groups(self) -> None:
+        for parents in (
+            [{"sha": self.prior}, {"sha": self.head}],
+            [{"sha": self.base}],
+        ):
+            with self.subTest(parents=parents), self.assertRaises(GovernanceError):
+                self._verify(commit={**self.commit, "parents": parents})
+
     def test_changed_group_delta_rejects_even_when_pr_head_unchanged(self) -> None:
         for overrides in (
             {"group_diff": self.diff + b"unexpected"},
@@ -1892,6 +1916,8 @@ class MergeGroupEvidenceTests(unittest.TestCase):
         )
         for invalid in (
             {**compare, "status": "diverged"},
+            {**compare, "files": [None]},
+            {**compare, "files": [{**disjoint[0], "status": []}]},
             {**compare, "total_commits": 2},
             {**compare, "files": self.files},
             {**compare, "files": [{**disjoint[0], "status": "renamed", "previous_filename": "docs/example.md"}]},
@@ -2143,6 +2169,36 @@ class MergeGroupEvidenceTests(unittest.TestCase):
                         self.assertEqual(resolve_review_targets(
                             repository=self.repository, event_name="issue_comment", event=event,
                         ), expected)
+
+    def test_workflow_run_api_failure_retains_only_authenticated_negative_group(self) -> None:
+        event = {"repository": {"full_name": self.repository},
+                 "workflow_run": self.run}
+        expected = [{
+            "key": f"group-{self.group}", "pr_number": 42, "group_run_id": "",
+            "group_sha": self.group, "discovery_failed": "true",
+        }]
+        for error in (subprocess.CalledProcessError(1, ["gh", "api"]),
+                      subprocess.TimeoutExpired(["gh", "api"], 45)):
+            for observations in ([error], [self.run, error]):
+                with self.subTest(error=type(error).__name__, reads=len(observations)):
+                    with mock.patch("scripts.quality.review_governance._queue_api",
+                                    side_effect=observations):
+                        self.assertEqual(resolve_review_targets(
+                            repository=self.repository, event_name="workflow_run", event=event,
+                        ), expected)
+        for override in (
+            {"head_sha": []}, {"head_branch": "main"}, {"event": "pull_request"},
+            {"head_repository": {"full_name": "foreign/repo"}}, {"path": "other.yml"},
+        ):
+            with self.subTest(override=override), mock.patch(
+                "scripts.quality.review_governance._queue_api",
+                side_effect=OSError("unavailable"),
+            ):
+                with self.assertRaises(GovernanceError):
+                    resolve_review_targets(
+                        repository=self.repository, event_name="workflow_run",
+                        event={**event, "workflow_run": {**self.run, **override}},
+                    )
 
     def test_late_negative_review_recheck_produces_group_failure_receipt(self) -> None:
         targets = self._resolve("issue_comment")
