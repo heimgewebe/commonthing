@@ -1183,6 +1183,8 @@ prune_releases
         self.assertIn('print(authorization["commit"])', checker)
         self.assertIn("production_reconcile=awaiting_approval", reconciler)
         self.assertIn("no_deploy_effects=true", reconciler)
+        self.assertIn("reason=routine_not_enabled", reconciler)
+        self.assertIn("reason=routine_admission_rejected", reconciler)
         self.assertLess(
             reconciler.index('python3 -I "$AUTHORIZER" --preflight'),
             reconciler.index('python3 -I "$AUTHORIZER" --approved-commit'),
