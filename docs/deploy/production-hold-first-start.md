@@ -355,6 +355,26 @@ Das ist ein einmaliger kontrollierter Adoption-Fall und kein Beweis,
 dass die spätere Normalzulassung zusätzliche manuelle Freigaben braucht.
 Der bestehende Reconciler und seine aktuelle Zulassung bleiben unverändert.
 
+### Exakte Vorbereitung der nativen Restore-Eingabe
+
+Der gemeinsame Quellvalidator prüft die vier Originalrecords vor dem
+PostgreSQL-Import. Die neue Vorbereitung in
+`scripts/ops/produce-postgres-offhost-recovery-evidence.py` wählt den
+historischen Pull anhand der im nativen Restic-Receipt gebundenen
+SHA-256 aus `receipts/`, nicht anhand des veränderlichen
+`latest-pull.receipt`. Sie verweigert fehlende oder mehrdeutige
+historische Identität und prüft beide Manifeste gegen den Snapshot.
+Die tatsächlich gelesenen Ciphertext-Bytes werden einmal in ein privates
+temporäres Ziel kopiert und anhand Größe und SHA-256 geprüft; dieses
+Ziel ist nur innerhalb des Vorbereitungskontexts verfügbar.
+
+Das ist ausschließlich Eingabevorbereitung: weder Entschlüsselung,
+PostgreSQL-Import, Authentisierung des nativen Root-Receipts, Signatur,
+Transport noch Produktionsfreigabe. Der zukünftige autorisierte
+Produzent muss den tatsächlichen Restore dieser Bytes nachweisen.
+Der vollständige Consumer verlangt weiterhin den fünften Originalrecord
+und prüft dessen Identität, Zeitpunkt und Ergebnis.
+
 ### Authentisierter atomarer Recovery-Import (implementierter Kandidat)
 
 Der bestehende Verifier akzeptiert einen signierten Evidence-Envelope über

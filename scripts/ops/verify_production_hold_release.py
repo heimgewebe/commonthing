@@ -790,22 +790,11 @@ def _recovery_bytes(value: object) -> int:
     return int(value)
 
 
-def validate_external_recovery_records(
+def _validate_external_recovery_source_records(
     *, age_manifest: bytes, plaintext_manifest: bytes, pull_receipt: bytes,
-    postgres_receipt: bytes, restic_receipt: bytes, archive_root: Path,
-    now: datetime | None = None,
+    restic_receipt: bytes, archive_root: Path, now: datetime,
 ) -> dict[str, object]:
-    """Cross-bind existing off-host and Restic evidence; never authorize release.
-
-    Input is the original receipt bytes, not caller-selected hashes. The
-    trusted recovery producer/importer is responsible for authenticating them
-    and obtaining the actual restore results. Independent restore of exactly
-    the same ciphertext plus an actual PostgreSQL import of that ciphertext
-    is sufficient; a gzip check or a producer-local proof alone is not.
-    The archived pull belongs to the restored snapshot. Freshness of the
-    newest ongoing pull must be checked separately at production admission.
-    """
-    now = now or datetime.now(timezone.utc)
+    """Bind the source records and Restic observation without claiming a PG restore."""
     if now.tzinfo is None or now.utcoffset() is None:
         raise HoldReleaseError("external recovery reference time lacks timezone")
     if not archive_root.is_absolute() or ".." in archive_root.parts:
@@ -813,7 +802,6 @@ def validate_external_recovery_records(
     age = _recovery_kv(age_manifest)
     plain = _recovery_kv(plaintext_manifest)
     pull = _recovery_kv(pull_receipt)
-    pg = _recovery_kv(postgres_receipt)
 
     cipher_name = age.get("file", "")
     if (len(cipher_name) > 200 or ".." in cipher_name
@@ -850,15 +838,6 @@ def validate_external_recovery_records(
     if not age.get("recipients") or pull.get("recipients") != age["recipients"]:
         raise HoldReleaseError("external recovery recipient binding mismatch")
     pull_sha = hashlib.sha256(pull_receipt).hexdigest()
-    _recovery_fields(pg, {
-        "kind": "commonthing.postgres-offhost-restore.v1", "result": "ok",
-        "host": "heim-pc", "mode": "isolated-postgres16-network-none",
-        "ciphertext": cipher_name, "ciphertext_sha256": cipher_sha,
-        "compressed_plaintext_sha256": plain_sha, "required_tables": "6",
-        "decrypted_by": "local-age-identity", "pull_receipt_sha256": pull_sha,
-    })
-    _recovery_sha(pg.get("postgres_image_digest"), image=True)
-    _recovery_sha(pg.get("disposable_restore_proof_sha256"))
 
     if not isinstance(restic_receipt, bytes) or not 1 <= len(restic_receipt) <= 8192:
         raise HoldReleaseError("external Restic receipt size is invalid")
@@ -932,18 +911,17 @@ def validate_external_recovery_records(
     if backup_at != _recovery_stamp(plain.get("created_at")):
         raise HoldReleaseError("external recovery backup timestamp mismatch")
     pull_at = _recovery_stamp(pull.get("pulled_at"))
-    pg_at = _recovery_stamp(pg.get("created_at"))
     snapshot_at = _recovery_stamp(restic.get("snapshot_created_at"))
     restic_at = _recovery_stamp(restic.get("observed_at"))
-    if not (backup_at <= pull_at <= pg_at <= now
-            and pull_at <= snapshot_at <= restic_at <= now):
+    if not (backup_at <= pull_at <= snapshot_at <= restic_at <= now):
         raise HoldReleaseError("external recovery observation chronology is invalid")
     if any((now - stamp).total_seconds() > _EXTERNAL_RECOVERY_MAX_HOURS * 3600
-           for stamp in (backup_at, snapshot_at, pg_at, restic_at)):
+           for stamp in (backup_at, snapshot_at, restic_at)):
         raise HoldReleaseError("external recovery data or restore evidence is stale")
 
     return {
-        "offhost_age_recovery_sha256": hashlib.sha256(postgres_receipt).hexdigest(),
+        "ciphertext": cipher_name,
+        "pull_receipt_sha256": pull_sha,
         "restic_authority_sha256": hashlib.sha256(restic_receipt).hexdigest(),
         "restic_evidence_kind": restic_kind,
         "ciphertext_sha256": cipher_sha,
@@ -952,11 +930,68 @@ def validate_external_recovery_records(
         "snapshot_created_at": snapshot_at.isoformat(),
         "backup_created_at": backup_at.isoformat(),
         "pull_completed_at": pull_at.isoformat(),
-        "postgres_restored_at": pg_at.isoformat(),
         "restic_restored_at": restic_at.isoformat(),
     }
 
 
+def validate_native_recovery_source_records(
+    *, age_manifest: bytes, plaintext_manifest: bytes, pull_receipt: bytes,
+    restic_receipt: bytes, archive_root: Path, now: datetime | None = None,
+) -> dict[str, object]:
+    """Prepare a native restore input; neither authenticate nor authorize it.
+
+    A real PostgreSQL import is still mandatory. The caller must independently
+    authenticate the native Restic record and verify the actual ciphertext bytes.
+    """
+    source = _validate_external_recovery_source_records(
+        age_manifest=age_manifest, plaintext_manifest=plaintext_manifest,
+        pull_receipt=pull_receipt, restic_receipt=restic_receipt,
+        archive_root=archive_root, now=now or datetime.now(timezone.utc),
+    )
+    if source["restic_evidence_kind"] != "commonthing.restic-artifact-restore.v2":
+        raise HoldReleaseError("native Restic source record required")
+    return {**source, "postgres_restore_verified": False, "release_authorized": False}
+
+
+def validate_external_recovery_records(
+    *, age_manifest: bytes, plaintext_manifest: bytes, pull_receipt: bytes,
+    postgres_receipt: bytes, restic_receipt: bytes, archive_root: Path,
+    now: datetime | None = None,
+) -> dict[str, object]:
+    """Cross-bind original source records and a separate actual PG import.
+
+    Matching bytes are necessary, not producer authentication or release
+    authority. Both restore observations must refer to the same ciphertext.
+    Freshness of the newest ongoing pull is a separate admission condition.
+    """
+    now = now or datetime.now(timezone.utc)
+    source = _validate_external_recovery_source_records(
+        age_manifest=age_manifest, plaintext_manifest=plaintext_manifest,
+        pull_receipt=pull_receipt, restic_receipt=restic_receipt,
+        archive_root=archive_root, now=now,
+    )
+    pg = _recovery_kv(postgres_receipt)
+    _recovery_fields(pg, {
+        "kind": "commonthing.postgres-offhost-restore.v1", "result": "ok",
+        "host": "heim-pc", "mode": "isolated-postgres16-network-none",
+        "ciphertext": source.pop("ciphertext"),
+        "ciphertext_sha256": source["ciphertext_sha256"],
+        "compressed_plaintext_sha256": source["plaintext_sha256"],
+        "required_tables": "6", "decrypted_by": "local-age-identity",
+        "pull_receipt_sha256": source.pop("pull_receipt_sha256"),
+    })
+    _recovery_sha(pg.get("postgres_image_digest"), image=True)
+    _recovery_sha(pg.get("disposable_restore_proof_sha256"))
+    pg_at = _recovery_stamp(pg.get("created_at"))
+    if not (_recovery_stamp(source["pull_completed_at"]) <= pg_at <= now):
+        raise HoldReleaseError("external recovery observation chronology is invalid")
+    if (now - pg_at).total_seconds() > _EXTERNAL_RECOVERY_MAX_HOURS * 3600:
+        raise HoldReleaseError("external recovery data or restore evidence is stale")
+    return {
+        **source,
+        "offhost_age_recovery_sha256": hashlib.sha256(postgres_receipt).hexdigest(),
+        "postgres_restored_at": pg_at.isoformat(),
+    }
 
 
 _EXTERNAL_RECOVERY_FILE = "production-external-recovery.json"
