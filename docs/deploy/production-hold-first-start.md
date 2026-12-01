@@ -341,7 +341,9 @@ Die Baseline muss durch den späteren Aufrufer aus der letzten tatsächlich
 gesund verifizierten Auslieferung stammen, niemals nur aus dem letzten
 Zulassungsreceipt. Die Projektion ist kein Dateipfad-Allowlist-Beweis für
 Datenverträglichkeit: Anwendungscode kann auch ohne SQL-Migration Daten
-irreversibel verändern. Ein belastbarer Kompatibilitäts- und Rückfallnachweis,
+irreversibel verändern. Auch Änderungen an Build-Skripten und Dependency-Quellen innerhalb
+von Manifesten werden durch die reine Pfadprojektion nicht semantisch
+klassifiziert. Ein belastbarer Kompatibilitäts- und Rückfallnachweis,
 exakte CI, aktuelle externe Recovery und die Root-Entscheidung bleiben
 separat zwingend. Das Ergebnis enthält ausdrücklich
 `release_authorized: false`.
@@ -380,7 +382,8 @@ atomar und mit fsync und Readback. Identischer Bundle-Inhalt ist idempotent.
 Jeder spätere Read prüft die Signatur gegen den aktuellen Pin erneut; das
 Entfernen oder Ändern des Pins widerruft den alten Nachweis. Das ältere
 unsignierte Diagnoseformat wird ausdrücklich mit
-`source_authenticated: false` ausgewiesen; signed v1-Restic-Diagnosebelege
+`source_authenticated: false` und dem CLI-Status
+`evidence_unauthenticated_diagnostic` ausgewiesen; signed v1-Restic-Diagnosebelege
 werden nicht als native Produzentenevidenz importiert. Die Ausgabe des
 Imports bleibt `release_authorized: false`.
 
@@ -399,18 +402,24 @@ den neuen Verifier noch nicht adoptiert.
 
 ### Exakter Required-Gate-Attempt und Recovery-Frische
 
-Der bestehende `verify_main_ci`-Pfad prüft zusätzlich zur erfolgreichen
+Der noch nicht in die Routinezulassung eingebundene
+`verify_required_main_ci`-Pfad prüft zusätzlich zur erfolgreichen
 Workflow-Conclusion den tatsächlichen Job `Required merge gate` des
 exakten jüngsten Main-Push-Attempts. Die GitHub-Jobs-Antwort muss vollständig
 sein; Job, Run-ID, Attempt, Head-SHA und Erfolg müssen übereinstimmen.
 Ein erneutes Lesen des Run-Zustands verweigert Zulassung bei einem
 zwischenzeitlich begonnenen oder abgeschlossenen neueren Attempt.
-Das bisherige v1-Routine-Receipt behält sein ABI (CI-Run-ID).
-Dies ist keine zusätzliche Review- oder manuelle Freigabeanforderung.
+Der bestehende `verify_main_ci`-Pfad der v1-Routinezulassung bleibt bei
+einer exakten Run-Abfrage und unverändertem Receipt (CI-Run-ID).
+Vor Adoption des stärkeren Gates sind Abfragebudget, Authentisierung
+und der exakte Jobname im realen Reconciler nachzuweisen. Dies ist keine
+zusätzliche Review- oder manuelle Freigabeanforderung.
 
 `verify_standing_recovery` verbindet die authentisierte native Restic-
 und PostgreSQL-Evidenz mit dem bereits vorhandenen lokalen Backup- und
-Restore-Vertrag. Der archivierte, tatsächlich restaurierte Pull und
+Restore-Vertrag. Das Ergebnis bindet die tatsächlich gelesenen lokalen
+Manifest- und Restore-Proof-Bytes separat per SHA-256, einschließlich
+der jeweils referenzierten Backup-Digests. Der archivierte, tatsächlich restaurierte Pull und
 sein Backup müssen beide höchstens 36 Stunden alt sein. Die 48-Stunden-
 Diagnosegrenze bleibt unverändert. Ein frischer archivierter Pull beweist
 mindestens einen aktuellen erfolgreichen Pull, nicht zwingend den

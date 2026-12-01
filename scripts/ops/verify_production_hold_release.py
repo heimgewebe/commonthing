@@ -525,13 +525,17 @@ def select_latest_main_ci_run(payload: object, commit: str) -> dict:
     return max(exact, key=lambda run: (run["run_number"], run["run_attempt"]))
 
 
-def select_main_ci_run(payload: object, commit: str) -> int:
-    """Only a successful exact main CI run authorizes routine admission."""
+def _select_successful_main_ci_run(payload: object, commit: str) -> dict:
     latest = select_latest_main_ci_run(payload, commit)
     if (latest.get("status") != "completed" or latest.get("conclusion") != "success"
             or type(latest.get("id")) is not int or latest["id"] <= 0):
         raise HoldReleaseError("exact main CI has not succeeded")
-    return latest["id"]
+    return latest
+
+
+def select_main_ci_run(payload: object, commit: str) -> int:
+    """Only a successful exact main CI run authorizes routine admission."""
+    return _select_successful_main_ci_run(payload, commit)["id"]
 
 
 def fetch_main_ci_runs(commit: str, *, token: str | None = None) -> object:
@@ -602,29 +606,27 @@ def fetch_main_ci_jobs(run_id: int, attempt: int) -> object:
 
 
 def verify_required_main_ci(commit: str) -> dict[str, int]:
-    runs = fetch_main_ci_runs(commit)
-    run_id = select_main_ci_run(runs, commit)
-    latest = select_latest_main_ci_run(runs, commit)
+    latest = _select_successful_main_ci_run(fetch_main_ci_runs(commit), commit)
+    run_id = latest["id"]
     attempt = latest["run_attempt"]
     gate_id = select_required_main_ci_job(fetch_main_ci_jobs(run_id, attempt),
                                          commit, run_id, attempt)
     # A rerun may have started while fetching its predecessor's jobs.
-    current = fetch_main_ci_runs(commit)
-    if (select_main_ci_run(current, commit) != run_id
-            or select_latest_main_ci_run(current, commit)["run_attempt"] != attempt):
+    current = _select_successful_main_ci_run(fetch_main_ci_runs(commit), commit)
+    if (current["id"], current["run_attempt"]) != (run_id, attempt):
         raise HoldReleaseError("exact main CI attempt changed during verification")
     return {"ci_run_id": run_id, "ci_run_attempt": attempt, "required_gate_job_id": gate_id}
 
 
 def verify_main_ci(commit: str) -> int:
-    # Preserve the existing admission receipt ABI while proving the required
-    # job itself, not only the workflow's overall conclusion.
-    return verify_required_main_ci(commit)["ci_run_id"]
+    # Preserve deployed v1 admission until standing-policy adoption.
+    # The additional jobs endpoint belongs to the future standing evaluator.
+    return select_main_ci_run(fetch_main_ci_runs(commit), commit)
 
 
 def verify_local_recovery(backup_root: Path = Path("/var/backups/weltgewebe/postgres"),
-                          *, expected_uid: int = 0, now: datetime | None = None) -> None:
-    """Use the existing successful backup/restore manifests and documented freshness windows."""
+                          *, expected_uid: int = 0, now: datetime | None = None) -> dict[str, str]:
+    """Verify local recovery and identify the exact selected records and data."""
     now = now or datetime.now(timezone.utc)
     for directory in (backup_root, backup_root / "proofs"):
         try:
@@ -635,16 +637,20 @@ def verify_local_recovery(backup_root: Path = Path("/var/backups/weltgewebe/post
                 or stat.S_IMODE(info.st_mode) & 0o022):
             raise HoldReleaseError("unsafe recovery directory")
 
-    def read_record(path: Path) -> dict[str, str]:
+    def read_record(path: Path) -> tuple[dict[str, str], str]:
         info = path.lstat()
         if (not stat.S_ISREG(info.st_mode) or info.st_uid != expected_uid
                 or stat.S_IMODE(info.st_mode) & 0o022 or not 1 <= info.st_size <= 4096):
             raise HoldReleaseError("unsafe recovery record")
-        lines = path.read_text(encoding="utf-8").splitlines()
+        with path.open("rb") as handle:
+            raw = handle.read(4097)
+        if len(raw) != info.st_size:
+            raise HoldReleaseError("recovery record changed during read")
+        lines = raw.decode("utf-8").splitlines()
         pairs = [line.split("=", 1) for line in lines]
         if any(len(pair) != 2 for pair in pairs) or len(dict(pairs)) != len(pairs):
             raise HoldReleaseError("invalid recovery record")
-        return dict(pairs)
+        return dict(pairs), hashlib.sha256(raw).hexdigest()
 
     def recorded_at(record: dict[str, str]) -> datetime:
         parsed = datetime.fromisoformat(record["created_at"].replace("Z", "+00:00"))
@@ -655,15 +661,15 @@ def verify_local_recovery(backup_root: Path = Path("/var/backups/weltgewebe/post
     def recent(record: dict[str, str], hours: int) -> bool:
         return 0 <= (now - recorded_at(record)).total_seconds() <= hours * 3600
 
-    def read_named_record(path: Path, suffix: str, file_field: str) -> dict[str, str]:
+    def read_named_record(path: Path, suffix: str, file_field: str) -> tuple[dict[str, str], str]:
         stem = path.name.removesuffix(suffix)
         if (not re.fullmatch(r"weltgewebe-postgres-[A-Za-z0-9._-]+", stem)
                 or len(stem) > 200 or ".." in stem):
             raise HoldReleaseError("invalid recovery record name")
-        record = read_record(path)
+        record, digest = read_record(path)
         if record.get(file_field) != stem + ".sql.gz":
             raise HoldReleaseError("recovery record file identity mismatch")
-        return record
+        return record, digest
 
     try:
         # Match postgres-restore-latest-proof.sh: manual labels are valid,
@@ -674,7 +680,7 @@ def verify_local_recovery(backup_root: Path = Path("/var/backups/weltgewebe/post
         for path in backup_root.glob("weltgewebe-postgres-*.sha256.manifest"):
             if path.name.endswith(".age.sha256.manifest"):
                 continue
-            record = read_named_record(path, ".sha256.manifest", "file")
+            record, digest = read_named_record(path, ".sha256.manifest", "file")
             stamp = recorded_at(record)
             sequence = record.get("publication_sequence")
             if sequence is None:
@@ -686,17 +692,17 @@ def verify_local_recovery(backup_root: Path = Path("/var/backups/weltgewebe/post
                 if order in seen_sequences:
                     raise HoldReleaseError("duplicate backup publication sequence")
                 seen_sequences.add(order)
-            backups.append((order, stamp, path.name, record))
+            backups.append((order, stamp, path.name, record, digest))
         proofs = []
         for path in (backup_root / "proofs").glob("weltgewebe-postgres-*.restore-proof"):
-            record = read_named_record(path, ".restore-proof", "backup_file")
-            proofs.append((recorded_at(record), path.name, record))
+            record, digest = read_named_record(path, ".restore-proof", "backup_file")
+            proofs.append((recorded_at(record), path.name, record, digest))
         if not backups or not proofs:
             raise HoldReleaseError("backup or restore evidence absent")
-        backup = max(backups, key=lambda item: item[:3])[3]
+        _, _, manifest_name, backup, manifest_sha = max(backups, key=lambda item: item[:3])
         # A restore can be run on an older or manually named dump. Its own
         # recorded observation time, not the dump label, orders restore proof.
-        proof = max(proofs, key=lambda item: item[:2])[2]
+        _, proof_name, proof, proof_sha = max(proofs, key=lambda item: item[:2])
         if (backup.get("contract") != "weltgewebe-postgres-backup-v1"
                 or proof.get("contract") != "weltgewebe-postgres-restore-proof-v1"
                 or proof.get("result") != "ok"
@@ -713,6 +719,14 @@ def verify_local_recovery(backup_root: Path = Path("/var/backups/weltgewebe/post
         with backup_path.open("rb") as handle:
             if hashlib.file_digest(handle, "sha256").hexdigest() != backup["sha256"]:
                 raise HoldReleaseError("current backup digest does not match its manifest")
+        return {
+            "backup_manifest": manifest_name,
+            "backup_manifest_sha256": manifest_sha,
+            "backup_sha256": backup["sha256"],
+            "restore_proof": proof_name,
+            "restore_proof_sha256": proof_sha,
+            "restored_backup_sha256": proof["backup_sha256"],
+        }
     except (OSError, ValueError, KeyError, TypeError) as exc:
         raise HoldReleaseError("backup or restore evidence unavailable") from exc
 
@@ -721,6 +735,7 @@ def verify_local_recovery(backup_root: Path = Path("/var/backups/weltgewebe/post
 
 # The producer/import boundary must authenticate these records before invoking
 # this validator. Matching self-reported digests alone are not authorization.
+_EXTERNAL_ARCHIVE_ROOT = Path("/home/alex/merges/weltgewebe-production-backups")
 _EXTERNAL_RECOVERY_MAX_HOURS = 48
 _EXTERNAL_TABLES = (
     "domain_accounts,domain_nodes,domain_edges,sessions,passkey_credentials,_sqlx_migrations"
@@ -1051,7 +1066,7 @@ def _verify_signed_recovery_envelope(
 
 def read_external_recovery_evidence(
     root: Path = HOLD_ROOT, *, expected_uid: int = 0,
-    archive_root: Path = Path("/home/alex/merges/weltgewebe-production-backups"),
+    archive_root: Path = _EXTERNAL_ARCHIVE_ROOT,
     now: datetime | None = None, ssh_keygen: str = _RECOVERY_SSH_KEYGEN,
 ) -> dict[str, object]:
     """Read the root-controlled bundle; revalidate its source on every read.
@@ -1093,13 +1108,13 @@ def verify_standing_recovery(*, root: Path = HOLD_ROOT, expected_uid: int = 0,
         age = (now - _recovery_stamp(evidence.get(field))).total_seconds()
         if not 0 <= age <= 36 * 3600:
             raise HoldReleaseError("standing release recent off-host backup/pull evidence is stale")
-    verify_local_recovery(expected_uid=expected_uid, now=now)
-    return evidence
+    local_evidence = verify_local_recovery(expected_uid=expected_uid, now=now)
+    return {**evidence, "local_recovery": local_evidence}
 
 
 def import_external_recovery_evidence(
     raw: bytes, *, root: Path = HOLD_ROOT, expected_uid: int = 0,
-    archive_root: Path = Path("/home/alex/merges/weltgewebe-production-backups"),
+    archive_root: Path = _EXTERNAL_ARCHIVE_ROOT,
     now: datetime | None = None, ssh_keygen: str = _RECOVERY_SSH_KEYGEN,
 ) -> dict[str, object]:
     """Validate a signed envelope and atomically replace only the recovery input.
@@ -1282,7 +1297,9 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.check_external_recovery:
             evidence = read_external_recovery_evidence()
-            print(json.dumps({**evidence, "status": "evidence_valid",
+            status = ("evidence_valid" if evidence.get("source_authenticated") is True
+                      else "evidence_unauthenticated_diagnostic")
+            print(json.dumps({**evidence, "status": status,
                               "release_authorized": False}, sort_keys=True))
             return 0
         if args.routine_enabled:

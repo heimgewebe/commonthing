@@ -502,7 +502,16 @@ class HoldReleaseVerificationTests(unittest.TestCase):
             })
             self.assertEqual(fetch.call_args_list, [mock.call(COMMIT), mock.call(COMMIT)])
             fetch_jobs.assert_called_once_with(123, 2)
+
+
+    def test_legacy_main_ci_preserves_single_run_lookup(self) -> None:
+        run = self.main_ci_run_fixture()
+        with (mock.patch.object(verifier, "fetch_main_ci_runs",
+                                return_value={"workflow_runs": [run]}) as fetch,
+              mock.patch.object(verifier, "fetch_main_ci_jobs") as jobs):
             self.assertEqual(verifier.verify_main_ci(COMMIT), 123)
+            fetch.assert_called_once_with(COMMIT)
+            jobs.assert_not_called()
 
     def test_required_main_gate_rejects_missing_stale_or_skipped_job(self) -> None:
         job = self.required_gate_fixture()
@@ -569,7 +578,15 @@ class HoldReleaseVerificationTests(unittest.TestCase):
         write_records()
         # The encrypted sibling is not a plaintext backup manifest.
         (backup / (stem + ".age.sha256.manifest")).write_text("encrypted sibling")
-        verifier.verify_local_recovery(backup, expected_uid=self.uid, now=now)
+        result = verifier.verify_local_recovery(backup, expected_uid=self.uid, now=now)
+        self.assertEqual(result, {
+            "backup_manifest": manifest.name,
+            "backup_manifest_sha256": hashlib.sha256(manifest.read_bytes()).hexdigest(),
+            "backup_sha256": hashlib.sha256(file.read_bytes()).hexdigest(),
+            "restore_proof": proof.name,
+            "restore_proof_sha256": hashlib.sha256(proof.read_bytes()).hexdigest(),
+            "restored_backup_sha256": "1" * 64,
+        })
         for bh, rh in ((27, 48), (18, 193), (-1, 48)):
             write_records(bh, rh)
             with self.assertRaises(verifier.HoldReleaseError):
@@ -1126,10 +1143,11 @@ class ExternalRecoveryEvidenceTests(unittest.TestCase):
         }
         with (mock.patch.object(verifier, "read_external_recovery_evidence",
                                 return_value=evidence) as read,
-              mock.patch.object(verifier, "verify_local_recovery") as local):
+              mock.patch.object(verifier, "verify_local_recovery",
+                                return_value={"backup_manifest_sha256": "a" * 64}) as local):
             self.assertEqual(verifier.verify_standing_recovery(
                 root=self.root, expected_uid=os.getuid(), now=self.now,
-            ), evidence)
+            ), {**evidence, "local_recovery": {"backup_manifest_sha256": "a" * 64}})
             read.assert_called_once_with(self.root, expected_uid=os.getuid(), now=self.now)
             local.assert_called_once_with(expected_uid=os.getuid(), now=self.now)
 
@@ -1177,6 +1195,11 @@ class ExternalRecoveryEvidenceTests(unittest.TestCase):
                 )
                 self.assertEqual(result["bundle_sha256"], installed["bundle_sha256"])
                 self.assertTrue(result["source_authenticated"])
+                self.assertEqual(result["local_recovery"]["backup_manifest_sha256"],
+                                 hashlib.sha256((backup / (stem + ".sha256.manifest")).read_bytes()).hexdigest())
+                self.assertEqual(result["local_recovery"]["restore_proof_sha256"],
+                                 hashlib.sha256(local_proof.read_bytes()).hexdigest())
+                self.assertEqual(result["local_recovery"]["backup_sha256"], digest)
                 local_proof.unlink()
                 with self.assertRaises(verifier.HoldReleaseError):
                     verifier.verify_standing_recovery(
@@ -1218,19 +1241,26 @@ class ExternalRecoveryEvidenceTests(unittest.TestCase):
                 verifier.verify_standing_recovery(now=self.now)
 
     def test_read_only_cli_does_not_admit_release(self) -> None:
-        result = self.verify(self.records())
-        buffer = io.StringIO()
-        with mock.patch.object(verifier.os, "geteuid", return_value=0):
-            with mock.patch.object(verifier, "read_external_recovery_evidence", return_value=result):
-                with mock.patch.object(verifier, "read_authorization") as grant:
-                    with mock.patch.object(verifier, "admit_routine_release") as admit:
-                        with redirect_stdout(buffer):
-                            self.assertEqual(verifier.main(["--check-external-recovery"]), 0)
+        for authenticated, status in (
+            (False, "evidence_unauthenticated_diagnostic"),
+            (True, "evidence_valid"),
+        ):
+            with self.subTest(authenticated=authenticated):
+                result = {**self.verify(self.native_records() if authenticated else self.records()),
+                          "source_authenticated": authenticated}
+                buffer = io.StringIO()
+                with (mock.patch.object(verifier.os, "geteuid", return_value=0),
+                      mock.patch.object(verifier, "read_external_recovery_evidence", return_value=result),
+                      mock.patch.object(verifier, "read_authorization") as grant,
+                      mock.patch.object(verifier, "admit_routine_release") as admit,
+                      redirect_stdout(buffer)):
+                    self.assertEqual(verifier.main(["--check-external-recovery"]), 0)
+                    grant.assert_not_called()
                     admit.assert_not_called()
-                grant.assert_not_called()
-        receipt = json.loads(buffer.getvalue())
-        self.assertEqual(receipt["status"], "evidence_valid")
-        self.assertFalse(receipt["release_authorized"])
+                receipt = json.loads(buffer.getvalue())
+                self.assertEqual(receipt["status"], status)
+                self.assertIs(receipt["source_authenticated"], authenticated)
+                self.assertFalse(receipt["release_authorized"])
 
 
 
