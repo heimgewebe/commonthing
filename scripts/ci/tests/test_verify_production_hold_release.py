@@ -875,6 +875,40 @@ class ExternalRecoveryEvidenceTests(unittest.TestCase):
         self.assertEqual(result["restic_authority_sha256"],
                          hashlib.sha256(records["restic_receipt"]).hexdigest())
 
+    def test_native_restore_source_is_preparation_not_postgres_proof(self) -> None:
+        records = self.native_records()
+        del records["postgres_receipt"]
+        result = verifier.validate_native_recovery_source_records(
+            **records, archive_root=self.root, now=self.now,
+        )
+        self.assertEqual(result["ciphertext_sha256"], self.cipher)
+        self.assertEqual(result["plaintext_sha256"], self.plain)
+        self.assertEqual(result["pull_receipt_sha256"],
+                         hashlib.sha256(records["pull_receipt"]).hexdigest())
+        self.assertFalse(result["postgres_restore_verified"])
+        self.assertFalse(result["release_authorized"])
+        self.assertNotIn("offhost_age_recovery_sha256", result)
+        with self.assertRaises(verifier.HoldReleaseError):
+            self.verify({**records, "postgres_receipt": b""})
+
+    def test_native_restore_source_refuses_legacy_mismatch_and_staleness(self) -> None:
+        records = self.native_records()
+        del records["postgres_receipt"]
+        def check(inputs, now=self.now):
+            return verifier.validate_native_recovery_source_records(
+                **inputs, archive_root=self.root, now=now,
+            )
+        legacy = self.records()
+        del legacy["postgres_receipt"]
+        with self.assertRaises(verifier.HoldReleaseError):
+            check(legacy)
+        for key in ("age_manifest", "plaintext_manifest", "pull_receipt"):
+            with self.subTest(key=key):
+                with self.assertRaises(verifier.HoldReleaseError):
+                    check({**records, key: records[key] + b"extra=changed\n"})
+        with self.assertRaises(verifier.HoldReleaseError):
+            check(records, self.now + timedelta(hours=49))
+
     def test_native_restic_artifact_proof_rejects_identity_drift(self) -> None:
         for field, value in (
             ("schema_version", True), ("repository_id", "0" * 64),

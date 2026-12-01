@@ -355,6 +355,57 @@ Das ist ein einmaliger kontrollierter Adoption-Fall und kein Beweis,
 dass die spätere Normalzulassung zusätzliche manuelle Freigaben braucht.
 Der bestehende Reconciler und seine aktuelle Zulassung bleiben unverändert.
 
+### Exakte Vorbereitung der nativen Restore-Eingabe
+
+Der gemeinsame Quellvalidator prüft die vier Originalrecords vor dem
+PostgreSQL-Import. Die neue Vorbereitung in
+`scripts/ops/produce-postgres-offhost-recovery-evidence.py` wählt den
+historischen Pull anhand der im nativen Restic-Receipt gebundenen
+SHA-256 aus `receipts/`, nicht anhand des veränderlichen
+`latest-pull.receipt`. Sie verweigert fehlende oder mehrdeutige
+historische Identität und prüft beide Manifeste gegen den Snapshot.
+Die tatsächlich gelesenen Ciphertext-Bytes werden einmal in ein privates
+temporäres Ziel kopiert und anhand Größe und SHA-256 geprüft; dieses
+Ziel ist nur innerhalb des Vorbereitungskontexts verfügbar.
+
+Das ist ausschließlich Eingabevorbereitung: weder Entschlüsselung,
+PostgreSQL-Import, Authentisierung des nativen Root-Receipts, Signatur,
+Transport noch Produktionsfreigabe. Der zukünftige autorisierte
+Produzent muss den tatsächlichen Restore dieser Bytes nachweisen.
+Der vollständige Consumer verlangt weiterhin den fünften Originalrecord
+und prüft dessen Identität, Zeitpunkt und Ergebnis.
+
+Der separate Adapter `restore_verified_plaintext` nimmt ausschließlich
+bereits bereitgestellte Klartextbytes entgegen. Er prüft ihre Größe und
+SHA-256 gegen dieselbe native Recovery-Quelle, kopiert sie in ein privates
+temporäres Einzelbackup-Verzeichnis und verwendet den vorhandenen
+`postgres-restore-latest-proof.sh` mit dessen gepinntem PostgreSQL-16-
+Image und isoliertem Container. Er übernimmt keine Datenbank-URL,
+Restore-Ausnahmeschalter oder Container-Auswahl aus der Umgebung.
+Der rootless Podman-Speicher wird an die tatsächliche Unix-UID gebunden
+(Home aus dem Benutzerverzeichnis, Runtime-Pfad aus der UID), nicht an
+ein neu erzeugtes Home. Die vertrauenswürdige lokale Containerkonfiguration
+bleibt Voraussetzung des späteren autorisierten Dienstes.
+Der tatsächliche Prüfbeleg muss Dateiname, Digest, alle sechs Tabellen
+und ein innerhalb der Ausführung liegendes Erstellungsdatum bestätigen.
+Das Ergebnis enthält Original-Proofbytes und Hash, ausdrücklich
+`decryption_provenance_verified: false` und `release_authorized: false`.
+Es ist kein signierter externer Recovery-Record.
+
+Der Adapter besitzt noch keine autorisierte Entschlüsselungs- oder
+Signatur-Schnittstelle. Der aufrufende Runtime-Dienst muss Ausführungszeit,
+Abbruch und Containerbereinigung verbindlich überwachen; eine erfolgreiche
+Rückgabe des bisherigen Shell-Runners allein belegt keine erfolgreiche
+Bereinigung nach Unterbrechung. Kein Klartext wird im Backup-Archiv abgelegt.
+
+Der opt-in Integrationstest
+`RUN_COMMONTHING_PG_INTEGRATION=1 python3 -B -m unittest discover -s scripts/ci/tests -p test_produce_postgres_offhost_recovery_evidence.py`
+verwendet nur synthetische SQL-Daten, den tatsächlichen gepinnten
+PostgreSQL-Container und den bestehenden Shell-Restore-Runner. Er prüft
+auch, dass anschließend keine zusätzlichen Restore-Container vorhanden
+sind. Er liefert ausdrücklich keinen Nachweis über produktive
+Backup-Daten, Entschlüsselung oder Signatur.
+
 ### Authentisierter atomarer Recovery-Import (implementierter Kandidat)
 
 Der bestehende Verifier akzeptiert einen signierten Evidence-Envelope über
