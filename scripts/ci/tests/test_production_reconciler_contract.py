@@ -77,6 +77,99 @@ class ProductionReconcilerContractTests(unittest.TestCase):
             self.assertEqual(result.stdout.strip(), "trusted")
             self.assertFalse(marker.exists())
 
+    def test_recovery_import_bootstrap_is_separate_from_release(self) -> None:
+        installer = self.read("scripts/ops/install-production-reconciler.sh")
+        self.assertIn("--recovery-import-only cannot be combined with deployment modes", installer)
+        gate = installer.index("if ((RECOVERY_IMPORT_ONLY == 0)); then")
+        branch = installer.index("if ((RECOVERY_IMPORT_ONLY == 1)); then")
+        self.assertIn('python3 -I "$authorization_checker" --commit "$COMMIT"', installer[gate:branch])
+        self.assertIn("prepare_recovery_import\n  exit 0", installer[branch:])
+        self.assertLess(branch, installer.index('timer_was_enabled=0'))
+        self.assertLess(branch, installer.index('systemctl disable --now'))
+        self.assertLess(branch, installer.index('atomic_install "$staging/weltgewebe-verify-production-hold-release"'))
+        function = installer[installer.index("prepare_recovery_import() ("):branch]
+        self.assertNotIn("systemctl", function)
+        self.assertNotIn("sudoers", function)
+        self.assertNotIn("production-hold-release.json", function)
+        self.assertNotIn("production-recovery-signer.json", function)
+
+    def test_recovery_import_bootstrap_exact_source_and_fail_closed(self) -> None:
+        installer = self.read("scripts/ops/install-production-reconciler.sh")
+        start = installer.index("prepare_recovery_import() (")
+        end = installer.index("if ((RECOVERY_IMPORT_ONLY == 1)); then", start)
+        function = installer[start:end]
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            repo = root / "repo"
+            repo.mkdir()
+            destination = root / "trusted"
+            destination.mkdir()
+            target = destination / "weltgewebe-recovery-import-verifier"
+            target.write_bytes(b"old")
+            source = repo / "scripts/ops/verify_production_hold_release.py"
+            source.parent.mkdir(parents=True)
+            def git(*args: str) -> str:
+                return subprocess.check_output(
+                    ["git", "-C", str(repo), *args], text=True,
+                    stderr=subprocess.DEVNULL,
+                ).strip()
+            git("init", "-b", "main")
+            git("config", "user.name", "Recovery fixture")
+            git("config", "user.email", "recovery@example.invalid")
+            git("remote", "add", "origin", str(repo))
+
+            def commit(content: str) -> str:
+                source.write_text(content, encoding="utf-8")
+                git("add", "scripts/ops/verify_production_hold_release.py")
+                git("commit", "-m", "fixture")
+                return git("rev-parse", "HEAD")
+
+            def run(revision: str, *, trusted: bool = True) -> subprocess.CompletedProcess[str]:
+                # Redirect only the hard-coded destination in this test fixture.
+                # Production has no destination parameter. The root-owned
+                # ancestor guard is exercised by existing installer tests.
+                isolated = function.replace(
+                    '"/usr/local/libexec/weltgewebe-recovery-import-verifier"',
+                    shlex.quote(str(target)),
+                )
+                guard = '[[ "$1" == ' + shlex.quote(str(destination)) + ' ]]'
+                if not trusted:
+                    guard = "return 1"
+                script = (
+                    "set -Eeuo pipefail\n"
+                    "fail() { echo \"$*\" >&2; exit 1; }\n"
+                    "require_root_trusted_git_directory_chain() { " + guard + "; }\n"
+                    + isolated
+                    + "\nREPO_DIR=" + shlex.quote(str(repo))
+                    + "\nCOMMIT=" + shlex.quote(revision)
+                    + "\nprepare_recovery_import\n"
+                )
+                return subprocess.run(
+                    ["bash", "-c", script], text=True, capture_output=True,
+                    check=False,
+                )
+
+            approved = "# --import-external-recovery\nprint('reviewed')\n"
+            revision = commit(approved)
+            # The installer must read the commit object, never mutable worktree bytes.
+            source.write_text("raise RuntimeError('unreviewed')\n", encoding="utf-8")
+            self.assertNotEqual(run(revision, trusted=False).returncode, 0)
+            self.assertEqual(target.read_bytes(), b"old")
+            passed = run(revision)
+            self.assertEqual(passed.returncode, 0, passed.stderr)
+            self.assertIn("release_authorized=false", passed.stdout)
+            self.assertEqual(target.read_text(encoding="utf-8"), approved)
+            self.assertEqual(target.stat().st_mode & 0o777, 0o644)
+
+            missing = commit("print('no import')\n")
+            self.assertNotEqual(run(missing).returncode, 0)
+            broken = commit("# --import-external-recovery\nnot valid python !\n")
+            self.assertNotEqual(run(broken).returncode, 0)
+            # Main advanced: the former valid commit may not be republished.
+            self.assertNotEqual(run(revision).returncode, 0)
+            self.assertEqual(target.read_text(encoding="utf-8"), approved)
+            self.assertEqual(list(destination.iterdir()), [target])
+
     def test_deploy_helper_rechecks_main_after_public_readback(self) -> None:
         script = self.read("scripts/ops/deploy-exact-commit-vps.sh")
         self.assertGreaterEqual(script.count("fetch_main"), 3)
