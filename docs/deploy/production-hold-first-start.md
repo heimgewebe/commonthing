@@ -19,6 +19,32 @@ Off-Host-PostgreSQL-Restore und die exakte Main-/OCI-Identität nachgewiesen sei
 Privacy-, Alarm- und Empfangsprozesse werden separat betrieben; sie sind keine
 zusätzlichen Hash-Pflichtfelder für den technischen Produktionsstart.
 
+## Import-Vorbereitung unter HOLD
+
+Wenn der installierte Produktionsverifier den signierten Recovery-Import noch
+nicht unterstützt, kann ein autorisierter Root-Operator den Import separat
+vorbereiten. Dazu dient im **geprüften, root-geschützten Checkout** des aktuellen
+Main-Commits der Installer `scripts/ops/install-production-reconciler.sh` mit
+`--recovery-import-only --commit <exakter-geprüfter-Main-SHA>`.
+Der Modus ist mit `--preflight-only` und `--defer-reconcile` unvereinbar.
+
+Er publiziert ausschließlich die aus dem exakten Commit gelesene
+Verifier-Datei unter `/usr/local/libexec/weltgewebe-recovery-import-verifier`
+und gibt den gelesenen SHA-256 sowie `release_authorized=false` aus.
+Der aktive Produktionsverifier, HOLD, Signer-Pin, Deployment-Units,
+Tracking-Refs und Timer werden dabei nicht verändert. Ein Import kann anschließend
+über den festen Aufruf `/usr/bin/python3 -I -B /usr/local/libexec/weltgewebe-recovery-import-verifier --import-external-recovery`
+erfolgen. Der Import erwartet den unabhängig provisionierten root-geschützten
+Signer-Pin und einen gültigen signierten Envelope auf stdin. Die Vorbereitung
+richtet weder diesen Pin noch einen SSH-/sudo-Zugang ein. Ein eventuell später
+eingerichteter Transport darf ausschließlich den festen Import-Aufruf, nicht
+beliebige Argumente oder die Installer-Ausführung delegieren.
+
+Der signierte Import ist ein Nachweis, **keine Freigabe**. Erst danach greift
+die reguläre Root-Releaseentscheidung und der normale Installations- und
+Aktivierungspfad. Bei Änderung des Import-Verifiers ist die kontrollierte
+Import-Vorbereitung erneut an die tatsächlich geprüfte Revision zu binden.
+
 ## Root-gebundene Releaseentscheidung
 
 Ein autorisierter Root-Operator erstellt nach Prüfung der **tatsächlich
