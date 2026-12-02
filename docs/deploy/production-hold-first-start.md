@@ -379,9 +379,19 @@ Der separate Adapter `restore_verified_plaintext` nimmt ausschließlich
 bereits bereitgestellte Klartextbytes entgegen. Er prüft ihre Größe und
 SHA-256 gegen dieselbe native Recovery-Quelle, kopiert sie in ein privates
 temporäres Einzelbackup-Verzeichnis und verwendet den vorhandenen
-`postgres-restore-latest-proof.sh` mit dessen gepinntem PostgreSQL-16-
-Image und isoliertem Container. Er übernimmt keine Datenbank-URL,
-Restore-Ausnahmeschalter oder Container-Auswahl aus der Umgebung.
+`postgres-restore-proof.sh` für den eigentlichen Import und dessen
+Original-Prüfbeleg. Der umgebende Python-Adapter startet das weiterhin
+identisch gepinnte PostgreSQL-16-Image ohne impliziten Image-Pull,
+mit Netzwerkmodus none und temporärem Datenverzeichnis. Die Container-
+Identität wird durch ein zufälliges Ausführungslabel gebunden. Er
+übernimmt keine Datenbank-URL, Restore-Ausnahmeschalter oder Container-
+Auswahl aus der Umgebung. Start, Bereitschaft und Import sind zeitlich
+begrenzt; bei Import-Timeout wird die Prozessgruppe beendet. Auch bei
+einem fehlgeschlagenen Start werden ausschließlich Container mit dem
+eigenen Label entfernt. Ein erfolgreicher Prüfbeleg setzt nachgewiesene
+Abwesenheit dieser Container voraus. Bei fehlgeschlagener Bereinigung
+gibt es keine Signatur. Ein systemd-Supervisor muss zusätzlich Abbruch,
+SIGKILL und Neustart in einer dedizierten Container-Engine abdecken.
 Der rootless Podman-Speicher wird an die tatsächliche Unix-UID gebunden
 (Home aus dem Benutzerverzeichnis, Runtime-Pfad aus der UID), nicht an
 ein neu erzeugtes Home. Die vertrauenswürdige lokale Containerkonfiguration
@@ -410,11 +420,26 @@ Root-Probe-Ausgabe `/var/lib/heim-pc-restic-recovery-probe/commonthing-artifact-
 Sie prüft die komplette Verzeichniskette, Eigentümer, Schreibrechte,
 reguläre Datei ohne Symlink oder Hardlink, Größe und stabile Identität.
 Die eigentliche native Quellvalidierung prüft weiterhin die Originalbytes.
-Der künftige autorisierte Dienst muss diesen Reader verwenden, die
-Evidenz vor Signatur erneut binden, ausführende Software und Schlüssel
-in seiner eigenen Vertrauensdomäne halten und den PostgreSQL-Runner
-einschließlich Abbruch und Containerbereinigung verbindlich überwachen.
-Ein Exit-Status allein belegt keine Bereinigung nach Unterbrechung.
+`produce_signed_recovery_envelope()` verwendet ausschließlich diesen
+festen Reader und den festen Archivpfad. Sie nimmt weder einen
+beliebigen Bundle-Text noch einen Root-Receipt-Pfad vom Aufrufer entgegen.
+Die Funktion prüft absolute Credential-Pfade auf private reguläre
+Dateien, führt Entschlüsselung und den überwachten Restore selbst aus,
+validiert das vollständige Bundle, bindet den Root-Receipt erneut vor
+und nach Signatur und signiert die exakten UTF-8-Bytes mit dem bestehenden
+SSHSIG-Namespace. Ein fehlgeschlagener Restore, öffentliche Credential-
+Rechte oder eine Receipt-Rotation erzeugen keinen Envelope. Sie
+verwendet den bestehenden Consumer-Vertrag; sie ändert keinen HOLD
+oder Freigabezustand.
+
+Der autorisierte Dienst muss die ausführende Software und Schlüssel
+in seiner eigenen Vertrauensdomäne halten. Die private Dateiprüfung
+der Bibliothek ersetzt weder die geschützte Credential-Provisionierung
+noch die Bindung an einen unveränderlichen Service. Der Container-
+Supervisor innerhalb der Funktion ersetzt nicht die systemd-
+Aufräumarbeiten nach erzwungenem Prozessabbruch oder Neustart.
+Das private Signatur-Credential darf nicht in der gewöhnlichen
+Grabowski-Benutzerumgebung verfügbar gemacht werden.
 
 Der vorhandene lokale private age-Schlüssel liegt derzeit außerhalb der
 konfigurierten Grabowski-Secret-Roots; ein Secret-Inspect wurde vor
@@ -427,9 +452,12 @@ Der opt-in Integrationstest
 `RUN_COMMONTHING_PG_INTEGRATION=1 python3 -B -m unittest discover -s scripts/ci/tests -p test_produce_postgres_offhost_recovery_evidence.py`
 verwendet synthetische SQL-Daten, echte temporäre age- und SSH-Signatur-
 Testschlüssel, den gepinnten PostgreSQL-Container, den bestehenden
-Shell-Restore-Runner und den realen signierten Import/Read-Consumer.
-Falsche age-Identität, Signaturwiderruf und keine verbleibenden zusätzlichen
-Restore-Container werden geprüft. Der Test benötigt age, age-keygen und
+Shell-Import-Proof-Helfer, die neue Signaturfunktion und den realen
+signierten Import/Read-Consumer. Nur im synthetischen Test wird der
+feste Root-Receipt-Reader durch ein Fixture ersetzt. Falsche age-Identität,
+Credential-Rechte, rotierter Root-Receipt, fehlgeschlagener Start,
+fehlgeschlagene Bereinigung, Signaturwiderruf und keine verbleibenden
+zusätzlichen Restore-Container werden geprüft. Der Test benötigt age, age-keygen und
 ssh-keygen; er liefert ausdrücklich keinen Nachweis über produktive
 Backup-Daten oder produktive Schlüssel-/Signaturautorität.
 
@@ -470,10 +498,11 @@ unsignierte Diagnoseformat wird ausdrücklich mit
 werden nicht als native Produzentenevidenz importiert. Die Ausgabe des
 Imports bleibt `release_authorized: false`.
 
-**Noch nicht eingerichtet:** Ein fest gebundener, vertrauenswürdiger
-Recovery-Produzent auf dem Heim-PC muss die tatsächlichen Ausführungen
-und den nativen Root-Nachweis selbst prüfen, bevor er mit einem
-zweckgebundenen Schlüssel signiert. Ein beliebig beschreibbares User-
+**Noch nicht eingerichtet:** Die implementierte Signaturfunktion ist
+noch nicht als fest gebundener, vertrauenswürdiger Recovery-Dienst auf
+dem Heim-PC installiert. Die getrennte Host-Vertrauensdomäne, die
+provisionierten Credentials, der überwachte Service-Lebenszyklus und
+die laufende Ausführung mit echten Backup-Daten bleiben nachzuweisen. Ein beliebig beschreibbares User-
 Receipt oder ein dem Operator frei zugänglicher Signaturschlüssel ist
 kein hinreichender Produzentenbeweis. Private Schlüssel bleiben außerhalb
 von Git, ChatGPT, Produktionshost und den exportierten Receipts. Der
