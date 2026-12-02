@@ -2,18 +2,22 @@
 
 This module prepares the exact source and can execute a real isolated age and
 PostgreSQL restore. It is not a trusted signer or release authority. Its caller
-must authenticate the root observation and supervise the runtime. No signing,
-transport or production mutation is performed here.
+must authenticate the root observation and supervise the runtime. Signing is limited to the result of a fresh restore in a protected caller.
+No transport or production mutation is performed here.
 """
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import pwd
 import re
+import signal
 import stat
 import subprocess
 import tempfile
+import time
+import uuid
 from contextlib import contextmanager, ExitStack
 from datetime import datetime, timezone
 from pathlib import Path
@@ -207,7 +211,97 @@ def prepare_native_restore_source(archive_root: Path, restic_receipt: bytes, *,
 
 # Keep the existing restore runner's pin, not a mutable image tag.
 POSTGRES_IMAGE = "postgres:16.15@sha256:5db6dac2ef5dcff512f4f00a009c3c332b9f2f28f24277175bf3e4a3d02ef83a"
-_RESTORE_RUNNER = Path(__file__).resolve().with_name("postgres-restore-latest-proof.sh")
+_RESTORE_PROOF_RUNNER = Path(__file__).resolve().with_name("postgres-restore-proof.sh")
+_RESTORE_LABEL = "org.heimgewebe.commonthing.recovery-run"
+
+
+def _container_command(args: list[str], env: dict[str, str], *,
+                       cwd: Path, timeout: int = 20) -> bytes:
+    result = subprocess.run(
+        ["docker", *args], env=env, cwd=cwd, stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True, timeout=timeout,
+    )
+    return result.stdout
+
+
+def _owned_restore_containers(run_id: str, env: dict[str, str], cwd: Path) -> list[str]:
+    raw = _container_command(
+        ["ps", "-a", "--no-trunc", "--filter", f"label={_RESTORE_LABEL}={run_id}",
+         "--format", "{{.ID}}"], env, cwd=cwd,
+    )
+    ids = raw.decode("ascii").splitlines()
+    if any(not re.fullmatch(r"[a-f0-9]{64}", item) for item in ids):
+        raise verifier.HoldReleaseError("restore container inventory invalid")
+    return ids
+
+
+def _run_supervised_restore(root: Path, env: dict[str, str], backup: Path,
+                            manifest: Path) -> None:
+    """Reuse the existing import/proof helper and verify disposable cleanup.
+
+    The protected service must additionally supervise its cgroup and remove
+    its own dedicated engine's leftover containers after forced interruption.
+    """
+    run_id = uuid.uuid4().hex
+    name = "weltgewebe-restore-proof-" + run_id
+    try:
+        raw = _container_command(
+            ["create", "--name", name, "--label", f"{_RESTORE_LABEL}={run_id}",
+             "--pull=never", "--network", "none",
+             "--tmpfs", "/var/lib/postgresql/data:rw,nosuid,nodev,size=512m",
+             "-e", "POSTGRES_HOST_AUTH_METHOD=trust",
+             "-e", "POSTGRES_DB=weltgewebe_restore_proof", POSTGRES_IMAGE],
+            env, cwd=root, timeout=60,
+        )
+        cid = raw.decode("ascii").strip()
+        if not re.fullmatch(r"[a-f0-9]{64}", cid):
+            raise verifier.HoldReleaseError("restore container ID invalid")
+        if _owned_restore_containers(run_id, env, root) != [cid]:
+            raise verifier.HoldReleaseError("restore container ownership mismatch")
+        # Creation and start are separate: an ambiguous create timeout
+        # must never be followed by a start of an unidentified container.
+        _container_command(["start", cid], env, cwd=root, timeout=60)
+        deadline = time.monotonic() + 60
+        while True:
+            try:
+                _container_command(
+                    ["exec", cid, "pg_isready", "-h", "127.0.0.1", "-U", "postgres",
+                     "-d", "weltgewebe_restore_proof"], env, cwd=root, timeout=5,
+                )
+                break
+            except subprocess.CalledProcessError:
+                if time.monotonic() >= deadline:
+                    raise verifier.HoldReleaseError("disposable PostgreSQL not ready") from None
+                time.sleep(1)
+        restore_env = {
+            **env, "BACKUP_FILE": str(backup), "BACKUP_MANIFEST": str(manifest),
+            "RESTORE_POSTGRES_CONTAINER": name,
+        }
+        with subprocess.Popen(
+            ["bash", str(_RESTORE_PROOF_RUNNER)], cwd=root, env=restore_env,
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL, start_new_session=True,
+        ) as process:
+            try:
+                if process.wait(timeout=300):
+                    raise verifier.HoldReleaseError("isolated PostgreSQL import failed")
+            except BaseException:
+                if process.poll() is None:
+                    try:
+                        os.killpg(process.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    process.wait()
+                raise
+    finally:
+        # The random label binds cleanup even if create failed before returning
+        # its ID. A late daemon-side create could still appear after this
+        # inventory, but no start was requested for that unknown ID.
+        # The dedicated service must sweep such leftovers before another run.
+        for cid in _owned_restore_containers(run_id, env, root):
+            _container_command(["rm", "-f", cid], env, cwd=root)
+        if _owned_restore_containers(run_id, env, root):
+            raise verifier.HoldReleaseError("restore container cleanup not verified")
 
 
 def restore_verified_plaintext(
@@ -278,12 +372,8 @@ def restore_verified_plaintext(
         }
         started_at = datetime.now(timezone.utc).replace(microsecond=0)
         try:
-            subprocess.run(
-                ["bash", str(_RESTORE_RUNNER)], cwd=root, env=env,
-                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL, check=True,
-            )
-        except (OSError, subprocess.CalledProcessError) as exc:
+            _run_supervised_restore(root, env, staged, manifest_path)
+        except (OSError, subprocess.SubprocessError, UnicodeError) as exc:
             raise verifier.HoldReleaseError("isolated PostgreSQL restore did not complete") from exc
         finished_at = datetime.now(timezone.utc)
         proof_name = name.removesuffix(".sql.gz") + ".restore-proof"
@@ -388,3 +478,76 @@ def produce_unsigned_recovery_bundle(
             "source_authenticated": False,
             "release_authorized": False,
         }
+
+
+def _require_service_credential(path: Path) -> None:
+    # The protected service owns credential provisioning and parent paths.
+    # This additional check rejects ordinary readable or replaceable files.
+    if not path.is_absolute():
+        raise verifier.HoldReleaseError("service credential path must be absolute")
+    try:
+        info = path.lstat()
+    except OSError as exc:
+        raise verifier.HoldReleaseError("service credential unavailable") from exc
+    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+            or info.st_uid not in (0, os.geteuid())
+            or stat.S_IMODE(info.st_mode) & 0o077
+            or not 1 <= info.st_size <= 16384):
+        raise verifier.HoldReleaseError("service credential is not private")
+
+
+def produce_signed_recovery_envelope(*, age_binary: Path, identity_file: Path,
+                                     ssh_keygen: Path, signing_key: Path) -> bytes:
+    """Create only evidence derived from this invocation's actual restore.
+
+    No raw bundle, root receipt, archive path or namespace is accepted from a
+    caller. The immutable service must supply both protected credentials and
+    pinned executables; the library itself cannot establish service authority.
+    """
+    _require_service_credential(identity_file)
+    _require_service_credential(signing_key)
+    if not ssh_keygen.is_absolute():
+        raise verifier.HoldReleaseError("signer binary path must be absolute")
+    original = read_native_root_receipt()
+    observed = produce_unsigned_recovery_bundle(
+        verifier._EXTERNAL_ARCHIVE_ROOT, original,
+        age_binary=age_binary, identity_file=identity_file,
+    )
+    if (observed["age_decryption_performed"] is not True
+            or observed["postgres_restore_verified"] is not True
+            or observed["release_authorized"] is not False
+            or observed["bundle"]["restic_receipt"].encode("utf-8") != original
+            or read_native_root_receipt() != original):
+        raise verifier.HoldReleaseError("native source changed before signing")
+    bundle = json.dumps(observed["bundle"], sort_keys=True, separators=(",", ":"))
+    raw = bundle.encode("utf-8")
+    verifier._validate_recovery_bundle(
+        observed["bundle"], archive_root=verifier._EXTERNAL_ARCHIVE_ROOT, now=None,
+    )
+    if len(raw) > verifier._RECOVERY_BUNDLE_MAX_BYTES:
+        raise verifier.HoldReleaseError("recovery bundle too large")
+    try:
+        result = subprocess.run(
+            [str(ssh_keygen), "-Y", "sign", "-f", str(signing_key),
+             "-n", verifier._RECOVERY_NAMESPACE],
+            input=raw, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            check=True, timeout=15, env={"PATH": "/run/current-system/sw/bin:/usr/bin:/bin",
+                                        "LC_ALL": "C"},
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise verifier.HoldReleaseError("recovery signing failed") from exc
+    signature = result.stdout
+    if (not 1 <= len(signature) <= 16384
+            or not signature.startswith(b"-----BEGIN SSH SIGNATURE-----\n")
+            or not signature.endswith(b"-----END SSH SIGNATURE-----\n")):
+        raise verifier.HoldReleaseError("recovery signer output invalid")
+    try:
+        signature_text = signature.decode("ascii")
+    except UnicodeDecodeError as exc:
+        raise verifier.HoldReleaseError("recovery signer output invalid") from exc
+    if read_native_root_receipt() != original:
+        raise verifier.HoldReleaseError("native source changed during signing")
+    return json.dumps({
+        "schema_version": 1, "kind": verifier._SIGNED_RECOVERY_KIND,
+        "bundle": bundle, "signature": signature_text,
+    }, sort_keys=True, separators=(",", ":")).encode("utf-8")

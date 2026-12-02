@@ -189,10 +189,9 @@ class PreparedPlaintextRestoreTests(unittest.TestCase):
                 self.plaintext, self.records, archive_root=self.root, now=self.fixture.now,
             )
 
-    def fake_run(self, argv, **kwargs):
-        env = kwargs["env"]
-        self.assertEqual(argv, ["bash", str(producer._RESTORE_RUNNER)])
-        self.assertTrue(kwargs["check"])
+    def fake_run(self, workspace, env, backup, manifest):
+        self.assertEqual(backup.parent.parent, workspace)
+        self.assertEqual(manifest.parent, backup.parent)
         self.assertEqual(env["RESTORE_POSTGRES_IMAGE"], producer.POSTGRES_IMAGE)
         self.assertEqual(env["DOCKER_HOST"], "unix:///var/run/docker.sock")
         self.assertEqual(env["HOME"], pwd.getpwuid(os.getuid()).pw_dir)
@@ -216,10 +215,10 @@ class PreparedPlaintextRestoreTests(unittest.TestCase):
         })
         path = Path(env["RESTORE_PROOF_DIR"]) / (self.fixture.name + ".restore-proof")
         path.write_bytes(proof)
-        return subprocess.CompletedProcess(argv, 0)
+        return None
 
     def test_exact_single_input_and_non_authorizing_observation(self):
-        with mock.patch.object(producer.subprocess, "run", side_effect=self.fake_run):
+        with mock.patch.object(producer, "_run_supervised_restore", side_effect=self.fake_run):
             observation = self.restore()
         self.assertTrue(observation["postgres_restore_verified"])
         self.assertFalse(observation["decryption_provenance_verified"])
@@ -231,49 +230,179 @@ class PreparedPlaintextRestoreTests(unittest.TestCase):
 
     def test_wrong_bytes_never_reach_runner(self):
         self.plaintext.write_bytes(b"q" * 80)
-        with mock.patch.object(producer.subprocess, "run") as runner:
+        with mock.patch.object(producer, "_run_supervised_restore") as runner:
             with self.assertRaises(fixtures.verifier.HoldReleaseError):
                 self.restore()
             runner.assert_not_called()
 
     def test_failed_runner_does_not_produce_observation(self):
-        with mock.patch.object(producer.subprocess, "run",
-                               side_effect=subprocess.CalledProcessError(1, ["bash"])):
+        with mock.patch.object(producer, "_run_supervised_restore",
+                               side_effect=subprocess.CalledProcessError(1, ["docker"])):
             with self.assertRaises(fixtures.verifier.HoldReleaseError):
                 self.restore()
 
     def test_success_without_exact_proof_rejected(self):
-        with mock.patch.object(producer.subprocess, "run",
-                               return_value=subprocess.CompletedProcess(["bash"], 0)):
+        with mock.patch.object(producer, "_run_supervised_restore", return_value=None):
             with self.assertRaises(fixtures.verifier.HoldReleaseError):
                 self.restore()
 
     def test_stale_proof_rejected_even_when_runner_succeeds(self):
-        def stale(argv, **kwargs):
-            result = self.fake_run(argv, **kwargs)
-            path = Path(kwargs["env"]["RESTORE_PROOF_DIR"]) / (self.fixture.name + ".restore-proof")
+        def stale(workspace, env, backup, manifest):
+            result = self.fake_run(workspace, env, backup, manifest)
+            path = Path(env["RESTORE_PROOF_DIR"]) / (self.fixture.name + ".restore-proof")
             raw = path.read_bytes().splitlines()
             path.write_bytes(b"\n".join(
                 b"created_at=2026-11-30T05:00:00Z" if line.startswith(b"created_at=")
                 else line for line in raw
             ) + b"\n")
             return result
-        with mock.patch.object(producer.subprocess, "run", side_effect=stale):
+        with mock.patch.object(producer, "_run_supervised_restore", side_effect=stale):
             with self.assertRaises(fixtures.verifier.HoldReleaseError):
                 self.restore()
 
     def test_foreign_proof_field_rejected(self):
-        def changed(argv, **kwargs):
-            result = self.fake_run(argv, **kwargs)
-            path = Path(kwargs["env"]["RESTORE_PROOF_DIR"]) / (self.fixture.name + ".restore-proof")
+        def changed(workspace, env, backup, manifest):
+            result = self.fake_run(workspace, env, backup, manifest)
+            path = Path(env["RESTORE_PROOF_DIR"]) / (self.fixture.name + ".restore-proof")
             path.write_bytes(path.read_bytes() + b"unexpected=field\n")
             return result
-        with mock.patch.object(producer.subprocess, "run", side_effect=changed):
+        with mock.patch.object(producer, "_run_supervised_restore", side_effect=changed):
             with self.assertRaises(fixtures.verifier.HoldReleaseError):
                 self.restore()
 
-    def test_image_pin_matches_existing_runner_default(self):
-        self.assertIn(producer.POSTGRES_IMAGE, producer._RESTORE_RUNNER.read_text())
+class ProtectedProducerTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.identity = self.root / "age-key"
+        self.signing = self.root / "signing-key"
+        for path in (self.identity, self.signing):
+            path.write_bytes(b"synthetic test key placeholder")
+            path.chmod(0o600)
+        self.args = dict(age_binary=Path("/fixture/age"), identity_file=self.identity,
+                         ssh_keygen=Path("/fixture/ssh-keygen"), signing_key=self.signing)
+
+    def test_public_or_symlink_credential_refused_before_restore(self):
+        self.signing.chmod(0o644)
+        with mock.patch.object(producer, "read_native_root_receipt") as source:
+            with self.assertRaisesRegex(fixtures.verifier.HoldReleaseError, "not private"):
+                producer.produce_signed_recovery_envelope(**self.args)
+            self.signing.unlink()
+            self.signing.symlink_to(self.identity)
+            with self.assertRaisesRegex(fixtures.verifier.HoldReleaseError, "not private"):
+                producer.produce_signed_recovery_envelope(**self.args)
+            source.assert_not_called()
+
+    def test_restore_failure_never_signs(self):
+        with mock.patch.object(producer, "read_native_root_receipt", return_value=b"fixture"), \
+             mock.patch.object(producer, "produce_unsigned_recovery_bundle",
+                               side_effect=fixtures.verifier.HoldReleaseError("restore failed")), \
+             mock.patch.object(producer.subprocess, "run") as signer:
+            with self.assertRaisesRegex(fixtures.verifier.HoldReleaseError, "restore failed"):
+                producer.produce_signed_recovery_envelope(**self.args)
+            signer.assert_not_called()
+
+    def test_root_receipt_rotation_never_signs(self):
+        observed = {
+            "bundle": {"restic_receipt": "fixture"}, "age_decryption_performed": True,
+            "postgres_restore_verified": True, "release_authorized": False,
+        }
+        with mock.patch.object(producer, "read_native_root_receipt",
+                               side_effect=[b"fixture", b"new"]), \
+             mock.patch.object(producer, "produce_unsigned_recovery_bundle", return_value=observed), \
+             mock.patch.object(producer.subprocess, "run") as signer:
+            with self.assertRaisesRegex(fixtures.verifier.HoldReleaseError, "changed before signing"):
+                producer.produce_signed_recovery_envelope(**self.args)
+            signer.assert_not_called()
+
+    def test_final_server_readiness_and_actual_image_pin(self):
+        cid = "a" * 64
+        calls = []
+        probes = 0
+
+        def command(argv, env, **kwargs):
+            nonlocal probes
+            calls.append(argv)
+            if argv[0] in ("run", "create"):
+                return cid.encode()
+            if argv[0] == "exec":
+                probes += 1
+                if "-h" not in argv:
+                    return b""  # transient socket server would respond
+                if probes == 1:
+                    raise subprocess.CalledProcessError(1, argv)
+            return b""
+
+        with mock.patch.object(producer, "_container_command", side_effect=command), \
+             mock.patch.object(producer, "_owned_restore_containers",
+                               side_effect=[[cid], [cid], []]), \
+             mock.patch.object(producer.time, "sleep"), \
+             mock.patch.object(producer.subprocess, "Popen") as process:
+            process.return_value.__enter__.return_value.wait.return_value = 0
+            producer._run_supervised_restore(self.root, {}, self.identity, self.signing)
+        self.assertEqual(calls[0][0], "create")
+        self.assertEqual(calls[0][-1], producer.POSTGRES_IMAGE)
+        self.assertIn("--pull=never", calls[0])
+        self.assertEqual(calls[1], ["start", cid])
+        self.assertEqual(probes, 2)
+        for argv in calls:
+            if argv[0] == "exec":
+                self.assertIn("127.0.0.1", argv)
+                self.assertEqual(argv[argv.index("-h") + 1], "127.0.0.1")
+
+    def test_invalid_signature_encoding_is_domain_error(self):
+        observed = {
+            "bundle": {"restic_receipt": "fixture"}, "age_decryption_performed": True,
+            "postgres_restore_verified": True, "release_authorized": False,
+        }
+        malformed = (b"-----BEGIN SSH SIGNATURE-----\n"
+                     b"\xff\n-----END SSH SIGNATURE-----\n")
+        with mock.patch.object(producer, "read_native_root_receipt", return_value=b"fixture"), \
+             mock.patch.object(producer, "produce_unsigned_recovery_bundle", return_value=observed), \
+             mock.patch.object(fixtures.verifier, "_validate_recovery_bundle"), \
+             mock.patch.object(producer.subprocess, "run",
+                               return_value=subprocess.CompletedProcess([], 0, stdout=malformed)):
+            with self.assertRaisesRegex(fixtures.verifier.HoldReleaseError, "signer output invalid"):
+                producer.produce_signed_recovery_envelope(**self.args)
+
+    def test_cleanup_failure_cannot_be_a_successful_restore(self):
+        cid = "a" * 64
+        with mock.patch.object(producer, "_container_command",
+                               side_effect=[cid.encode(), b"", b"", b""]) as command, \
+             mock.patch.object(producer, "_owned_restore_containers",
+                               side_effect=[[cid], [cid], [cid]]), \
+             mock.patch.object(producer.subprocess, "Popen") as process:
+            process.return_value.__enter__.return_value.wait.return_value = 0
+            with self.assertRaisesRegex(fixtures.verifier.HoldReleaseError, "cleanup not verified"):
+                producer._run_supervised_restore(self.root, {}, self.identity, self.signing)
+            self.assertEqual(command.call_args.args[0], ["rm", "-f", cid])
+
+    def test_failed_create_still_cleans_its_exact_label_without_start(self):
+        cid = "b" * 64
+        with mock.patch.object(producer, "_container_command",
+                               side_effect=[subprocess.TimeoutExpired(["docker"], 60), b""]) as command, \
+             mock.patch.object(producer, "_owned_restore_containers",
+                               side_effect=[[cid], []]):
+            with self.assertRaises(subprocess.TimeoutExpired):
+                producer._run_supervised_restore(self.root, {}, self.identity, self.signing)
+            self.assertEqual(command.call_args.args[0], ["rm", "-f", cid])
+            self.assertEqual([call.args[0][0] for call in command.call_args_list],
+                             ["create", "rm"])
+
+    def test_start_timeout_cleans_known_container_without_import(self):
+        cid = "c" * 64
+        with mock.patch.object(producer, "_container_command",
+                               side_effect=[cid.encode(),
+                                            subprocess.TimeoutExpired(["docker"], 60), b""]) as command, \
+             mock.patch.object(producer, "_owned_restore_containers",
+                               side_effect=[[cid], [cid], []]), \
+             mock.patch.object(producer.subprocess, "Popen") as process:
+            with self.assertRaises(subprocess.TimeoutExpired):
+                producer._run_supervised_restore(self.root, {}, self.identity, self.signing)
+            self.assertEqual(command.call_args.args[0], ["rm", "-f", cid])
+            self.assertEqual(command.call_args_list[1].args[0], ["start", cid])
+            process.assert_not_called()
 
 
 @unittest.skipUnless(os.environ.get("RUN_COMMONTHING_PG_INTEGRATION") == "1",
@@ -370,61 +499,38 @@ class SyntheticPostgresIntegrationTests(unittest.TestCase):
                 ], text=True).splitlines())
 
             before = containers()
-            actual_run = subprocess.run
-
-            def synthetic_diagnostics(argv, **kwargs):
-                # Real runner, not a fake successful import. Logs are safe here
-                # only because every SQL row and manifest is synthetic.
-                if argv[0] != "bash":
-                    return actual_run(argv, **kwargs)
-                kwargs.update(stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
-                result = actual_run(argv, **kwargs)
-                if result.returncode:
-                    self.fail("synthetic runner failed: "
-                              + result.stderr.decode(errors="replace")[-3000:])
-                return result
-
+            f.now = datetime.now(timezone.utc)
+            sign_root = root / "test-signing"
+            sign_root.mkdir(mode=0o700)
+            parent, signer, _, _, install, read = f.signed_fixture(sign_root, records)
+            signer_binary = shutil.which("ssh-keygen")
+            self.assertIsNotNone(signer_binary)
             try:
-                with mock.patch.object(producer.subprocess, "run",
-                                       side_effect=synthetic_diagnostics):
-                    observed = producer.produce_unsigned_recovery_bundle(
-                        root, records["restic_receipt"], age_binary=Path(age),
-                        identity_file=identity_file,
+                # The root receipt source is injected only in this synthetic
+                # fixture; actual root-file authority has a separate live test.
+                with mock.patch.object(producer, "read_native_root_receipt",
+                                       return_value=records["restic_receipt"]), \
+                     mock.patch.object(fixtures.verifier, "_EXTERNAL_ARCHIVE_ROOT", root):
+                    envelope = producer.produce_signed_recovery_envelope(
+                        age_binary=Path(age), identity_file=identity_file,
+                        ssh_keygen=Path(signer_binary),
+                        signing_key=sign_root / "fixture-signing-key",
                     )
-                self.assertTrue(observed["postgres_restore_verified"])
-                self.assertTrue(observed["age_decryption_performed"])
-                self.assertFalse(observed["decryption_provenance_verified"])
-                self.assertFalse(observed["source_authenticated"])
-                self.assertFalse(observed["release_authorized"])
                 self.assertFalse((root / (f.name + ".sql.gz")).exists())
-                self.assertEqual(observed["evidence"], fixtures.verifier._validate_recovery_bundle(
-                    observed["bundle"], archive_root=root, now=None,
-                ))
-                self.assertEqual(observed["evidence"]["plaintext_sha256"], f.plain)
-                self.assertEqual(observed["evidence"]["ciphertext_sha256"], f.cipher)
-                # A test-only signer and the real import/read path prove that
-                # all five generated original records survive signed transport.
                 f.now = datetime.now(timezone.utc)
-                signed_records = {
-                    name: observed["bundle"][name].encode("utf-8")
-                    for name in fixtures.verifier._EXTERNAL_RECOVERY_RECORDS
-                }
-                sign_root = root / "test-signing"
-                sign_root.mkdir(mode=0o700)
-                parent, signer, bundle, sign, install, read = f.signed_fixture(
-                    sign_root, signed_records,
-                )
-                signed = install(sign(bundle))
+                signed = install(envelope)
                 self.assertTrue(signed["source_authenticated"])
+                self.assertEqual(signed["plaintext_sha256"], f.plain)
+                self.assertEqual(signed["ciphertext_sha256"], f.cipher)
                 self.assertEqual(read()["offhost_age_recovery_sha256"],
-                                 observed["evidence"]["offhost_age_recovery_sha256"])
+                                 signed["offhost_age_recovery_sha256"])
                 self.assertFalse((parent / fixtures.verifier.ROUTINE_FILE).exists())
                 self.assertFalse((parent / "production-hold-release.json").exists())
                 signer.unlink()
                 with self.assertRaises(fixtures.verifier.HoldReleaseError):
                     read()
-                print("SYNTHETIC ONLY: actual age decryption and isolated PostgreSQL import; receipt SHA-256",
-                      observed["evidence"]["offhost_age_recovery_sha256"])
+                print("SYNTHETIC ONLY: actual protected-producer function, age, PostgreSQL and SSHSIG import; receipt SHA-256",
+                      signed["offhost_age_recovery_sha256"])
             finally:
                 self.assertEqual(containers(), before, "restore container cleanup discrepancy")
 
