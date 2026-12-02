@@ -16,6 +16,7 @@ import re
 import subprocess
 import sys
 import unicodedata
+from bisect import bisect_left
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable, Sequence
@@ -1197,6 +1198,174 @@ def _queue_run_identity(
     return branch, int(match.group(1)), match.group(2)
 
 
+# The recursive Git tree response must be complete and content-addressed.
+# This is only needed for a one-parent SQUASH group: two-parent MERGE
+# retains its existing exact parent, file and diff checks.
+MAX_QUEUE_TREE_ENTRIES = 20_000
+QUEUE_TREE_TIMEOUT = 15
+
+
+def _queue_tree_snapshot(
+    response: Any, *, root: str,
+) -> dict[str, tuple[str, str, str]]:
+    """Verify every recursive Git tree object, then return its leaf identities.
+
+    Include empty directory objects as leaves; otherwise directory identity
+    is implied by its children. No candidate file is read or executed.
+    """
+    if (
+        not isinstance(response, dict)
+        or response.get("sha") != root
+        or response.get("truncated") is not False
+        or not isinstance(response.get("tree"), list)
+        or len(response["tree"]) > MAX_QUEUE_TREE_ENTRIES
+        or not _queue_sha(root)
+    ):
+        _queue_fail("incomplete or unbound recursive tree")
+    entries: dict[str, tuple[str, str, str]] = {}
+    children: dict[str, list[str]] = {"": []}
+    allowed = {
+        ("040000", "tree"), ("100644", "blob"), ("100755", "blob"),
+        ("120000", "blob"), ("160000", "commit"),
+    }
+    for entry in response["tree"]:
+        if not isinstance(entry, dict):
+            _queue_fail("invalid recursive tree entry")
+        path, mode, kind, sha = (
+            entry.get("path"), entry.get("mode"), entry.get("type"), entry.get("sha")
+        )
+        if (
+            not isinstance(path, str)
+            or len(path) > 4096
+            or any(part in {"", ".", ".."} or "\x00" in part for part in path.split("/"))
+            or path in entries
+            or not isinstance(mode, str)
+            or not isinstance(kind, str)
+            or (mode, kind) not in allowed
+            or not _queue_sha(sha)
+        ):
+            _queue_fail("invalid or duplicate recursive tree entry")
+        entries[path] = (mode, kind, sha)
+        if kind == "tree":
+            children[path] = []
+    for path in entries:
+        parent = path.rpartition("/")[0]
+        if parent not in children:
+            _queue_fail("recursive tree omitted parent or contains path collision")
+        children[parent].append(path)
+    try:
+        for directory, paths in children.items():
+            items = []
+            for path in paths:
+                mode, kind, sha = entries[path]
+                name = path.rpartition("/")[2].encode("utf-8")
+                order = name + (b"/" if kind == "tree" else b"")
+                body = mode.lstrip("0").encode("ascii") + b" " + name + b"\0" + bytes.fromhex(sha)
+                items.append((order, body))
+            payload = b"".join(body for _, body in sorted(items))
+            actual = hashlib.sha1(
+                b"tree " + str(len(payload)).encode("ascii") + b"\0" + payload,
+                usedforsecurity=False,
+            ).hexdigest()
+            expected = root if not directory else entries[directory][2]
+            if actual != expected:
+                _queue_fail("recursive tree object hash mismatch")
+    except UnicodeError as exc:
+        raise GovernanceError("merge group: unsupported tree path encoding") from exc
+    return {
+        path: identity for path, identity in entries.items()
+        if identity[1] != "tree" or not children[path]
+    }
+
+
+def _queue_commit_tree(repository: str, sha: str) -> str:
+    commit = _queue_api(repository, f"git/commits/{sha}", timeout=QUEUE_TREE_TIMEOUT)
+    tree_object = commit.get("tree") if isinstance(commit, dict) else None
+    tree = tree_object.get("sha") if isinstance(tree_object, dict) else None
+    if not isinstance(commit, dict) or commit.get("sha") != sha or not _queue_sha(tree):
+        _queue_fail("commit tree identity unavailable")
+    return tree
+
+
+def _queue_changed_tree_paths(
+    left: dict[str, tuple[str, str, str]], right: dict[str, tuple[str, str, str]],
+) -> set[str]:
+    return {path for path in left.keys() | right.keys() if left.get(path) != right.get(path)}
+
+
+def _queue_tree_paths_overlap(left: set[str], right: set[str]) -> bool:
+    # Prefix conflicts include directory-to-file and gitlink transitions.
+    def contains_descendant(paths: set[str], candidates: set[str]) -> bool:
+        ordered = sorted(candidates)
+        for path in paths:
+            prefix = path + "/"
+            index = bisect_left(ordered, prefix)
+            if index < len(ordered) and ordered[index].startswith(prefix):
+                return True
+        return False
+
+    return bool(left & right or contains_descendant(left, right) or contains_descendant(right, left))
+
+
+def _verify_queue_squash_tree(
+    *, repository: str, base: str, head: str, group: str,
+    group_commit: dict[str, Any], pr_files: Sequence[dict[str, Any]],
+) -> None:
+    # GitHub's exact base...head compare identifies the PR's merge base,
+    # including a branch that is behind the group base. Its changed-file
+    # list is not used as a completeness proof: all four trees are verified.
+    compare = _queue_api(repository, f"compare/{base}...{head}", timeout=QUEUE_TREE_TIMEOUT)
+    if not isinstance(compare, dict):
+        _queue_fail("PR merge base unavailable")
+    ancestor_object = compare.get("merge_base_commit")
+    base_object = compare.get("base_commit")
+    ancestor = ancestor_object.get("sha") if isinstance(ancestor_object, dict) else None
+    if (
+        not isinstance(base_object, dict)
+        or base_object.get("sha") != base
+        or compare.get("status") not in ("ahead", "diverged")
+        or not _queue_sha(ancestor)
+    ):
+        _queue_fail("PR merge base unavailable")
+    # The group tree is bound to the same exact commit used for parent checks.
+    detail = group_commit.get("commit")
+    tree_object = detail.get("tree") if isinstance(detail, dict) else None
+    group_tree = tree_object.get("sha") if isinstance(tree_object, dict) else None
+    if group_commit.get("sha") != group or not _queue_sha(group_tree):
+        _queue_fail("group tree identity unavailable")
+    roots = {
+        sha: _queue_commit_tree(repository, sha)
+        for sha in dict.fromkeys((ancestor, base, head))
+    }
+    roots[group] = group_tree
+    snapshots = {
+        root: _queue_tree_snapshot(
+            _queue_api(repository, f"git/trees/{root}?recursive=1", timeout=QUEUE_TREE_TIMEOUT),
+            root=root,
+        )
+        for root in sorted(set(roots.values()))
+    }
+    original, current, proposed, combined = (
+        snapshots[roots[sha]] for sha in (ancestor, base, head, group)
+    )
+    pr_delta = _queue_changed_tree_paths(original, proposed)
+    base_delta = _queue_changed_tree_paths(original, current)
+    if (
+        not pr_delta
+        or not pr_delta <= _queue_paths(pr_files)
+        or _queue_tree_paths_overlap(pr_delta, base_delta)
+    ):
+        _queue_fail("SQUASH requires a complete disjoint PR tree delta")
+    expected = dict(current)
+    for path in pr_delta:
+        if path in proposed:
+            expected[path] = proposed[path]
+        else:
+            expected.pop(path, None)
+    if expected != combined:
+        _queue_fail("SQUASH combined tree differs from exact reviewed delta")
+
+
 def _verify_queue_delta(
     *,
     run: dict[str, Any],
@@ -1214,6 +1383,7 @@ def _verify_queue_delta(
     branch, number, base = _queue_run_identity(
         run, repository=repository, run_id=run_id, expected_group_sha=expected_group_sha
     )
+    parents = [parent.get("sha") for parent in commit.get("parents", [])]
     if (
         number != bundle.pr_number
         or pr.get("number") != number
@@ -1226,10 +1396,9 @@ def _verify_queue_delta(
         or bundle.base_sha != base
         or (pr.get("head") or {}).get("sha") != bundle.head_sha
         or commit.get("sha") != expected_group_sha
-        # Initial deployment requires merge method MERGE, build concurrency
-        # one and group size one. Stacked or squashed groups are unsupported.
-        or [parent.get("sha") for parent in commit.get("parents", [])]
-        != [base, bundle.head_sha]
+        # Only exact single-PR MERGE or SQUASH shapes; the latter also
+        # requires the independent complete combined-tree proof below.
+        or parents not in ([base, bundle.head_sha], [base])
         or ref.get("ref") != "refs/heads/" + branch
         or (ref.get("object") or {}).get("type") != "commit"
         or (ref.get("object") or {}).get("sha") != expected_group_sha
@@ -1247,6 +1416,11 @@ def _verify_queue_delta(
         or _sha256(group_diff) != bundle.diff_sha256
     ):
         _queue_fail("actual combined-tree delta differs from the reviewed PR")
+    if parents == [base]:
+        _verify_queue_squash_tree(
+            repository=repository, base=base, head=bundle.head_sha,
+            group=expected_group_sha, group_commit=commit, pr_files=pr_files,
+        )
 
 
 def _queue_reuse_candidates(

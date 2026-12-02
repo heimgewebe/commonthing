@@ -18,6 +18,9 @@ from scripts.quality.review_governance import (
     Bundle,
     MergeGroupProof,
     _verify_queue_delta,
+    _queue_tree_snapshot,
+    _queue_tree_paths_overlap,
+    _verify_queue_squash_tree,
     _queue_reusable_bases,
     _observe_merge_group,
     _queue_reuse_candidates,
@@ -1885,13 +1888,154 @@ class MergeGroupEvidenceTests(unittest.TestCase):
             with self.subTest(overrides=overrides), self.assertRaises(GovernanceError):
                 self._verify(**overrides)
 
-    def test_initial_queue_contract_rejects_stacked_and_non_merge_groups(self) -> None:
-        for parents in (
-            [{"sha": self.prior}, {"sha": self.head}],
-            [{"sha": self.base}],
+    def test_initial_queue_contract_rejects_stacked_and_unproved_squash_groups(self) -> None:
+        with mock.patch("scripts.quality.review_governance._queue_api", return_value={}):
+            for parents in (
+                [{"sha": self.prior}, {"sha": self.head}],
+                [{"sha": self.base}],
+            ):
+                with self.subTest(parents=parents), self.assertRaises(GovernanceError):
+                    self._verify(commit={**self.commit, "parents": parents})
+
+    def _tree_fixtures(self, *, overlap=False):
+        # Actual Git object IDs, including directory order, file modes,
+        # symlinks, and an unrelated base change; no live provider effects.
+        with tempfile.TemporaryDirectory() as directory:
+            repo = Path(directory)
+            _git(repo, "init", "-q")
+            _git(repo, "config", "user.email", "queue-test@example.invalid")
+            _git(repo, "config", "user.name", "Queue test")
+            (repo / "docs").mkdir()
+            (repo / "docs/example.md").write_text("before\n")
+            (repo / "other").write_text("old\n")
+            (repo / "link").symlink_to("other")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-qm", "ancestor")
+            ancestor = _git(repo, "rev-parse", "HEAD")
+            (repo / "docs/example.md").write_text("reviewed\n")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-qm", "PR")
+            head = _git(repo, "rev-parse", "HEAD")
+            _git(repo, "checkout", "--detach", ancestor)
+            (repo / "other").write_text("base only\n")
+            if overlap:
+                (repo / "docs/example.md").write_text("conflicting base\n")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-qm", "new base")
+            base = _git(repo, "rev-parse", "HEAD")
+            if overlap:
+                _git(repo, "commit", "--allow-empty", "-qm", "unproved group")
+            else:
+                _git(repo, "cherry-pick", head)
+            group = _git(repo, "rev-parse", "HEAD")
+            responses = {}
+            roots = {}
+            for sha in (ancestor, base, head, group):
+                root = _git(repo, "rev-parse", sha + "^{tree}")
+                roots[sha] = root
+                responses[f"git/commits/{sha}"] = {"sha": sha, "tree": {"sha": root}}
+                data = subprocess.check_output(
+                    ["git", "-C", str(repo), "ls-tree", "-r", "-t", "-z", sha]
+                )
+                entries = []
+                for item in data.split(b"\0"):
+                    if not item:
+                        continue
+                    identity, path = item.split(b"\t", 1)
+                    mode, kind, blob = identity.decode("ascii").split()
+                    entries.append({"mode": mode, "type": kind, "sha": blob,
+                                    "path": path.decode("utf-8")})
+                responses[f"git/trees/{root}?recursive=1"] = {
+                    "sha": root, "truncated": False, "tree": entries,
+                }
+            responses[f"compare/{base}...{head}"] = {
+                "status": "diverged", "base_commit": {"sha": base},
+                "merge_base_commit": {"sha": ancestor},
+            }
+            return base, head, group, roots, responses
+
+    def test_squash_tree_proof_accepts_actual_disjoint_git_trees(self) -> None:
+        base, head, group, roots, responses = self._tree_fixtures()
+        bundle = replace(self.bundle, base_sha=base, head_sha=head)
+        branch = f"gh-readonly-queue/main/pr-42-{base}"
+        run = {**self.run, "head_sha": group, "head_branch": branch}
+        pr = {**self.pr, "base": {**self.pr["base"], "sha": base},
+              "head": {**self.pr["head"], "sha": head}}
+        ref = {"ref": "refs/heads/" + branch, "object": {"type": "commit", "sha": group}}
+        files = [{**self.files[0], "sha": next(
+            e["sha"] for e in responses[f"git/trees/{roots[head]}?recursive=1"]["tree"]
+            if e["path"] == "docs/example.md"
+        )}]
+        commit = {"sha": group, "parents": [{"sha": base}],
+                  "commit": {"tree": {"sha": roots[group]}}}
+        with mock.patch("scripts.quality.review_governance._queue_api",
+                        side_effect=lambda repo, endpoint, **kw: responses[endpoint]):
+            self._verify(run=run, bundle=bundle, pr=pr, commit=commit, ref=ref,
+                         expected_group_sha=group, pr_files=files,
+                         comparison=self._compare(base, group, files))
+            # A different valid tree cannot be accepted as the combined tree.
+            with self.assertRaisesRegex(GovernanceError, "combined tree differs"):
+                self._verify(run=run, bundle=bundle, pr=pr,
+                             commit={**commit, "commit": {"tree": {"sha": roots[base]}}},
+                             ref=ref, expected_group_sha=group, pr_files=files,
+                             comparison=self._compare(base, group, files))
+
+    def test_squash_tree_rejects_real_overlapping_base_delta(self) -> None:
+        base, head, group, roots, responses = self._tree_fixtures(overlap=True)
+        commit = {"sha": group, "parents": [{"sha": base}],
+                  "commit": {"tree": {"sha": roots[group]}}}
+        with mock.patch("scripts.quality.review_governance._queue_api",
+                        side_effect=lambda repo, endpoint, **kw: responses[endpoint]):
+            with self.assertRaisesRegex(GovernanceError, "complete disjoint"):
+                _verify_queue_squash_tree(repository=self.repository, base=base,
+                                          head=head, group=group, group_commit=commit,
+                                          pr_files=self.files)
+
+    def test_squash_tree_rejects_unreviewed_paths_and_unbound_group(self) -> None:
+        base, head, group, roots, responses = self._tree_fixtures()
+        commit = {"sha": group, "parents": [{"sha": base}],
+                  "commit": {"tree": {"sha": roots[group]}}}
+        with mock.patch("scripts.quality.review_governance._queue_api",
+                        side_effect=lambda repo, endpoint, **kw: responses[endpoint]):
+            with self.assertRaisesRegex(GovernanceError, "complete disjoint"):
+                _verify_queue_squash_tree(
+                    repository=self.repository, base=base, head=head, group=group,
+                    group_commit=commit, pr_files=[{**self.files[0], "filename": "other"}],
+                )
+            with self.assertRaisesRegex(GovernanceError, "group tree identity"):
+                _verify_queue_squash_tree(
+                    repository=self.repository, base=base, head=head, group=group,
+                    group_commit={**commit, "sha": self.prior}, pr_files=self.files,
+                )
+
+    def test_recursive_tree_rejects_truncation_missing_or_modified_entries(self) -> None:
+        base, _, _, roots, responses = self._tree_fixtures()
+        root = roots[base]
+        snapshot = responses[f"git/trees/{root}?recursive=1"]
+        self.assertIn("link", _queue_tree_snapshot(snapshot, root=root))
+        for changed in (
+            {**snapshot, "truncated": True},
+            {**snapshot, "tree": snapshot["tree"][:-1]},
+            {**snapshot, "tree": snapshot["tree"] + snapshot["tree"][:1]},
+            {**snapshot, "tree": [
+                {**entry, "mode": "100755"} if entry["path"] == "other" else entry
+                for entry in snapshot["tree"]
+            ]},
+            {**snapshot, "tree": [
+                entry for entry in snapshot["tree"] if entry["path"] != "docs"
+            ]},
         ):
-            with self.subTest(parents=parents), self.assertRaises(GovernanceError):
-                self._verify(commit={**self.commit, "parents": parents})
+            with self.subTest(changed=changed), self.assertRaises(GovernanceError):
+                _queue_tree_snapshot(changed, root=root)
+
+    def test_tree_delta_rejects_prefix_and_exact_conflicts(self) -> None:
+        for left, right in (
+            ({"docs"}, {"docs/example.md"}),
+            ({"docs/example.md"}, {"docs"}),
+            ({"docs/example.md"}, {"docs/example.md"}),
+        ):
+            self.assertTrue(_queue_tree_paths_overlap(left, right))
+        self.assertFalse(_queue_tree_paths_overlap({"docs/example.md"}, {"docs/other.md"}))
 
     def test_changed_group_delta_rejects_even_when_pr_head_unchanged(self) -> None:
         for overrides in (
