@@ -1620,7 +1620,7 @@ if ! approval_error="$(python3 -I "$AUTHORIZER" --commit "$preflight_main" 2>&1)
     fail "production HOLD rejected its own approved commit"
   fi
   if ! python3 -I "$AUTHORIZER" --routine-enabled; then
-    echo "production_reconcile=awaiting_approval approved=$approved_commit remote=$preflight_main no_deploy_effects=true"
+    echo "production_reconcile=awaiting_approval reason=routine_not_enabled approved=$approved_commit remote=$preflight_main no_deploy_effects=true"
     exit "$EXIT_APPROVAL_PENDING"
   fi
   # Routine admission is only available on an initialized production instance.
@@ -1636,7 +1636,7 @@ if ! approval_error="$(python3 -I "$AUTHORIZER" --commit "$preflight_main" 2>&1)
   fi
   if ! python3 -I "$AUTHORIZER" --admit-routine "$preflight_main" \
     --source-repository "$SOURCE_CHECKOUT" --production-lock-file "$PRODUCTION_LOCK_FILE"; then
-    echo "production_reconcile=awaiting_approval approved=$approved_commit remote=$preflight_main no_deploy_effects=true"
+    echo "production_reconcile=awaiting_approval reason=routine_admission_rejected approved=$approved_commit remote=$preflight_main no_deploy_effects=true"
     exit "$EXIT_APPROVAL_PENDING"
   fi
 fi

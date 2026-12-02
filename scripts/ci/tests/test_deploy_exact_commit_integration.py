@@ -1364,6 +1364,7 @@ class DeployExactCommitIntegrationTests(unittest.TestCase):
                     # failed production deployment or authorization bypass.
                     self.assertEqual(result.returncode, 76)
                     self.assertIn("production_reconcile=awaiting_approval", result.stdout)
+                    self.assertIn("reason=routine_not_enabled", result.stdout)
                     self.assertIn("no_deploy_effects=true", result.stdout)
                     self.assertNotIn("production_hold_release=blocked:", result.stderr)
                 else:
@@ -1372,6 +1373,27 @@ class DeployExactCommitIntegrationTests(unittest.TestCase):
                     self.assertIn("Schaubild OCI digest differs", result.stderr)
                 self.assertFalse((self.root / "weltgewebe-up.log").exists())
                 self.assertFalse((self.root / "deploy-complete").exists())
+
+    def test_routine_rejection_reports_distinct_pending_reason_without_effects(self) -> None:
+        root_grant = {**self.hold_data, "routine_web_releases": True}
+        self.install_root_json(self.hold_file, root_grant)
+        self.install_root_text(self.state / "production-deployment.lock", "")
+        (self.seed / "non-ui.txt").write_text("outside approved routine scope\n")
+        run(["git", "add", "non-ui.txt"], cwd=self.seed)
+        run(["git", "commit", "-m", "non-UI successor"], cwd=self.seed)
+        run(["git", "push", "origin", "main"], cwd=self.seed)
+        self.commit = run(["git", "rev-parse", "HEAD"], cwd=self.seed).stdout.strip()
+        result = self.reconcile_stale_public_commit(deploy_helper=self.test_deploy_script)
+        self.restore_test_ownership()
+        self.assertEqual(result.returncode, 76, result.stdout + result.stderr)
+        self.assertIn("production_reconcile=awaiting_approval", result.stdout)
+        self.assertIn("reason=routine_admission_rejected", result.stdout)
+        self.assertIn("no_deploy_effects=true", result.stdout)
+        self.assertIn("routine release changes a non-UI path", result.stderr)
+        self.assertEqual(json.loads(self.hold_file.read_text()), root_grant)
+        self.assertFalse((self.hold_file.parent / "production-routine-release.json").exists())
+        self.assertFalse((self.root / "weltgewebe-up.log").exists())
+        self.assertFalse((self.root / "deploy-complete").exists())
 
     def test_routine_ui_successor_uses_existing_reconciler_without_rewriting_hold(self) -> None:
         baseline = self.commit

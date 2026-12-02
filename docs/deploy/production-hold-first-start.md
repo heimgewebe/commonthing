@@ -355,6 +355,89 @@ Das ist ein einmaliger kontrollierter Adoption-Fall und kein Beweis,
 dass die spätere Normalzulassung zusätzliche manuelle Freigaben braucht.
 Der bestehende Reconciler und seine aktuelle Zulassung bleiben unverändert.
 
+### Exakte Vorbereitung der nativen Restore-Eingabe
+
+Der gemeinsame Quellvalidator prüft die vier Originalrecords vor dem
+PostgreSQL-Import. Die neue Vorbereitung in
+`scripts/ops/produce-postgres-offhost-recovery-evidence.py` wählt den
+historischen Pull anhand der im nativen Restic-Receipt gebundenen
+SHA-256 aus `receipts/`, nicht anhand des veränderlichen
+`latest-pull.receipt`. Sie verweigert fehlende oder mehrdeutige
+historische Identität und prüft beide Manifeste gegen den Snapshot.
+Die tatsächlich gelesenen Ciphertext-Bytes werden einmal in ein privates
+temporäres Ziel kopiert und anhand Größe und SHA-256 geprüft; dieses
+Ziel ist nur innerhalb des Vorbereitungskontexts verfügbar.
+
+Das ist ausschließlich Eingabevorbereitung: weder Entschlüsselung,
+PostgreSQL-Import, Authentisierung des nativen Root-Receipts, Signatur,
+Transport noch Produktionsfreigabe. Der zukünftige autorisierte
+Produzent muss den tatsächlichen Restore dieser Bytes nachweisen.
+Der vollständige Consumer verlangt weiterhin den fünften Originalrecord
+und prüft dessen Identität, Zeitpunkt und Ergebnis.
+
+Der separate Adapter `restore_verified_plaintext` nimmt ausschließlich
+bereits bereitgestellte Klartextbytes entgegen. Er prüft ihre Größe und
+SHA-256 gegen dieselbe native Recovery-Quelle, kopiert sie in ein privates
+temporäres Einzelbackup-Verzeichnis und verwendet den vorhandenen
+`postgres-restore-latest-proof.sh` mit dessen gepinntem PostgreSQL-16-
+Image und isoliertem Container. Er übernimmt keine Datenbank-URL,
+Restore-Ausnahmeschalter oder Container-Auswahl aus der Umgebung.
+Der rootless Podman-Speicher wird an die tatsächliche Unix-UID gebunden
+(Home aus dem Benutzerverzeichnis, Runtime-Pfad aus der UID), nicht an
+ein neu erzeugtes Home. Die vertrauenswürdige lokale Containerkonfiguration
+bleibt Voraussetzung des späteren autorisierten Dienstes.
+Der tatsächliche Prüfbeleg muss Dateiname, Digest, alle sechs Tabellen
+und ein innerhalb der Ausführung liegendes Erstellungsdatum bestätigen.
+Das Ergebnis enthält Original-Proofbytes und Hash, ausdrücklich
+`decryption_provenance_verified: false` und `release_authorized: false`.
+Es ist kein signierter externer Recovery-Record.
+
+Die Bibliothek besitzt nun einen kombinierten, nicht autorisierenden
+Pfad `produce_unsigned_recovery_bundle`: Sie entschlüsselt die exakt
+vorbereiteten Ciphertext-Bytes tatsächlich mit age in das private
+temporäre Verzeichnis, prüft den Klartextdigest über den vorhandenen
+PostgreSQL-Adapter, erstellt den fünften Originalrecord aus dem tatsächlichen
+Restore-Proof und validiert das vollständige Bundle mit dem vorhandenen
+Consumer. Der age-Prozess ist auf 120 Sekunden begrenzt; Fehler erzeugen
+keinen Recovery-Beleg. Die Funktion nimmt nur lokale absolute Pfade zum
+age-Programm und zur Identität entgegen, ist kein CLI oder Signaturdienst
+und gibt weder Schlüsselmaterial noch Klartext zurück. Die Herkunft der
+ausführenden Instanz ist damit nicht authentisiert; `source_authenticated`,
+`decryption_provenance_verified` und `release_authorized` bleiben false.
+
+`read_native_root_receipt()` liest ausschließlich die feste
+Root-Probe-Ausgabe `/var/lib/heim-pc-restic-recovery-probe/commonthing-artifact-proof.json`.
+Sie prüft die komplette Verzeichniskette, Eigentümer, Schreibrechte,
+reguläre Datei ohne Symlink oder Hardlink, Größe und stabile Identität.
+Die eigentliche native Quellvalidierung prüft weiterhin die Originalbytes.
+Der künftige autorisierte Dienst muss diesen Reader verwenden, die
+Evidenz vor Signatur erneut binden, ausführende Software und Schlüssel
+in seiner eigenen Vertrauensdomäne halten und den PostgreSQL-Runner
+einschließlich Abbruch und Containerbereinigung verbindlich überwachen.
+Ein Exit-Status allein belegt keine Bereinigung nach Unterbrechung.
+
+Der vorhandene lokale private age-Schlüssel liegt derzeit außerhalb der
+konfigurierten Grabowski-Secret-Roots; ein Secret-Inspect wurde vor
+Schlüsselzugriff abgewiesen. Keine Freigabe, Schlüsselverschiebung,
+Offenlegung oder generische Ausführung als Ersatz für den autorisierten
+Credential-Pfad. Der bereits vorhandene Root-Nachweis ist davon unabhängig.
+Kein Klartext wird im Backup-Archiv abgelegt.
+
+Der opt-in Integrationstest
+`RUN_COMMONTHING_PG_INTEGRATION=1 python3 -B -m unittest discover -s scripts/ci/tests -p test_produce_postgres_offhost_recovery_evidence.py`
+verwendet synthetische SQL-Daten, echte temporäre age- und SSH-Signatur-
+Testschlüssel, den gepinnten PostgreSQL-Container, den bestehenden
+Shell-Restore-Runner und den realen signierten Import/Read-Consumer.
+Falsche age-Identität, Signaturwiderruf und keine verbleibenden zusätzlichen
+Restore-Container werden geprüft. Der Test benötigt age, age-keygen und
+ssh-keygen; er liefert ausdrücklich keinen Nachweis über produktive
+Backup-Daten oder produktive Schlüssel-/Signaturautorität.
+
+Mit `RUN_COMMONTHING_NATIVE_SOURCE_INTEGRATION=1` ist derselbe Testlauf
+um eine lesende aktuelle Prüfung der tatsächlichen Root-Receipt- und
+Archiv-Ciphertext-Identität erweiterbar. Sie ersetzt nicht die produktive
+Entschlüsselung, den PostgreSQL-Import oder signierten Transport.
+
 ### Authentisierter atomarer Recovery-Import (implementierter Kandidat)
 
 Der bestehende Verifier akzeptiert einen signierten Evidence-Envelope über
