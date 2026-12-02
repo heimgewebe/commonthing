@@ -211,7 +211,6 @@ def prepare_native_restore_source(archive_root: Path, restic_receipt: bytes, *,
 
 # Keep the existing restore runner's pin, not a mutable image tag.
 POSTGRES_IMAGE = "postgres:16.15@sha256:5db6dac2ef5dcff512f4f00a009c3c332b9f2f28f24277175bf3e4a3d02ef83a"
-_RESTORE_RUNNER = Path(__file__).resolve().with_name("postgres-restore-latest-proof.sh")
 _RESTORE_PROOF_RUNNER = Path(__file__).resolve().with_name("postgres-restore-proof.sh")
 _RESTORE_LABEL = "org.heimgewebe.commonthing.recovery-run"
 
@@ -247,7 +246,7 @@ def _run_supervised_restore(root: Path, env: dict[str, str], backup: Path,
     name = "weltgewebe-restore-proof-" + run_id
     try:
         raw = _container_command(
-            ["run", "-d", "--name", name, "--label", f"{_RESTORE_LABEL}={run_id}",
+            ["create", "--name", name, "--label", f"{_RESTORE_LABEL}={run_id}",
              "--pull=never", "--network", "none",
              "--tmpfs", "/var/lib/postgresql/data:rw,nosuid,nodev,size=512m",
              "-e", "POSTGRES_HOST_AUTH_METHOD=trust",
@@ -259,11 +258,14 @@ def _run_supervised_restore(root: Path, env: dict[str, str], backup: Path,
             raise verifier.HoldReleaseError("restore container ID invalid")
         if _owned_restore_containers(run_id, env, root) != [cid]:
             raise verifier.HoldReleaseError("restore container ownership mismatch")
+        # Creation and start are separate: an ambiguous create timeout
+        # must never be followed by a start of an unidentified container.
+        _container_command(["start", cid], env, cwd=root, timeout=60)
         deadline = time.monotonic() + 60
         while True:
             try:
                 _container_command(
-                    ["exec", cid, "pg_isready", "-U", "postgres",
+                    ["exec", cid, "pg_isready", "-h", "127.0.0.1", "-U", "postgres",
                      "-d", "weltgewebe_restore_proof"], env, cwd=root, timeout=5,
                 )
                 break
@@ -292,8 +294,10 @@ def _run_supervised_restore(root: Path, env: dict[str, str], backup: Path,
                     process.wait()
                 raise
     finally:
-        # The random label binds cleanup even if run failed before returning
-        # its ID. Never delete unrelated containers or accept failed cleanup.
+        # The random label binds cleanup even if create failed before returning
+        # its ID. A late daemon-side create could still appear after this
+        # inventory, but no start was requested for that unknown ID.
+        # The dedicated service must sweep such leftovers before another run.
         for cid in _owned_restore_containers(run_id, env, root):
             _container_command(["rm", "-f", cid], env, cwd=root)
         if _owned_restore_containers(run_id, env, root):
@@ -537,9 +541,13 @@ def produce_signed_recovery_envelope(*, age_binary: Path, identity_file: Path,
             or not signature.startswith(b"-----BEGIN SSH SIGNATURE-----\n")
             or not signature.endswith(b"-----END SSH SIGNATURE-----\n")):
         raise verifier.HoldReleaseError("recovery signer output invalid")
+    try:
+        signature_text = signature.decode("ascii")
+    except UnicodeDecodeError as exc:
+        raise verifier.HoldReleaseError("recovery signer output invalid") from exc
     if read_native_root_receipt() != original:
         raise verifier.HoldReleaseError("native source changed during signing")
     return json.dumps({
         "schema_version": 1, "kind": verifier._SIGNED_RECOVERY_KIND,
-        "bundle": bundle, "signature": signature.decode("ascii"),
+        "bundle": bundle, "signature": signature_text,
     }, sort_keys=True, separators=(",", ":")).encode("utf-8")

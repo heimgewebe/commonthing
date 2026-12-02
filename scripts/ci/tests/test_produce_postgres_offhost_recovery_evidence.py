@@ -270,10 +270,6 @@ class PreparedPlaintextRestoreTests(unittest.TestCase):
             with self.assertRaises(fixtures.verifier.HoldReleaseError):
                 self.restore()
 
-    def test_image_pin_matches_existing_runner_default(self):
-        self.assertIn(producer.POSTGRES_IMAGE, producer._RESTORE_RUNNER.read_text())
-
-
 class ProtectedProducerTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -320,10 +316,60 @@ class ProtectedProducerTests(unittest.TestCase):
                 producer.produce_signed_recovery_envelope(**self.args)
             signer.assert_not_called()
 
+    def test_final_server_readiness_and_actual_image_pin(self):
+        cid = "a" * 64
+        calls = []
+        probes = 0
+
+        def command(argv, env, **kwargs):
+            nonlocal probes
+            calls.append(argv)
+            if argv[0] in ("run", "create"):
+                return cid.encode()
+            if argv[0] == "exec":
+                probes += 1
+                if "-h" not in argv:
+                    return b""  # transient socket server would respond
+                if probes == 1:
+                    raise subprocess.CalledProcessError(1, argv)
+            return b""
+
+        with mock.patch.object(producer, "_container_command", side_effect=command), \
+             mock.patch.object(producer, "_owned_restore_containers",
+                               side_effect=[[cid], [cid], []]), \
+             mock.patch.object(producer.time, "sleep"), \
+             mock.patch.object(producer.subprocess, "Popen") as process:
+            process.return_value.__enter__.return_value.wait.return_value = 0
+            producer._run_supervised_restore(self.root, {}, self.identity, self.signing)
+        self.assertEqual(calls[0][0], "create")
+        self.assertEqual(calls[0][-1], producer.POSTGRES_IMAGE)
+        self.assertIn("--pull=never", calls[0])
+        self.assertEqual(calls[1], ["start", cid])
+        self.assertEqual(probes, 2)
+        for argv in calls:
+            if argv[0] == "exec":
+                self.assertIn("127.0.0.1", argv)
+                self.assertEqual(argv[argv.index("-h") + 1], "127.0.0.1")
+
+    def test_invalid_signature_encoding_is_domain_error(self):
+        observed = {
+            "bundle": {"restic_receipt": "fixture"}, "age_decryption_performed": True,
+            "postgres_restore_verified": True, "release_authorized": False,
+        }
+        malformed = (b"-----BEGIN SSH SIGNATURE-----\n"
+                     b"\xff\n-----END SSH SIGNATURE-----\n")
+        with mock.patch.object(producer, "read_native_root_receipt", return_value=b"fixture"), \
+             mock.patch.object(producer, "produce_unsigned_recovery_bundle", return_value=observed), \
+             mock.patch.object(fixtures.verifier, "_validate_recovery_bundle"), \
+             mock.patch.object(producer.subprocess, "run",
+                               return_value=subprocess.CompletedProcess([], 0, stdout=malformed)):
+            with self.assertRaisesRegex(fixtures.verifier.HoldReleaseError, "signer output invalid"):
+                producer.produce_signed_recovery_envelope(**self.args)
+
     def test_cleanup_failure_cannot_be_a_successful_restore(self):
         cid = "a" * 64
         with mock.patch.object(producer, "_container_command",
-                               side_effect=[cid.encode(), b"", b""]) as command, \
+                               side_effect=[cid.encode(), b"", b"", b""]) as command, \
              mock.patch.object(producer, "_owned_restore_containers",
                                side_effect=[[cid], [cid], [cid]]), \
              mock.patch.object(producer.subprocess, "Popen") as process:
@@ -332,7 +378,7 @@ class ProtectedProducerTests(unittest.TestCase):
                 producer._run_supervised_restore(self.root, {}, self.identity, self.signing)
             self.assertEqual(command.call_args.args[0], ["rm", "-f", cid])
 
-    def test_failed_launch_still_cleans_its_exact_label(self):
+    def test_failed_create_still_cleans_its_exact_label_without_start(self):
         cid = "b" * 64
         with mock.patch.object(producer, "_container_command",
                                side_effect=[subprocess.TimeoutExpired(["docker"], 60), b""]) as command, \
@@ -341,6 +387,22 @@ class ProtectedProducerTests(unittest.TestCase):
             with self.assertRaises(subprocess.TimeoutExpired):
                 producer._run_supervised_restore(self.root, {}, self.identity, self.signing)
             self.assertEqual(command.call_args.args[0], ["rm", "-f", cid])
+            self.assertEqual([call.args[0][0] for call in command.call_args_list],
+                             ["create", "rm"])
+
+    def test_start_timeout_cleans_known_container_without_import(self):
+        cid = "c" * 64
+        with mock.patch.object(producer, "_container_command",
+                               side_effect=[cid.encode(),
+                                            subprocess.TimeoutExpired(["docker"], 60), b""]) as command, \
+             mock.patch.object(producer, "_owned_restore_containers",
+                               side_effect=[[cid], [cid], []]), \
+             mock.patch.object(producer.subprocess, "Popen") as process:
+            with self.assertRaises(subprocess.TimeoutExpired):
+                producer._run_supervised_restore(self.root, {}, self.identity, self.signing)
+            self.assertEqual(command.call_args.args[0], ["rm", "-f", cid])
+            self.assertEqual(command.call_args_list[1].args[0], ["start", cid])
+            process.assert_not_called()
 
 
 @unittest.skipUnless(os.environ.get("RUN_COMMONTHING_PG_INTEGRATION") == "1",

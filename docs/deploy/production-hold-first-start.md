@@ -386,12 +386,17 @@ mit Netzwerkmodus none und temporärem Datenverzeichnis. Die Container-
 Identität wird durch ein zufälliges Ausführungslabel gebunden. Er
 übernimmt keine Datenbank-URL, Restore-Ausnahmeschalter oder Container-
 Auswahl aus der Umgebung. Start, Bereitschaft und Import sind zeitlich
-begrenzt; bei Import-Timeout wird die Prozessgruppe beendet. Auch bei
-einem fehlgeschlagenen Start werden ausschließlich Container mit dem
-eigenen Label entfernt. Ein erfolgreicher Prüfbeleg setzt nachgewiesene
-Abwesenheit dieser Container voraus. Bei fehlgeschlagener Bereinigung
-gibt es keine Signatur. Ein systemd-Supervisor muss zusätzlich Abbruch,
-SIGKILL und Neustart in einer dedizierten Container-Engine abdecken.
+begrenzt; Bereitschaft wird über TCP-Loopback statt über den temporären
+Unix-Socket des Initialisierungsservers geprüft. Erstellung und Start
+sind getrennt, sodass nach einem unklaren Create-Timeout kein Start
+eines unbekannten Containers erfolgt. Bei Import-Timeout wird die
+Prozessgruppe beendet. Die Bereinigung entfernt ausschließlich Container
+mit dem eigenen Label und prüft deren Abwesenheit zum Kontrollzeitpunkt.
+Bei fehlgeschlagener Bereinigung gibt es keine Signatur. Eine späte
+daemonseitige Erstellung nach einem Timeout ist damit nicht ausgeschlossen.
+Ein systemd-Supervisor muss zusätzlich Abbruch, SIGKILL, verspätete
+Containererstellung und Neustart in einer dedizierten Container-Engine
+abdecken.
 Der rootless Podman-Speicher wird an die tatsächliche Unix-UID gebunden
 (Home aus dem Benutzerverzeichnis, Runtime-Pfad aus der UID), nicht an
 ein neu erzeugtes Home. Die vertrauenswürdige lokale Containerkonfiguration
