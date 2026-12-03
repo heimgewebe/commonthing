@@ -524,7 +524,8 @@ erfolgreicher Run benötigt nur eine Abfrage, ein erfolgreicher regulärer
 Zulassungsversuch drei. Gesunde No-op-Beobachtungen benötigen keine
 erneute CI-Abfrage. Vor einem erneuten Routine-Deployment nach Fehlschlag
 oder Identitätsdrift prüft der Reconciler die Zulassung unter demselben
-Produktionslock neu. Der Timer bleibt unverändert. Kein neuer Token,
+Produktionslock neu. Direkte Deploy-Helfer-Aufrufe erneuern eine vorhandene
+Routinezulassung ebenfalls unter diesem Lock. Der Timer bleibt unverändert. Kein neuer Token,
 keine zusätzliche Review- oder manuelle Freigabeanforderung.
 
 `verify_standing_recovery` verbindet die vom Produktionsoperator adoptierte native Restic-

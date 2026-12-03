@@ -1465,6 +1465,14 @@ class DeployExactCommitIntegrationTests(unittest.TestCase):
         self.assertEqual(run(self.privileged(["cat", str(receipt_path)])).stdout, admitted_bytes)
         self.assertEqual(run(self.privileged(["cat", str(log)])).stdout, previous_calls)
         self.assertFalse(marker.exists())
+
+        # Direct root invocation shares the production lock. It must not
+        # bypass recovery freshness by reusing an old derived admission.
+        direct = self.deploy(advance=False)
+        self.assertNotEqual(direct.returncode, 0, direct.stdout + direct.stderr)
+        self.assertIn("fixture stale recovery", direct.stderr)
+        self.assertEqual(run(self.privileged(["cat", str(log)])).stdout, previous_calls)
+        self.assertFalse(marker.exists())
         self.restore_test_ownership()
 
     def test_reconciler_repairs_same_commit_regional_public_bundle(self) -> None:
