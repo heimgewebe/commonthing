@@ -755,6 +755,110 @@ prune_releases
             self.assertFalse((root / "releases" / ("e" * 40)).exists())
             self.assertEqual(len(list(artifacts.glob("web-*.tar.gz"))), 24)
 
+    def test_same_commit_rebuild_preserves_exact_verified_bytes(self) -> None:
+        import hashlib
+        script = self.read("scripts/ops/reconcile-production-main-vps.sh")
+        publisher = script[script.index("publish_web_artifact() {"):
+                           script.index("\nprune_artifacts() {")]
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            self.make_retention_fixture(root)
+            artifacts = root / "artifacts"
+            commit = "e" * 40
+            first = b"first verified build"
+            second = b"second failed build of same source"
+            first_sha = hashlib.sha256(first).hexdigest()
+            second_sha = hashlib.sha256(second).hexdigest()
+            (artifacts / ".first").write_bytes(first)
+            (artifacts / ".second").write_bytes(second)
+            (artifacts / ".duplicate").write_bytes(first)
+            command = f"""set -Eeuo pipefail
+ARTIFACT_ROOT="$1/artifacts"
+target_commit={commit}
+fail() {{ echo "$*" >&2; exit 1; }}
+stat() {{
+  if [[ "$1" == "--format=%u" ]]; then printf '0\\n'; else command stat "$@"; fi
+}}
+{publisher}
+temporary_artifact="$ARTIFACT_ROOT/.first"
+publish_web_artifact
+first_inode="$(stat --format=%i "$artifact")"
+temporary_artifact="$ARTIFACT_ROOT/.second"
+publish_web_artifact
+temporary_artifact="$ARTIFACT_ROOT/.duplicate"
+publish_web_artifact
+[[ "$(stat --format=%i "$artifact")" == "$first_inode" ]]
+"""
+            result = subprocess.run(["bash", "-c", command, "publication", str(root)],
+                                    cwd=ROOT, text=True, capture_output=True, check=False)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            old = artifacts / f"web-{commit}-{first_sha}.tar.gz"
+            new = artifacts / f"web-{commit}-{second_sha}.tar.gz"
+            self.assertEqual(old.read_bytes(), first)
+            self.assertEqual(new.read_bytes(), second)
+            self.assertEqual(old.stat().st_nlink, 1)
+            self.assertFalse((artifacts / ".duplicate").exists())
+            receipt = root / "state/reconcile-receipts/last-verified.json"
+            receipt.write_text(json.dumps({
+                "schema_version": 3, "result": "verified",
+                "target_commit": commit, "observed_main": commit,
+                "web_artifact_sha256": first_sha,
+                "lock_domain": "weltgewebe-production-deployment-v1",
+                "lock_owner_entrypoint": "reconciler",
+            }), encoding="utf-8")
+            receipt.chmod(0o600)
+            os.utime(old, (1_600_000_000, 1_600_000_000))
+            # Retain exact old bytes plus the newest candidate, not all retries.
+            stale = artifacts / f"web-{commit}-{'7' * 64}.tar.gz"
+            stale.write_bytes(b"obsolete candidate")
+            os.utime(stale, (1_600_000_001, 1_600_000_001))
+            result = self.run_artifact_retention(root)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(old.read_bytes(), first)
+            self.assertEqual(new.read_bytes(), second)
+            self.assertFalse(stale.exists())
+
+    def test_content_addressed_publication_refuses_unsafe_existing_bytes(self) -> None:
+        import hashlib
+        script = self.read("scripts/ops/reconcile-production-main-vps.sh")
+        publisher = script[script.index("publish_web_artifact() {"):
+                           script.index("\nprune_artifacts() {")]
+        for unsafe in ("corrupt", "symlink", "hardlink", "writable"):
+            with self.subTest(unsafe=unsafe), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                payload = b"candidate"
+                staging = root / ".staging"
+                staging.write_bytes(payload)
+                digest = hashlib.sha256(payload).hexdigest()
+                destination = root / f"web-{'e' * 40}-{digest}.tar.gz"
+                other = root / "other"
+                if unsafe in ("symlink", "hardlink"):
+                    other.write_bytes(payload)
+                    if unsafe == "symlink":
+                        destination.symlink_to(other)
+                    else:
+                        os.link(other, destination)
+                else:
+                    destination.write_bytes(b"wrong" if unsafe == "corrupt" else payload)
+                    destination.chmod(0o666 if unsafe == "writable" else 0o600)
+                before = destination.read_bytes()
+                command = f"""set -Eeuo pipefail
+ARTIFACT_ROOT="$1"
+target_commit={'e' * 40}
+temporary_artifact="$1/.staging"
+fail() {{ echo "$*" >&2; exit 1; }}
+stat() {{
+  if [[ "$1" == "--format=%u" ]]; then printf '0\\n'; else command stat "$@"; fi
+}}
+{publisher}
+publish_web_artifact
+"""
+                result = subprocess.run(["bash", "-c", command, "publication", str(root)],
+                                        cwd=ROOT, text=True, capture_output=True, check=False)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertEqual(destination.read_bytes(), before)
+                self.assertEqual(staging.read_bytes(), payload)
+
     def test_last_verified_receipt_survives_noop_and_failed_candidate(self) -> None:
         script = self.read("scripts/ops/reconcile-production-main-vps.sh")
         writer = script[script.index("write_state() {"):
@@ -1107,7 +1211,9 @@ prune_releases
         self.assertIn('"schema_version": 6', script)
         self.assertIn('"attestation_verified": verification.get', script)
         self.assertIn('ln -sfn "receipts/$target_commit.json"', script)
-        self.assertIn('chmod 0600 "$artifact"', script)
+        self.assertIn('chmod 0600 "$temporary_artifact"', script)
+        self.assertIn('mv -T --no-clobber -- "$temporary_artifact" "$artifact"', script)
+        self.assertIn('sync "$artifact" "$ARTIFACT_ROOT"', script)
         self.assertIn('DOCKER_CONFIG="$STATE_ROOT/docker-config"', script)
         self.assertIn("export DOCKER_CONFIG", script)
         self.assertIn('"$DEPLOY_RECEIPT_ROOT" "$DOCKER_CONFIG"', script)
