@@ -231,6 +231,10 @@ Aktivierung bleibt v1 unverändert wirksam.
   automatisch zulassen, wenn die vorherige Version weiterhin funktioniert.
   Nach fehlgeschlagener Live-Verifikation kontrolliert zum letzten gesunden
   kompatiblen Stand zurückkehren; kein automatischer destruktiver DB-Restore.
+  Die vorhandenen Marker für den aktuellen, vorherigen und zuletzt vom
+  Reconciler geprüften Release schützen deren Frontend-Artefakte und
+  Release-Verzeichnisse vor Alters- und Mengenbereinigung. Ungültige Marker
+  stoppen die Bereinigung; sie stellen keine Rückfallfreigabe dar.
   Root-HOLD und Deploymentlock bleiben respektiert.
 - Bestehende State-/Receipt-Ausgabe und unabhängigen Produktionswatcher nutzen:
   konkrete blockierende Bedingung, Zielidentity und Reparaturauftrag statt

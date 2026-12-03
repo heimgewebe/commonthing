@@ -1183,18 +1183,36 @@ cleanup() {
 trap cleanup EXIT
 
 prune_artifacts() {
-  local old_artifact
+  local old_artifact protected_commits
   local -a web_artifacts=()
   find "$ARTIFACT_ROOT" -maxdepth 1 -type f -name 'source-*.tar' -delete
+
+  # Deferred builds and failed deployments must not evict a usable
+  # previous web bundle. Invalid release markers inhibit web pruning.
+  if ! protected_commits="$(protected_release_commits)"; then
+    echo "skipping web artifact pruning: protected release identity unavailable" >&2
+    return 0
+  fi
+  protected_commits+=$'\n'"$target_commit"
+
+  is_retained_web_artifact() {
+    local candidate="$1" retained_commit
+    while IFS= read -r retained_commit; do
+      [[ "$retained_commit" =~ ^[0-9a-f]{40}$ ]] || continue
+      [[ "$candidate" == "$ARTIFACT_ROOT/web-$retained_commit.tar.gz" ]] && return 0
+    done <<< "$protected_commits"
+    return 1
+  }
+
   while IFS= read -r old_artifact; do
-    [[ "$old_artifact" == "$ARTIFACT_ROOT/web-$target_commit.tar.gz" ]] && continue
+    is_retained_web_artifact "$old_artifact" && continue
     rm -f -- "$old_artifact"
   done < <(find "$ARTIFACT_ROOT" -maxdepth 1 -type f -name 'web-*.tar.gz' -mtime +7 -print)
 
   mapfile -t web_artifacts < <(find "$ARTIFACT_ROOT" -maxdepth 1 -type f -name 'web-*.tar.gz' -printf '%T@ %p\n' | sort -nr | cut -d' ' -f2-)
   if ((${#web_artifacts[@]} > 20)); then
     for old_artifact in "${web_artifacts[@]:20}"; do
-      [[ "$old_artifact" == "$ARTIFACT_ROOT/web-$target_commit.tar.gz" ]] && continue
+      is_retained_web_artifact "$old_artifact" && continue
       rm -f -- "$old_artifact"
     done
   fi
@@ -1395,80 +1413,59 @@ cleanup_release_runtime_paths() {
   rmdir "$release_dir/build" 2> /dev/null || true
 }
 
+# Retention is not authorization: these markers identify artifacts that must
+# survive pruning, not proof that a release is currently safe to deploy.
+protected_release_commits() {
+  local release_root_real marker release commit mode
+  release_root_real="$(realpath -e -- "$RELEASE_ROOT")" || return 1
+  for marker in current-release previous-release; do
+    if [[ ! -e "$STATE_ROOT/$marker" && ! -L "$STATE_ROOT/$marker" ]]; then
+      if [[ "$marker" == current-release ]]; then
+        echo "current release marker is unavailable" >&2
+        return 1
+      fi
+      continue
+    fi
+    [[ -L "$STATE_ROOT/$marker" ]] || return 1
+    release="$(readlink -f -- "$STATE_ROOT/$marker")" || return 1
+    commit="${release##*/}"
+    [[ "${release%/*}" == "$release_root_real" &&
+      "$commit" =~ ^[0-9a-f]{40}$ && -d "$release" && ! -L "$release" ]] || return 1
+    [[ "$(stat --format=%u "$release")" == "0" ]] || return 1
+    mode="$(stat --format=%a "$release")" || return 1
+    (((8#$mode & 022) == 0)) || return 1
+    printf '%s\n' "$commit"
+  done
+
+  # The deployment helper advances current-release after its own public
+  # readback, before the reconciler's additional basemap/renderer checks.
+  # Retain the last reconciled candidate even if subsequent attempts have
+  # moved both deployment markers. Do not equate this pointer with approval.
+  marker="$STATE_ROOT/reconcile-current.json"
+  if [[ -e "$marker" || -L "$marker" ]]; then
+    [[ -L "$marker" ]] || return 1
+    release="$(readlink -- "$marker")" || return 1
+    [[ "$release" =~ ^reconcile-receipts/([0-9a-f]{40})\.json$ ]] || return 1
+    commit="${BASH_REMATCH[1]}"
+    [[ -f "$STATE_ROOT/$release" && ! -L "$STATE_ROOT/$release" ]] || return 1
+    [[ "$(stat --format=%u "$STATE_ROOT/$release")" == "0" ]] || return 1
+    mode="$(stat --format=%a "$STATE_ROOT/$release")" || return 1
+    (((8#$mode & 022) == 0)) || return 1
+    printf '%s\n' "$commit"
+  fi
+}
+
 prune_releases() {
-  local release_root_real
-  local current_release=""
-  local previous_release=""
-  local current_name
-  local previous_name
-  local release_candidates
-  local release_dir
-  local release_name
-  local release_head
-  local release_status
-  local release_mode
+  local release_root_real protected_commits
+  local release_candidates release_dir release_name release_head release_status
 
   release_root_real="$(realpath -e -- "$RELEASE_ROOT")" || {
     echo "skipping release pruning: release root is unavailable" >&2
     return 0
   }
-  if [[ -e "$STATE_ROOT/current-release" || -L "$STATE_ROOT/current-release" ]]; then
-    [[ -L "$STATE_ROOT/current-release" ]] || {
-      echo "skipping release pruning: current release marker is unsafe" >&2
-      return 0
-    }
-    current_release="$(readlink -f "$STATE_ROOT/current-release" 2> /dev/null || true)"
-  fi
-  if [[ -e "$STATE_ROOT/previous-release" || -L "$STATE_ROOT/previous-release" ]]; then
-    [[ -L "$STATE_ROOT/previous-release" ]] || {
-      echo "skipping release pruning: previous release marker is unsafe" >&2
-      return 0
-    }
-    previous_release="$(readlink -f "$STATE_ROOT/previous-release" 2> /dev/null || true)"
-    if [[ -z "$previous_release" ]]; then
-      echo "skipping release pruning: previous release marker is broken" >&2
-      return 0
-    fi
-  fi
-  if [[ -z "$current_release" ]]; then
-    echo "skipping release pruning: current release marker is unavailable" >&2
+  if ! protected_commits="$(protected_release_commits)"; then
+    echo "skipping release pruning: protected release identity unavailable" >&2
     return 0
-  fi
-
-  current_name="${current_release##*/}"
-  if [[ "${current_release%/*}" != "$release_root_real" ||
-    ! "$current_name" =~ ^[0-9a-f]{40}$ ||
-    ! -d "$current_release" || -L "$current_release" ]]; then
-    echo "skipping release pruning: current release marker is not a canonical release" >&2
-    return 0
-  fi
-  [[ "$(stat --format=%u "$current_release")" == "0" ]] || {
-    echo "skipping release pruning: current release is not root-owned" >&2
-    return 0
-  }
-  release_mode="$(stat --format=%a "$current_release")"
-  (((8#$release_mode & 022) == 0)) || {
-    echo "skipping release pruning: current release is group- or world-writable" >&2
-    return 0
-  }
-
-  if [[ -n "$previous_release" ]]; then
-    previous_name="${previous_release##*/}"
-    if [[ "${previous_release%/*}" != "$release_root_real" ||
-      ! "$previous_name" =~ ^[0-9a-f]{40}$ ||
-      ! -d "$previous_release" || -L "$previous_release" ]]; then
-      echo "skipping release pruning: previous release marker is not a canonical release" >&2
-      return 0
-    fi
-    [[ "$(stat --format=%u "$previous_release")" == "0" ]] || {
-      echo "skipping release pruning: previous release is not root-owned" >&2
-      return 0
-    }
-    release_mode="$(stat --format=%a "$previous_release")"
-    (((8#$release_mode & 022) == 0)) || {
-      echo "skipping release pruning: previous release is group- or world-writable" >&2
-      return 0
-    }
   fi
 
   if ! release_candidates="$(
@@ -1482,7 +1479,7 @@ prune_releases() {
     [[ -n "$release_name" ]] || continue
     [[ "$release_name" =~ ^[0-9a-f]{40}$ ]] || continue
     release_dir="$release_root_real/$release_name"
-    [[ "$release_dir" == "$current_release" || "$release_dir" == "$previous_release" ]] && continue
+    grep -Fxq -- "$release_name" <<< "$protected_commits" && continue
     [[ -d "$release_dir" && ! -L "$release_dir" ]] || continue
     [[ "$(stat --format=%u "$release_dir")" == "0" ]] || continue
     release_head="$(git -C "$release_dir" rev-parse HEAD 2> /dev/null || true)"

@@ -646,6 +646,127 @@ cleanup
             self.assertIn("not exclusively owned and protected", result.stderr)
             self.assertTrue(unsafe.exists())
 
+    def run_artifact_retention(self, root: Path) -> subprocess.CompletedProcess[str]:
+        script = self.read("scripts/ops/reconcile-production-main-vps.sh")
+        artifact_functions = script[
+            script.index("prune_artifacts() {"):
+            script.index("\nprune_deploy_contention_receipts() {")
+        ]
+        release_functions = script[
+            script.index("path_contains_mount() {"):
+            script.index('\n[[ "$EUID" -eq 0 ]]')
+        ]
+        command = f"""set -Eeuo pipefail
+STATE_ROOT="$1/state"
+RELEASE_ROOT="$1/releases"
+ARTIFACT_ROOT="$1/artifacts"
+SOURCE_CHECKOUT="$1/source"
+target_commit="$2"
+# Only emulate privileged ownership and Git worktree bookkeeping.
+# All age, count, path, mode, marker, and removal operations are real.
+stat() {{
+  if [[ "$1" == "--format=%u" ]]; then
+    printf '0\\n'
+  else
+    command stat "$@"
+  fi
+}}
+git() {{
+  if [[ "$3" == "rev-parse" && "$4" == "HEAD" ]]; then
+    printf '%s\\n' "${{2##*/}}"
+  elif [[ "$3" == "worktree" && "$4" == "remove" ]]; then
+    command rm -rf -- "$5"
+  elif [[ "$3" != "status" && "$3" != "worktree" ]]; then
+    return 1
+  fi
+}}
+{artifact_functions}
+{release_functions}
+cleanup_release_runtime_paths() {{ return 0; }}
+prune_artifacts
+prune_releases
+"""
+        return subprocess.run(
+            ["bash", "-c", command, "artifact-retention", str(root), "d" * 40],
+            cwd=ROOT, text=True, capture_output=True, check=False,
+        )
+
+    def make_retention_fixture(self, root: Path) -> None:
+        for directory in ("state/reconcile-receipts", "releases", "artifacts", "source"):
+            (root / directory).mkdir(parents=True)
+        for letter in "abcde":
+            commit = letter * 40
+            release = root / "releases" / commit
+            release.mkdir()
+            artifact = root / "artifacts" / f"web-{commit}.tar.gz"
+            artifact.write_text("fixture", encoding="utf-8")
+            for path in (release, artifact):
+                os.utime(path, (1_600_000_000, 1_600_000_000))
+        state = root / "state"
+        (state / "current-release").symlink_to(root / "releases" / ("a" * 40))
+        (state / "previous-release").symlink_to(root / "releases" / ("b" * 40))
+        receipt = state / "reconcile-receipts" / f'{"c" * 40}.json'
+        receipt.write_text("{}", encoding="utf-8")
+        receipt.chmod(0o600)
+        (state / "reconcile-current.json").symlink_to(
+            f'reconcile-receipts/{"c" * 40}.json'
+        )
+
+    def test_reconciler_preserves_rollback_artifacts_across_pruning(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            self.make_retention_fixture(root)
+            artifacts = root / "artifacts"
+            # Exercise the count cap as well as age: keep the current,
+            # previous, last reconciled, and in-progress target, even
+            # when all four are older than twenty unrelated builds.
+            for number in range(25):
+                artifact = artifacts / f"web-{number:040x}.tar.gz"
+                artifact.write_text("newer unrelated fixture", encoding="utf-8")
+            result = self.run_artifact_retention(root)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            for letter in "abcd":
+                self.assertTrue(
+                    (artifacts / f"web-{letter * 40}.tar.gz").is_file(), letter
+                )
+            for letter in "abc":
+                self.assertTrue((root / "releases" / (letter * 40)).is_dir(), letter)
+            self.assertFalse((artifacts / f'web-{"e" * 40}.tar.gz').exists())
+            self.assertFalse((root / "releases" / ("e" * 40)).exists())
+            self.assertEqual(len(list(artifacts.glob("web-*.tar.gz"))), 24)
+
+    def test_reconciler_refuses_pruning_on_ambiguous_retention_markers(self) -> None:
+        for invalid in ("missing-current", "outside-previous", "broken-reconciled",
+                        "nonlink-reconciled", "unsafe-receipt-mode"):
+            with self.subTest(invalid=invalid), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                self.make_retention_fixture(root)
+                state = root / "state"
+                if invalid == "missing-current":
+                    (state / "current-release").unlink()
+                elif invalid == "outside-previous":
+                    (state / "previous-release").unlink()
+                    (state / "previous-release").symlink_to(root)
+                elif invalid == "broken-reconciled":
+                    (state / "reconcile-current.json").unlink()
+                    (state / "reconcile-current.json").symlink_to(
+                        f'reconcile-receipts/{"f" * 40}.json'
+                    )
+                elif invalid == "nonlink-reconciled":
+                    (state / "reconcile-current.json").unlink()
+                    (state / "reconcile-current.json").write_text("{}", encoding="utf-8")
+                else:
+                    (state / "reconcile-current.json").resolve().chmod(0o666)
+                result = self.run_artifact_retention(root)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("skipping web artifact pruning", result.stderr)
+                self.assertIn("skipping release pruning", result.stderr)
+                for letter in "abcde":
+                    self.assertTrue(
+                        (root / "artifacts" / f"web-{letter * 40}.tar.gz").exists()
+                    )
+                    self.assertTrue((root / "releases" / (letter * 40)).exists())
+
     def test_reconciler_retains_release_when_guarded_cleanup_refuses(self) -> None:
         script = self.read("scripts/ops/reconcile-production-main-vps.sh")
         start = script.index("path_contains_mount() {")
