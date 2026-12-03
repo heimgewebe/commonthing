@@ -1469,7 +1469,8 @@ protected_release_commits() {
   # receipt is retention evidence, never automatic rollback authority.
   marker="$STATE_ROOT/reconcile-receipts/last-verified.json"
   if [[ -e "$marker" || -L "$marker" ]]; then
-    commit="$(run_ops_python "$marker" << 'PY_LAST_VERIFIED'
+    commit="$(
+      run_ops_python "$marker" << 'PY_LAST_VERIFIED'
 import os
 import re
 import sys
@@ -1490,7 +1491,7 @@ if (type(receipt.get("schema_version")) is not int
     raise SystemExit("last verified deployment receipt is invalid")
 print(commit)
 PY_LAST_VERIFIED
-)" || return 1
+    )" || return 1
     printf '%s\n' "$commit"
   fi
 }
