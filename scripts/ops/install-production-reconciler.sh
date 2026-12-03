@@ -168,8 +168,8 @@ if ! git -C "$REPO_DIR" cat-file -e "$COMMIT^{commit}" 2> /dev/null; then
 fi
 # This explicit root-only bootstrap installs only a separate, pinned verifier.
 # It cannot release HOLD, replace the active authorizer, install sudo privileges,
-# or start a service. The actual signed import still requires the root-owned
-# recovery signer and validates the envelope independently.
+# or start a service. Adoption uses only the existing production root operator
+# and validates the native bundle; never delegate it to backup readers.
 prepare_recovery_import() (
   local target="/usr/local/libexec/weltgewebe-recovery-import-verifier"
   local directory temporary expected observed
@@ -180,7 +180,7 @@ prepare_recovery_import() (
   GIT_NO_REPLACE_OBJECTS=1 git -C "$REPO_DIR" show \
     "$COMMIT:scripts/ops/verify_production_hold_release.py" > "$temporary"
   python3 -I -B -c 'import sys; from pathlib import Path; compile(Path(sys.argv[1]).read_bytes(), sys.argv[1], "exec")' "$temporary"
-  grep -Fq -- "--import-external-recovery" "$temporary" ||
+  grep -Fq -- "--adopt-external-recovery" "$temporary" ||
     fail "source revision has no recovery import mode"
   expected="$(sha256sum "$temporary" | awk 'NR==1 {print $1}')"
   chmod 0644 "$temporary"
