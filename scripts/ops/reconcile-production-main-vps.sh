@@ -580,6 +580,16 @@ payload = {
     "recorded_at": datetime.now(timezone.utc).isoformat(),
 }
 write_secure_json(path, payload)
+# The per-commit receipt is mutable progress, including on a later no-op.
+# Preserve the last fully verified deployment separately. An observation
+# of matching version strings is not a verified deployment.
+if payload["result"] == "verified":
+    import re
+    if (payload["observed_main"] != payload["target_commit"]
+            or not re.fullmatch(r"[0-9a-f]{40}", payload["target_commit"])
+            or not re.fullmatch(r"[0-9a-f]{64}", payload["web_artifact_sha256"] or "")):
+        raise SystemExit("verified deployment state lacks exact source/artifact identity")
+    write_secure_json(path.with_name("last-verified.json"), payload)
 PY
   state_result="$result"
 }
@@ -1451,6 +1461,36 @@ protected_release_commits() {
     [[ "$(stat --format=%u "$STATE_ROOT/$release")" == "0" ]] || return 1
     mode="$(stat --format=%a "$STATE_ROOT/$release")" || return 1
     (((8#$mode & 022) == 0)) || return 1
+    printf '%s\n' "$commit"
+  fi
+
+  # A newer no-op or partial deploy may move every ordinary marker.
+  # Keep the last fully verified release even then; this historical
+  # receipt is retention evidence, never automatic rollback authority.
+  marker="$STATE_ROOT/reconcile-receipts/last-verified.json"
+  if [[ -e "$marker" || -L "$marker" ]]; then
+    commit="$(run_ops_python "$marker" << 'PY_LAST_VERIFIED'
+import os
+import re
+import sys
+sys.path.insert(0, os.environ["WELTGEWEBE_OPS_SCRIPT_DIR"])
+from weltgewebe_secure_receipt_io import read_secure_json
+
+receipt = read_secure_json(sys.argv[1])
+commit = receipt.get("target_commit")
+digest = receipt.get("web_artifact_sha256")
+if (type(receipt.get("schema_version")) is not int
+        or receipt["schema_version"] != 3
+        or receipt.get("result") != "verified"
+        or not isinstance(commit, str) or not re.fullmatch(r"[0-9a-f]{40}", commit)
+        or receipt.get("observed_main") != commit
+        or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)
+        or receipt.get("lock_domain") != "weltgewebe-production-deployment-v1"
+        or receipt.get("lock_owner_entrypoint") != "reconciler"):
+    raise SystemExit("last verified deployment receipt is invalid")
+print(commit)
+PY_LAST_VERIFIED
+)" || return 1
     printf '%s\n' "$commit"
   fi
 }
