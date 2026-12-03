@@ -149,7 +149,7 @@ class ProductionReconcilerContractTests(unittest.TestCase):
                     check=False,
                 )
 
-            approved = "# --import-external-recovery\nprint('reviewed')\n"
+            approved = "# --adopt-external-recovery\nprint('reviewed')\n"
             revision = commit(approved)
             # The installer must read the commit object, never mutable worktree bytes.
             source.write_text("raise RuntimeError('unreviewed')\n", encoding="utf-8")
@@ -163,7 +163,7 @@ class ProductionReconcilerContractTests(unittest.TestCase):
 
             missing = commit("print('no import')\n")
             self.assertNotEqual(run(missing).returncode, 0)
-            broken = commit("# --import-external-recovery\nnot valid python !\n")
+            broken = commit("# --adopt-external-recovery\nnot valid python !\n")
             self.assertNotEqual(run(broken).returncode, 0)
             # Main advanced: the former valid commit may not be republished.
             self.assertNotEqual(run(revision).returncode, 0)

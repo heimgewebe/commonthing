@@ -417,10 +417,9 @@ def produce_unsigned_recovery_bundle(
 ) -> dict[str, object]:
     """Decrypt the exact staged ciphertext and perform the real PG restore.
 
-    This is a library entry point for a future credential-owning service,
-    not a CLI or signing oracle. The service must pin the executable,
-    authenticate the Root-Restic observation, supervise the complete
-    container lifecycle and separately sign the exact bundle. Neither
+    This is a library entry point for a credential-owning service.
+    The service must pin the executable, authenticate the Root-Restic
+    observation and supervise the complete container lifecycle. Neither
     credentials nor plaintext are returned or persisted in the archive.
     """
     if not age_binary.is_absolute() or not identity_file.is_absolute():
@@ -496,18 +495,14 @@ def _require_service_credential(path: Path) -> None:
         raise verifier.HoldReleaseError("service credential is not private")
 
 
-def produce_signed_recovery_envelope(*, age_binary: Path, identity_file: Path,
-                                     ssh_keygen: Path, signing_key: Path) -> bytes:
-    """Create only evidence derived from this invocation's actual restore.
+def produce_native_recovery_bundle(*, age_binary: Path, identity_file: Path) -> bytes:
+    """Produce only records derived from this invocation's actual native restore.
 
-    No raw bundle, root receipt, archive path or namespace is accepted from a
-    caller. The immutable service must supply both protected credentials and
-    pinned executables; the library itself cannot establish service authority.
+    The immutable service supplies the existing private age identity and
+    pinned executable. A production root operator adopts the result through
+    the existing authorized administrative transport; no new signing key.
     """
     _require_service_credential(identity_file)
-    _require_service_credential(signing_key)
-    if not ssh_keygen.is_absolute():
-        raise verifier.HoldReleaseError("signer binary path must be absolute")
     original = read_native_root_receipt()
     observed = produce_unsigned_recovery_bundle(
         verifier._EXTERNAL_ARCHIVE_ROOT, original,
@@ -518,36 +513,13 @@ def produce_signed_recovery_envelope(*, age_binary: Path, identity_file: Path,
             or observed["release_authorized"] is not False
             or observed["bundle"]["restic_receipt"].encode("utf-8") != original
             or read_native_root_receipt() != original):
-        raise verifier.HoldReleaseError("native source changed before signing")
-    bundle = json.dumps(observed["bundle"], sort_keys=True, separators=(",", ":"))
-    raw = bundle.encode("utf-8")
+        raise verifier.HoldReleaseError("native source changed before publication")
+    raw = json.dumps(observed["bundle"], sort_keys=True, separators=(",", ":")).encode("utf-8")
     verifier._validate_recovery_bundle(
         observed["bundle"], archive_root=verifier._EXTERNAL_ARCHIVE_ROOT, now=None,
     )
     if len(raw) > verifier._RECOVERY_BUNDLE_MAX_BYTES:
         raise verifier.HoldReleaseError("recovery bundle too large")
-    try:
-        result = subprocess.run(
-            [str(ssh_keygen), "-Y", "sign", "-f", str(signing_key),
-             "-n", verifier._RECOVERY_NAMESPACE],
-            input=raw, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-            check=True, timeout=15, env={"PATH": "/run/current-system/sw/bin:/usr/bin:/bin",
-                                        "LC_ALL": "C"},
-        )
-    except (OSError, subprocess.SubprocessError) as exc:
-        raise verifier.HoldReleaseError("recovery signing failed") from exc
-    signature = result.stdout
-    if (not 1 <= len(signature) <= 16384
-            or not signature.startswith(b"-----BEGIN SSH SIGNATURE-----\n")
-            or not signature.endswith(b"-----END SSH SIGNATURE-----\n")):
-        raise verifier.HoldReleaseError("recovery signer output invalid")
-    try:
-        signature_text = signature.decode("ascii")
-    except UnicodeDecodeError as exc:
-        raise verifier.HoldReleaseError("recovery signer output invalid") from exc
     if read_native_root_receipt() != original:
-        raise verifier.HoldReleaseError("native source changed during signing")
-    return json.dumps({
-        "schema_version": 1, "kind": verifier._SIGNED_RECOVERY_KIND,
-        "bundle": bundle, "signature": signature_text,
-    }, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        raise verifier.HoldReleaseError("native source changed during publication")
+    return raw

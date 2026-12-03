@@ -19,31 +19,29 @@ Off-Host-PostgreSQL-Restore und die exakte Main-/OCI-Identität nachgewiesen sei
 Privacy-, Alarm- und Empfangsprozesse werden separat betrieben; sie sind keine
 zusätzlichen Hash-Pflichtfelder für den technischen Produktionsstart.
 
-## Import-Vorbereitung unter HOLD
+## Recovery-Adoption unter HOLD
 
-Wenn der installierte Produktionsverifier den signierten Recovery-Import noch
-nicht unterstützt, kann ein autorisierter Root-Operator den Import separat
-vorbereiten. Dazu dient im **geprüften, root-geschützten Checkout** des aktuellen
-Main-Commits der Installer `scripts/ops/install-production-reconciler.sh` mit
-`--recovery-import-only --commit <exakter-geprüfter-Main-SHA>`.
+Der Installer kann den Verifier aus einem exakt geprüften aktuellen Main
+separat bereitstellen, ohne HOLD zu verändern:
+`scripts/ops/install-production-reconciler.sh --recovery-import-only --commit <Main-SHA>`.
 Der Modus ist mit `--preflight-only` und `--defer-reconcile` unvereinbar.
+Er installiert ausschließlich
+`/usr/local/libexec/weltgewebe-recovery-import-verifier` und meldet seinen
+Digest sowie `release_authorized=false`.
 
-Er publiziert ausschließlich die aus dem exakten Commit gelesene
-Verifier-Datei unter `/usr/local/libexec/weltgewebe-recovery-import-verifier`
-und gibt den gelesenen SHA-256 sowie `release_authorized=false` aus.
-Der aktive Produktionsverifier, HOLD, Signer-Pin, Deployment-Units,
-Tracking-Refs und Timer werden dabei nicht verändert. Ein Import kann anschließend
-über den festen Aufruf `/usr/bin/python3 -I -B /usr/local/libexec/weltgewebe-recovery-import-verifier --import-external-recovery`
-erfolgen. Der Import erwartet den unabhängig provisionierten root-geschützten
-Signer-Pin und einen gültigen signierten Envelope auf stdin. Die Vorbereitung
-richtet weder diesen Pin noch einen SSH-/sudo-Zugang ein. Ein eventuell später
-eingerichteter Transport darf ausschließlich den festen Import-Aufruf, nicht
-beliebige Argumente oder die Installer-Ausführung delegieren.
+Der vorhandene autorisierte Produktions-Root-Operator übernimmt ausschließlich
+den vom echten Recovery-Lauf erzeugten nativen Bundle über den vorhandenen
+administrativen SSH-Pfad:
+`/usr/bin/python3 -I -B /usr/local/libexec/weltgewebe-recovery-import-verifier --adopt-external-recovery`
+(begrenzt stdin, root-only). Keine zusätzliche Schlüsselidentität, kein
+Signer-Pin, keine neue sudo-/SSH-Freigabe. Die Backup-Leseidentität
+`ctbackup` darf diesen Aufruf nicht erhalten; die frühere separate
+Importdelegation ist nicht Teil dieses Vertrags.
 
-Der signierte Import ist ein Nachweis, **keine Freigabe**. Erst danach greift
-die reguläre Root-Releaseentscheidung und der normale Installations- und
-Aktivierungspfad. Bei Änderung des Import-Verifiers ist die kontrollierte
-Import-Vorbereitung erneut an die tatsächlich geprüfte Revision zu binden.
+Die Adoption vertraut der bereits autorisierten Root-Rolle und prüft die
+vollständige native Restore-Evidenz. Sie ist keine unabhängige kryptografische
+Authentisierung des Produzenten und keine Freigabe. HOLD, Releaseentscheidung,
+Timer und aktive Deployment-Software bleiben unverändert.
 
 ## Root-gebundene Releaseentscheidung
 
@@ -216,11 +214,11 @@ Aktivierung bleibt v1 unverändert wirksam.
   prüfen; die bestehenden lokalen 26/192-Stunden-Prüfungen nicht als Ersatz
   verwenden. Keine Abhängigkeit vom jederzeit eingeschalteten Heim-PC.
 - Nur nichtgeheime, maschinenlesbare, quellgebundene Nachweise über einen
-  vorhandenen authentisierten, eng begrenzten Transport zur Produktion
-  übermitteln. Root-geschützter Import und Validator prüfen Inhalt,
-  Integrität, Quelle, Zeitstempel und Bindung an die restaurierten Artefakte.
-  Kein privater age-/Restic-Schlüssel auf commonserver und keine
-  beliebige Root-Schreibbefugnis des Recovery-Produzenten. Secret-Zugang
+  vorhandenen administrativen SSH-Transport zur bereits autorisierten
+  Produktions-Root-Rolle übermitteln. Diese übernimmt das tatsächliche
+  Ergebnis; der Validator prüft Inhalt, Integrität, Zeitstempel und Bindung
+  an die restaurierten Artefakte. Kein privater age-/Restic-Schlüssel auf
+  commonserver, keine neue Root-Schreibbefugnis oder Signieridentität. Secret-Zugang
   ausschließlich über den dafür autorisierten technischen Pfad; der aktuelle
   task_start-Secret-Guard wird nicht durch umformulierte Befehle umgangen.
 
@@ -281,11 +279,13 @@ bereits als neue Autorität.
   und entschlüsselten Bytes vorliegen. Das vermeidet einen zweiten Import
   ohne Informationsgewinn. Der Restic-gzip-Test allein reicht nicht.
 - Die root-geschützte, atomar importierbare Datei
-  `/etc/weltgewebe/production-external-recovery.json` enthält genau
-  `schema_version: 1`, `kind: commonthing.external-recovery-evidence.v1`
-  und fünf Textfelder `age_manifest`, `plaintext_manifest`,
-  `pull_receipt`, `postgres_receipt`, `restic_receipt` mit unveränderten
-  UTF-8-Originalrecords einschließlich ihrer Zeilenenden. Der Reader
+  `/etc/weltgewebe/production-external-recovery.json` enthält nach der
+  autorisierten Adoption den vorhandenen nativen Bundle als unveränderten
+  JSON-Text in `bundle` mit `schema_version: 1` und
+  `kind: commonthing.operator-adopted-recovery.v1`. Der Bundle selbst enthält
+  `kind: commonthing.external-recovery-evidence.v1` und die fünf Textfelder
+  `age_manifest`, `plaintext_manifest`, `pull_receipt`, `postgres_receipt`,
+  `restic_receipt` mit unveränderten UTF-8-Originalrecords. Der Reader
   verwendet die vorhandene sichere Eigentümer-/Dateiprüfung, akzeptiert
   keine externen Pfad-, UID- oder Uhr-Overrides und beschränkt die Größe.
   Kein vom Client behaupteter Freigabestatus wird akzeptiert.
@@ -295,11 +295,11 @@ bereits als neue Autorität.
   Nachweis-/Datenfrische von 48 Stunden ist hier zunächst nur im
   Kandidatenvertrag enthalten; der jüngste laufende Off-host-Pull
   (36 Stunden) bleibt separat zu prüfen.
-- Der root-geschützte Import ersetzt keine Authentisierung des entfernten
-  Recovery-Produzenten. Der noch zu implementierende begrenzte Importpfad
-  muss die Quelle und tatsächliche Ausführung prüfen; kein beliebiger
-  Benutzer darf die Datei erzeugen oder freigeben. Der private Schlüssel
-  bleibt auf dem Recovery-Host. Kein Secret-Guard-Bypass.
+- Die Root-Adoption ersetzt keine echte Recovery-Ausführung und behauptet
+  keine kryptografische Produzentenidentität. Der bestehende autorisierte
+  Operator übernimmt ausschließlich das Ergebnis des tatsächlich ausgeführten
+  nativen Restore. Alte rohe Diagnosebundles bleiben Diagnose. Der vorhandene
+  private age-Schlüssel bleibt auf dem Recovery-Host. Kein Secret-Guard-Bypass.
 
 Bureau-Aufgabe `WELTGEWEBE-OS-V1-FU-COMMONTHING-PRODUCTION-ADMISSION-20261130`
 wurde regulär mit serverseitiger Authority publiziert (Revision 1, ready,
@@ -351,8 +351,7 @@ lesbar. Beide Formate sind noch nicht Produktionsautorität.
 Der native Produzent ist seit Heim-PC #527 (`f350b264`) aktiv installiert.
 Ein echter Root-Restic-Restore und ein echter isolierter PostgreSQL-Import
 derselben Bytes wurden anhand der fünf Originalbelege mit diesem
-Consumer validiert. Der signierte Transport, die produktive Consumer-
-Adoption und die dauerhafte Produktionszulassung sind weiterhin offen.
+Consumer validiert. Die produktive Übermittlung, Consumer-Adoption und die dauerhafte Produktionszulassung sind weiterhin offen.
 
 ### Quellgrenzen-Projektion für die spätere Routinezulassung
 
@@ -399,7 +398,7 @@ temporäres Ziel kopiert und anhand Größe und SHA-256 geprüft; dieses
 Ziel ist nur innerhalb des Vorbereitungskontexts verfügbar.
 
 Das ist ausschließlich Eingabevorbereitung: weder Entschlüsselung,
-PostgreSQL-Import, Authentisierung des nativen Root-Receipts, Signatur,
+PostgreSQL-Import, Authentisierung des nativen Root-Receipts,
 Transport noch Produktionsfreigabe. Der zukünftige autorisierte
 Produzent muss den tatsächlichen Restore dieser Bytes nachweisen.
 Der vollständige Consumer verlangt weiterhin den fünften Originalrecord
@@ -422,7 +421,7 @@ sind getrennt, sodass nach einem unklaren Create-Timeout kein Start
 eines unbekannten Containers erfolgt. Bei Import-Timeout wird die
 Prozessgruppe beendet. Die Bereinigung entfernt ausschließlich Container
 mit dem eigenen Label und prüft deren Abwesenheit zum Kontrollzeitpunkt.
-Bei fehlgeschlagener Bereinigung gibt es keine Signatur. Eine späte
+Bei fehlgeschlagener Bereinigung gibt es keinen erfolgreichen Beleg. Eine späte
 daemonseitige Erstellung nach einem Timeout ist damit nicht ausgeschlossen.
 Ein systemd-Supervisor muss zusätzlich Abbruch, SIGKILL, verspätete
 Containererstellung und Neustart in einer dedizierten Container-Engine
@@ -435,7 +434,7 @@ Der tatsächliche Prüfbeleg muss Dateiname, Digest, alle sechs Tabellen
 und ein innerhalb der Ausführung liegendes Erstellungsdatum bestätigen.
 Das Ergebnis enthält Original-Proofbytes und Hash, ausdrücklich
 `decryption_provenance_verified: false` und `release_authorized: false`.
-Es ist kein signierter externer Recovery-Record.
+Es ist kein produktiv adoptierter externer Recovery-Record.
 
 Die Bibliothek besitzt nun einen kombinierten, nicht autorisierenden
 Pfad `produce_unsigned_recovery_bundle`: Sie entschlüsselt die exakt
@@ -445,7 +444,7 @@ PostgreSQL-Adapter, erstellt den fünften Originalrecord aus dem tatsächlichen
 Restore-Proof und validiert das vollständige Bundle mit dem vorhandenen
 Consumer. Der age-Prozess ist auf 120 Sekunden begrenzt; Fehler erzeugen
 keinen Recovery-Beleg. Die Funktion nimmt nur lokale absolute Pfade zum
-age-Programm und zur Identität entgegen, ist kein CLI oder Signaturdienst
+age-Programm und zur Identität entgegen, ist kein CLI
 und gibt weder Schlüsselmaterial noch Klartext zurück. Die Herkunft der
 ausführenden Instanz ist damit nicht authentisiert; `source_authenticated`,
 `decryption_provenance_verified` und `release_authorized` bleiben false.
@@ -455,97 +454,50 @@ Root-Probe-Ausgabe `/var/lib/heim-pc-restic-recovery-probe/commonthing-artifact-
 Sie prüft die komplette Verzeichniskette, Eigentümer, Schreibrechte,
 reguläre Datei ohne Symlink oder Hardlink, Größe und stabile Identität.
 Die eigentliche native Quellvalidierung prüft weiterhin die Originalbytes.
-`produce_signed_recovery_envelope()` verwendet ausschließlich diesen
-festen Reader und den festen Archivpfad. Sie nimmt weder einen
-beliebigen Bundle-Text noch einen Root-Receipt-Pfad vom Aufrufer entgegen.
-Die Funktion prüft absolute Credential-Pfade auf private reguläre
-Dateien, führt Entschlüsselung und den überwachten Restore selbst aus,
-validiert das vollständige Bundle, bindet den Root-Receipt erneut vor
-und nach Signatur und signiert die exakten UTF-8-Bytes mit dem bestehenden
-SSHSIG-Namespace. Ein fehlgeschlagener Restore, öffentliche Credential-
-Rechte oder eine Receipt-Rotation erzeugen keinen Envelope. Sie
-verwendet den bestehenden Consumer-Vertrag; sie ändert keinen HOLD
-oder Freigabezustand.
+`produce_native_recovery_bundle()` verwendet ausschließlich diesen festen
+Reader und den festen Archivpfad. Die unveränderliche Service-Software
+verwendet die vorhandene private age-Identität, prüft deren Dateirechte,
+entschlüsselt und restauriert tatsächlich, bindet den Root-Receipt vor und
+nach der Validierung und liefert nur das bestehende native Bundle. Fehlender
+Restore, unprivate Credentials, rotierte Quelle oder fehlende Bereinigung
+erzeugen kein erfolgreiches Ergebnis. Kein Klartext und keine privaten
+Schlüssel im Backup-Archiv, auf commonserver oder in exportierten Receipts.
 
-Der autorisierte Dienst muss die ausführende Software und Schlüssel
-in seiner eigenen Vertrauensdomäne halten. Die private Dateiprüfung
-der Bibliothek ersetzt weder die geschützte Credential-Provisionierung
-noch die Bindung an einen unveränderlichen Service. Der Container-
-Supervisor innerhalb der Funktion ersetzt nicht die systemd-
-Aufräumarbeiten nach erzwungenem Prozessabbruch oder Neustart.
-Das private Signatur-Credential darf nicht in der gewöhnlichen
-Grabowski-Benutzerumgebung verfügbar gemacht werden.
+### Atomare Root-Adoption (implementierter Kandidat)
 
-Der vorhandene lokale private age-Schlüssel liegt derzeit außerhalb der
-konfigurierten Grabowski-Secret-Roots; ein Secret-Inspect wurde vor
-Schlüsselzugriff abgewiesen. Keine Freigabe, Schlüsselverschiebung,
-Offenlegung oder generische Ausführung als Ersatz für den autorisierten
-Credential-Pfad. Der bereits vorhandene Root-Nachweis ist davon unabhängig.
-Kein Klartext wird im Backup-Archiv abgelegt.
+Die Nutzerentscheidung vom 03.12.2026 verlangt den Rückbau unnötiger
+Sicherheitsinfrastruktur. Auf commonserver besitzt der vorhandene
+administrative SSH-Operator bereits Root-Autorität; separate Signatur und
+Signer-Pin schaffen gegenüber diesem Betreiber keine zusätzliche Grenze.
+Der alte delegierte Backup-Import wurde deshalb produktiv deaktiviert.
+Die bisherige CLI `--import-external-recovery` wird entfernt, damit etwaige
+alte sudoers-Regeln nicht versehentlich den neuen Vertrag autorisieren.
+
+Die neue CLI `--adopt-external-recovery` verwendet dieselbe root-geschützte
+Evidence-Datei und dieselben fünf Originalrecords. Sie validiert native
+Restic-v2-Evidenz, weist Rückschritte gegenüber einem noch gültigen
+adoptierten Beleg ab, schreibt atomar und liest zurück. Identischer Bundle
+ist idempotent. Nur die Root-Adoption setzt die persistierte Markierung;
+ein rohes Diagnosebundle oder selbst behaupteter Adoptierungsstatus im
+Eingang genügt nicht. Der Reader weist `operator_adopted: true` und
+`source_authenticated: false` ausdrücklich getrennt aus. Die Adoption
+erteilt keine Releasebefugnis. Keine neue Schlüsselidentität oder
+SSH-/sudo-Freigabe, kein zweiter Scheduler, keine neue Datenablage.
 
 Der opt-in Integrationstest
 `RUN_COMMONTHING_PG_INTEGRATION=1 python3 -B -m unittest discover -s scripts/ci/tests -p test_produce_postgres_offhost_recovery_evidence.py`
-verwendet synthetische SQL-Daten, echte temporäre age- und SSH-Signatur-
-Testschlüssel, den gepinnten PostgreSQL-Container, den bestehenden
-Shell-Import-Proof-Helfer, die neue Signaturfunktion und den realen
-signierten Import/Read-Consumer. Nur im synthetischen Test wird der
-feste Root-Receipt-Reader durch ein Fixture ersetzt. Falsche age-Identität,
-Credential-Rechte, rotierter Root-Receipt, fehlgeschlagener Start,
-fehlgeschlagene Bereinigung, Signaturwiderruf und keine verbleibenden
-zusätzlichen Restore-Container werden geprüft. Der Test benötigt age, age-keygen und
-ssh-keygen; er liefert ausdrücklich keinen Nachweis über produktive
-Backup-Daten oder produktive Schlüssel-/Signaturautorität.
+verwendet synthetische SQL-Daten, temporäre age-Testidentitäten, den echten
+gepinnten PostgreSQL-Container und den vorhandenen Restore- und
+Adoptionspfad. Falsche age-Identität, Credential-Rechte, rotierter Root-Receipt,
+fehlgeschlagene Bereinigung und keine verbleibenden Restore-Container
+werden geprüft. Er beweist keine produktive Wiederherstellung.
+`RUN_COMMONTHING_NATIVE_SOURCE_INTEGRATION=1` prüft zusätzlich die reale
+Root-Receipt- und Archiv-Ciphertext-Identität, ersetzt aber nicht die
+produktive Entschlüsselung und den Import.
 
-Mit `RUN_COMMONTHING_NATIVE_SOURCE_INTEGRATION=1` ist derselbe Testlauf
-um eine lesende aktuelle Prüfung der tatsächlichen Root-Receipt- und
-Archiv-Ciphertext-Identität erweiterbar. Sie ersetzt nicht die produktive
-Entschlüsselung, den PostgreSQL-Import oder signierten Transport.
-
-### Authentisierter atomarer Recovery-Import (implementierter Kandidat)
-
-Der bestehende Verifier akzeptiert einen signierten Evidence-Envelope über
-`--import-external-recovery` (begrenztes stdin, root-only). Die Signatur
-bindet die unveränderten UTF-8-Bytes des oben definierten Bundles; das
-Transportprotokoll selbst muss keine zusätzlichen Vertrauensbehauptungen
-liefern. Dafür werden OpenSSH-SSHSIG und ein separat gepinnter Ed25519-
-Recovery-Signer verwendet, keine neue allgemeine SSH- oder Rootfreigabe.
-
-Der Envelope enthält exakt `schema_version: 1`,
-`kind: commonthing.signed-recovery-evidence.v1`, `bundle` (originaler
-JSON-Text) und `signature` (armierte SSH-Signatur).
-Namespace: `commonthing-production-recovery-v1`; Principal:
-`heim-pc-commonthing-recovery`. Die root-geschützte Datei
-`/etc/weltgewebe/production-recovery-signer.json` enthält genau
-`schema_version: 1`, `kind: commonthing.recovery-signer.v1` und
-`public_key` (ein Ed25519-Public-Key ohne Kommentar). Diese Datei wird
-ausschließlich über die kontrollierte Adoption eingerichtet; weder
-Envelope noch CLI können einen Schlüssel wählen, erzeugen oder ersetzen.
-
-Der Import prüft Signatur und komplette native v2-Restore-Evidenz, weist
-Rückschritte gegenüber einem noch gültigen authentisierten Beleg ab,
-veröffentlicht nur in der vorhandenen root-geschützten Evidence-Datei,
-atomar und mit fsync und Readback. Identischer Bundle-Inhalt ist idempotent.
-Jeder spätere Read prüft die Signatur gegen den aktuellen Pin erneut; das
-Entfernen oder Ändern des Pins widerruft den alten Nachweis. Das ältere
-unsignierte Diagnoseformat wird ausdrücklich mit
-`source_authenticated: false` und dem CLI-Status
-`evidence_unauthenticated_diagnostic` ausgewiesen; signed v1-Restic-Diagnosebelege
-werden nicht als native Produzentenevidenz importiert. Die Ausgabe des
-Imports bleibt `release_authorized: false`.
-
-**Noch nicht eingerichtet:** Die implementierte Signaturfunktion ist
-noch nicht als fest gebundener, vertrauenswürdiger Recovery-Dienst auf
-dem Heim-PC installiert. Die getrennte Host-Vertrauensdomäne, die
-provisionierten Credentials, der überwachte Service-Lebenszyklus und
-die laufende Ausführung mit echten Backup-Daten bleiben nachzuweisen. Ein beliebig beschreibbares User-
-Receipt oder ein dem Operator frei zugänglicher Signaturschlüssel ist
-kein hinreichender Produzentenbeweis. Private Schlüssel bleiben außerhalb
-von Git, ChatGPT, Produktionshost und den exportierten Receipts. Der
-vorhandene Backup-Transport ist bislang nur in Richtung Heim-PC
-nachgewiesen; der genaue automatisierte Zustellpfad und die kontrollierte
-Pin-Provisionierung sind noch zu integrieren. Kein zusätzlicher allgemeiner
-SSH-Zugriff wird vorausgesetzt. Auch die aktuelle lokale Produktion hat
-den neuen Verifier noch nicht adoptiert.
+Die Anpassung des Heim-PC-Dienstes und seines vorhandenen Transports an den
+signaturfreien Producer und die tatsächliche produktive Adoption bleiben
+vor Aktivierung nachzuweisen. Keine Provisionierung einer neuen Signieridentität.
 
 ### Exakter Required-Gate-Attempt und Recovery-Frische
 
@@ -562,7 +514,7 @@ Vor Adoption des stärkeren Gates sind Abfragebudget, Authentisierung
 und der exakte Jobname im realen Reconciler nachzuweisen. Dies ist keine
 zusätzliche Review- oder manuelle Freigabeanforderung.
 
-`verify_standing_recovery` verbindet die authentisierte native Restic-
+`verify_standing_recovery` verbindet die vom Produktionsoperator adoptierte native Restic-
 und PostgreSQL-Evidenz mit dem bereits vorhandenen lokalen Backup- und
 Restore-Vertrag. Das Ergebnis bindet die tatsächlich gelesenen lokalen
 Manifest- und Restore-Proof-Bytes separat per SHA-256, einschließlich
@@ -572,7 +524,7 @@ Diagnosegrenze bleibt unverändert. Ein frischer archivierter Pull beweist
 mindestens einen aktuellen erfolgreichen Pull, nicht zwingend den
 allerneuesten laufenden Pull. Wenn nur ein neuerer, noch nicht im
 Restic-Snapshot gebundener Pull die 36-Stunden-Grenze erfüllt, ist
-zusätzliche authentisierte aktuelle Pull-Evidenz erforderlich; der
+zusätzliche aktuelle, adoptierte Pull-Evidenz erforderlich; der
 Kandidat behauptet diese derzeit nicht.
 
 Der neue Recovery-Evaluator ist noch nicht an aktive Routinezulassung

@@ -985,60 +985,37 @@ class ExternalRecoveryEvidenceTests(unittest.TestCase):
                     check()
 
 
-    def signed_fixture(self, directory: Path, records: dict[str, bytes]):
-        import shutil
-
-        ssh_keygen = shutil.which("ssh-keygen")
-        if ssh_keygen is None:
-            self.skipTest("OpenSSH ssh-keygen unavailable")
-        key = directory / "fixture-signing-key"
-        subprocess.run([ssh_keygen, "-q", "-t", "ed25519", "-N", "", "-f", str(key)],
-                       check=True, capture_output=True)
-        public_key = key.with_suffix(".pub").read_text().split()
+    def adoption_fixture(self, directory: Path, records: dict[str, bytes]):
         root = directory / "etc"
         parent = root / "weltgewebe"
         parent.mkdir(parents=True, mode=0o700)
-        signer = parent / "production-recovery-signer.json"
-        signer.write_text(json.dumps({
-            "schema_version": 1, "kind": "commonthing.recovery-signer.v1",
-            "public_key": " ".join(public_key[:2]),
-        }))
-        signer.chmod(0o600)
         bundle = json.dumps({
             "schema_version": 1, "kind": "commonthing.external-recovery-evidence.v1",
             **{name: value.decode("utf-8") for name, value in records.items()},
         })
-        def sign(text: str, *, namespace="commonthing-production-recovery-v1") -> bytes:
-            result = subprocess.run(
-                [ssh_keygen, "-Y", "sign", "-f", str(key), "-n", namespace],
-                input=text.encode(), check=True, capture_output=True,
-            )
-            return json.dumps({
-                "schema_version": 1, "kind": "commonthing.signed-recovery-evidence.v1",
-                "bundle": text, "signature": result.stdout.decode("ascii"),
-            }).encode()
         def install(raw: bytes):
-            return verifier.import_external_recovery_evidence(
+            return verifier.adopt_external_recovery_evidence(
                 raw, root=root, expected_uid=os.getuid(), archive_root=self.root,
-                now=self.now, ssh_keygen=ssh_keygen,
+                now=self.now,
             )
         def read():
             return verifier.read_external_recovery_evidence(
-                root, expected_uid=os.getuid(), archive_root=self.root,
-                now=self.now, ssh_keygen=ssh_keygen,
+                root, expected_uid=os.getuid(), archive_root=self.root, now=self.now,
             )
-        return parent, signer, bundle, sign, install, read
+        return parent, bundle, install, read
 
-    def test_signed_recovery_import(self) -> None:
+    def test_operator_recovery_adoption(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
-            parent, signer, bundle, sign, install, read = self.signed_fixture(
+            parent, bundle, install, read = self.adoption_fixture(
                 Path(directory), self.native_records(),
             )
-            raw = sign(bundle)
+            raw = bundle.encode()
             result = install(raw)
-            self.assertTrue(result["source_authenticated"])
-            self.assertTrue(read()["source_authenticated"])
+            self.assertTrue(result["operator_adopted"])
+            self.assertFalse(result["source_authenticated"])
+            self.assertTrue(read()["operator_adopted"])
             self.assertEqual(read()["ciphertext_sha256"], self.cipher)
+            self.assertEqual(read()["bundle_sha256"], hashlib.sha256(raw).hexdigest())
             target = parent / "production-external-recovery.json"
             self.assertEqual(target.stat().st_mode & 0o777, 0o600)
             before = target.read_bytes()
@@ -1046,52 +1023,52 @@ class ExternalRecoveryEvidenceTests(unittest.TestCase):
             self.assertEqual(target.read_bytes(), before)
             self.assertFalse((parent / "production-hold-release.json").exists())
             self.assertFalse((parent / verifier.ROUTINE_FILE).exists())
-            signer.unlink()
-            with self.assertRaises(verifier.HoldReleaseError):
-                read()
+            self.assertFalse((parent / "production-recovery-signer.json").exists())
 
-    def test_signed_recovery_import_rejects_tampering_and_wrong_namespace(self) -> None:
+    def test_operator_recovery_rejects_invalid_or_self_adopted_input(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
-            parent, _, bundle, sign, install, read = self.signed_fixture(
+            parent, bundle, install, read = self.adoption_fixture(
                 Path(directory), self.native_records(),
             )
-            good = sign(bundle)
+            good = bundle.encode()
             install(good)
             target = parent / "production-external-recovery.json"
             before = target.read_bytes()
-            tampered = json.loads(good)
-            tampered["bundle"] += " "
+            changed = json.loads(good)
+            changed["postgres_receipt"] = "unverified"
             for invalid in (
-                json.dumps(tampered).encode(), sign(bundle, namespace="unrelated"),
-                bundle.encode(), b'{"schema_version":1,"schema_version":1}',
-                b"x" * 131073,
+                json.dumps(changed).encode(),
+                json.dumps({**json.loads(good), "operator_adopted": True}).encode(),
+                before,
+                b'{"schema_version":1,"schema_version":1}',
+                b"x" * 65537,
             ):
                 with self.assertRaises(verifier.HoldReleaseError):
                     install(invalid)
                 self.assertEqual(target.read_bytes(), before)
-            self.assertTrue(read()["source_authenticated"])
+            self.assertTrue(read()["operator_adopted"])
 
-    def test_signed_recovery_import_rejects_older_valid_evidence(self) -> None:
+    def test_operator_recovery_adoption_rejects_older_valid_evidence(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
-            parent, _, bundle, sign, install, _ = self.signed_fixture(
+            parent, bundle, install, _ = self.adoption_fixture(
                 Path(directory), self.native_records(),
             )
-            install(sign(bundle))
+            install(bundle.encode())
             old = json.loads(bundle)
             old["postgres_receipt"] = old["postgres_receipt"].replace(
                 "2026-11-30T05:00:00Z", "2026-11-30T04:30:00Z")
             target = parent / "production-external-recovery.json"
             before = target.read_bytes()
             with self.assertRaises(verifier.HoldReleaseError):
-                install(sign(json.dumps(old)))
+                install(json.dumps(old).encode())
             self.assertEqual(target.read_bytes(), before)
 
 
-    def test_signed_recovery_import_rejects_pull_regression(self) -> None:
+    def test_operator_recovery_adoption_rejects_pull_regression(self) -> None:
         records = self.native_records()
         with tempfile.TemporaryDirectory() as directory:
-            parent, _, bundle, sign, install, _ = self.signed_fixture(Path(directory), records)
-            install(sign(bundle))
+            parent, bundle, install, _ = self.adoption_fixture(Path(directory), records)
+            install(bundle.encode())
             old_pull = records["pull_receipt"]
             new_pull = old_pull.replace(b"2026-11-30T02:00:00Z", b"2026-11-30T01:45:00Z")
             old_sha = hashlib.sha256(old_pull).hexdigest()
@@ -1113,66 +1090,61 @@ class ExternalRecoveryEvidenceTests(unittest.TestCase):
             target = parent / "production-external-recovery.json"
             before = target.read_bytes()
             with self.assertRaisesRegex(verifier.HoldReleaseError, "regress"):
-                install(sign(json.dumps(earlier)))
+                install(json.dumps(earlier).encode())
             self.assertEqual(target.read_bytes(), before)
 
-    def test_signed_recovery_import_rejects_snapshot_regression(self) -> None:
+    def test_operator_recovery_adoption_rejects_snapshot_regression(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
-            parent, _, bundle, sign, install, _ = self.signed_fixture(
+            parent, bundle, install, _ = self.adoption_fixture(
                 Path(directory), self.native_records(),
             )
-            install(sign(bundle))
+            install(bundle.encode())
             old = json.loads(bundle)
             old["restic_receipt"] = old["restic_receipt"].replace(
                 "2026-11-30T03:00:00Z", "2026-11-30T02:30:00Z")
             target = parent / "production-external-recovery.json"
             before = target.read_bytes()
             with self.assertRaises(verifier.HoldReleaseError):
-                install(sign(json.dumps(old)))
+                install(json.dumps(old).encode())
             self.assertEqual(target.read_bytes(), before)
 
-    def test_signed_recovery_import_rejects_wrong_pinned_key_and_unsafe_signer(self) -> None:
-        import shutil
-
+    def test_operator_recovery_rejects_unsafe_persisted_record(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
-            parent, signer, bundle, sign, install, read = self.signed_fixture(
+            parent, bundle, install, read = self.adoption_fixture(
                 Path(directory), self.native_records(),
             )
-            raw = sign(bundle)
+            raw = bundle.encode()
             install(raw)
             target = parent / "production-external-recovery.json"
             before = target.read_bytes()
-            signer.chmod(0o644)
-            with self.assertRaises(verifier.HoldReleaseError):
-                read()
-            with self.assertRaises(verifier.HoldReleaseError):
-                install(raw)
-            signer.chmod(0o600)
-            other = Path(directory) / "other-fixture-key"
-            subprocess.run([shutil.which("ssh-keygen"), "-q", "-t", "ed25519",
-                            "-N", "", "-f", str(other)], check=True, capture_output=True)
-            data = json.loads(signer.read_text())
-            data["public_key"] = " ".join(other.with_suffix(".pub").read_text().split()[:2])
-            signer.write_text(json.dumps(data))
+            target.chmod(0o644)
             with self.assertRaises(verifier.HoldReleaseError):
                 read()
             with self.assertRaises(verifier.HoldReleaseError):
                 install(raw)
             self.assertEqual(target.read_bytes(), before)
 
+    def test_legacy_import_cli_not_delegated_and_adoption_requires_root(self) -> None:
+        with mock.patch.object(verifier, "adopt_external_recovery_evidence") as adopt:
+            with self.assertRaises(SystemExit):
+                verifier.main(["--import-external-recovery"])
+            with mock.patch.object(verifier.os, "geteuid", return_value=1000):
+                self.assertEqual(verifier.main(["--adopt-external-recovery"]), 1)
+            adopt.assert_not_called()
 
-    def test_signed_recovery_import_requires_native_producer(self) -> None:
+
+    def test_operator_recovery_adoption_requires_native_producer(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
-            _, _, bundle, sign, install, _ = self.signed_fixture(
+            _, bundle, install, _ = self.adoption_fixture(
                 Path(directory), self.records(),
             )
             with self.assertRaises(verifier.HoldReleaseError):
-                install(sign(bundle))
+                install(bundle.encode())
 
 
-    def test_standing_recovery_uses_authenticated_native_chain_and_local_recovery(self) -> None:
+    def test_standing_recovery_uses_adopted_native_chain_and_local_recovery(self) -> None:
         evidence = {
-            **self.verify(self.native_records()), "source_authenticated": True,
+            **self.verify(self.native_records()), "operator_adopted": True, "source_authenticated": False,
             "bundle_sha256": "f" * 64,
         }
         with (mock.patch.object(verifier, "read_external_recovery_evidence",
@@ -1185,16 +1157,15 @@ class ExternalRecoveryEvidenceTests(unittest.TestCase):
             read.assert_called_once_with(self.root, expected_uid=os.getuid(), now=self.now)
             local.assert_called_once_with(expected_uid=os.getuid(), now=self.now)
 
-    def test_standing_recovery_real_signed_and_local_fixture_chain(self) -> None:
+    def test_standing_recovery_real_adopted_and_local_fixture_chain(self) -> None:
         import functools
-        import shutil
 
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            parent, _, bundle, sign, install, _ = self.signed_fixture(
+            parent, bundle, install, _ = self.adoption_fixture(
                 root, self.native_records(),
             )
-            installed = install(sign(bundle))
+            installed = install(bundle.encode())
             backup = root / "local-backup"
             proofs = backup / "proofs"
             proofs.mkdir(parents=True, mode=0o700)
@@ -1215,10 +1186,10 @@ class ExternalRecoveryEvidenceTests(unittest.TestCase):
                 "backup_file": dump.name, "backup_sha256": digest, "result": "ok",
             }))
             # Redirect only filesystem/tool locations. Both production
-            # validators run their real parsing, signature and digest checks.
+            # validators run their real parsing, adoption and digest checks.
             read_actual = functools.partial(
                 verifier.read_external_recovery_evidence,
-                archive_root=self.root, ssh_keygen=shutil.which("ssh-keygen"),
+                archive_root=self.root,
             )
             local_actual = functools.partial(verifier.verify_local_recovery, backup)
             with (mock.patch.object(verifier, "read_external_recovery_evidence",
@@ -1228,7 +1199,8 @@ class ExternalRecoveryEvidenceTests(unittest.TestCase):
                     root=parent.parent, expected_uid=os.getuid(), now=self.now,
                 )
                 self.assertEqual(result["bundle_sha256"], installed["bundle_sha256"])
-                self.assertTrue(result["source_authenticated"])
+                self.assertTrue(result["operator_adopted"])
+                self.assertFalse(result["source_authenticated"])
                 self.assertEqual(result["local_recovery"]["backup_manifest_sha256"],
                                  hashlib.sha256((backup / (stem + ".sha256.manifest")).read_bytes()).hexdigest())
                 self.assertEqual(result["local_recovery"]["restore_proof_sha256"],
@@ -1242,12 +1214,12 @@ class ExternalRecoveryEvidenceTests(unittest.TestCase):
 
     def test_standing_recovery_refuses_unsigned_legacy_or_old_pull(self) -> None:
         evidence = {
-            **self.verify(self.native_records()), "source_authenticated": True,
+            **self.verify(self.native_records()), "operator_adopted": True, "source_authenticated": False,
             "bundle_sha256": "f" * 64,
         }
         for changed in (
-            dict(evidence, source_authenticated=False),
-            dict(evidence, source_authenticated=1),
+            dict(evidence, operator_adopted=False),
+            dict(evidence, operator_adopted=1),
             dict(evidence, restic_evidence_kind="commonthing.restic-restore-authority.v1"),
             dict(evidence, bundle_sha256=""),
             dict(evidence, pull_completed_at=(self.now - timedelta(hours=37)).isoformat()),
@@ -1264,7 +1236,7 @@ class ExternalRecoveryEvidenceTests(unittest.TestCase):
 
     def test_standing_recovery_requires_current_local_backup_and_restore(self) -> None:
         evidence = {
-            **self.verify(self.native_records()), "source_authenticated": True,
+            **self.verify(self.native_records()), "operator_adopted": True, "source_authenticated": False,
             "bundle_sha256": "f" * 64,
         }
         with (mock.patch.object(verifier, "read_external_recovery_evidence",
@@ -1275,13 +1247,13 @@ class ExternalRecoveryEvidenceTests(unittest.TestCase):
                 verifier.verify_standing_recovery(now=self.now)
 
     def test_read_only_cli_does_not_admit_release(self) -> None:
-        for authenticated, status in (
+        for adopted, status in (
             (False, "evidence_unauthenticated_diagnostic"),
-            (True, "evidence_valid"),
+            (True, "evidence_operator_adopted"),
         ):
-            with self.subTest(authenticated=authenticated):
-                result = {**self.verify(self.native_records() if authenticated else self.records()),
-                          "source_authenticated": authenticated}
+            with self.subTest(adopted=adopted):
+                result = {**self.verify(self.native_records() if adopted else self.records()),
+                          "operator_adopted": adopted, "source_authenticated": False}
                 buffer = io.StringIO()
                 with (mock.patch.object(verifier.os, "geteuid", return_value=0),
                       mock.patch.object(verifier, "read_external_recovery_evidence", return_value=result),
@@ -1293,7 +1265,8 @@ class ExternalRecoveryEvidenceTests(unittest.TestCase):
                     admit.assert_not_called()
                 receipt = json.loads(buffer.getvalue())
                 self.assertEqual(receipt["status"], status)
-                self.assertIs(receipt["source_authenticated"], authenticated)
+                self.assertIs(receipt["operator_adopted"], adopted)
+                self.assertFalse(receipt["source_authenticated"])
                 self.assertFalse(receipt["release_authorized"])
 
 
