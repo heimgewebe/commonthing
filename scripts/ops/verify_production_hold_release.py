@@ -47,11 +47,19 @@ FIELDS = frozenset({
 REQUIRED_FIELDS = FIELDS - frozenset((*OPTIONAL_RECEIPTS, "routine_web_releases"))
 HOLD_ROOT = Path("/etc")
 ROUTINE_FILE = "production-routine-release.json"
-ROUTINE_KIND = "weltgewebe.production-routine-release.v1"
-ROUTINE_FIELDS = frozenset({
+LEGACY_ROUTINE_KIND = "weltgewebe.production-routine-release.v1"
+ROUTINE_KIND = "weltgewebe.production-routine-release.v2"
+LEGACY_ROUTINE_FIELDS = frozenset({
     "kind", "schema_version", "grant_sha256", "commit",
     "schaubild_image_digest", "ci_run_id", "admitted_at",
 })
+ROUTINE_RECOVERY_FIELDS = frozenset({
+    "recovery_bundle_sha256", "local_backup_manifest_sha256",
+    "local_restore_proof_sha256",
+})
+ROUTINE_FIELDS = LEGACY_ROUTINE_FIELDS | ROUTINE_RECOVERY_FIELDS | {
+    "ci_run_attempt", "required_gate_job_id",
+}
 
 
 class HoldReleaseError(ValueError):
@@ -315,8 +323,19 @@ def _routine_receipt(root: Path, grant: dict[str, object],
     receipt = _read_protected_json(root, ROUTINE_FILE, expected_uid, missing_ok=True)
     if receipt is None:
         return None
-    if (set(receipt) != ROUTINE_FIELDS or type(receipt["schema_version"]) is not int
-            or receipt["schema_version"] != 1 or receipt["kind"] != ROUTINE_KIND
+    legacy = (set(receipt) == LEGACY_ROUTINE_FIELDS
+              and type(receipt["schema_version"]) is int
+              and receipt["schema_version"] == 1
+              and receipt["kind"] == LEGACY_ROUTINE_KIND)
+    current = (set(receipt) == ROUTINE_FIELDS
+               and type(receipt["schema_version"]) is int
+               and receipt["schema_version"] == 2
+               and receipt["kind"] == ROUTINE_KIND
+               and all(type(receipt[key]) is int and receipt[key] > 0
+                       for key in ("ci_run_attempt", "required_gate_job_id"))
+               and all(isinstance(receipt[key], str) and SHA256.fullmatch(receipt[key])
+                       for key in ROUTINE_RECOVERY_FIELDS))
+    if (not (legacy or current)
             or not isinstance(receipt["grant_sha256"], str)
             or not SHA256.fullmatch(receipt["grant_sha256"])
             or not isinstance(receipt["commit"], str)
@@ -349,8 +368,11 @@ def read_effective_authorization(
     if not SHA40.fullmatch(expected_commit) or grant.get("routine_web_releases") is not True:
         raise HoldReleaseError("requested commit differs from approved release")
     receipt = _routine_receipt(root, grant, expected_uid)
-    if receipt is None or receipt["commit"] != expected_commit:
-        raise HoldReleaseError("requested commit has no exact routine admission")
+    if (receipt is None or receipt["commit"] != expected_commit
+            or receipt["schema_version"] != 2):
+        # V1 is historical ancestry evidence only; it cannot bypass the
+        # new independent recovery and exact CI-attempt admission contract.
+        raise HoldReleaseError("requested commit has no exact current routine admission")
     return {**grant, "commit": expected_commit}
 
 
@@ -619,8 +641,7 @@ def verify_required_main_ci(commit: str) -> dict[str, int]:
 
 
 def verify_main_ci(commit: str) -> int:
-    # Preserve deployed v1 admission until standing-policy adoption.
-    # The additional jobs endpoint belongs to the future standing evaluator.
+    # Historical single-run projection; not sufficient for new admission.
     return select_main_ci_run(fetch_main_ci_runs(commit), commit)
 
 
@@ -1206,12 +1227,15 @@ def admit_routine_release(
     previous = _routine_receipt(root, grant, expected_uid)
     if previous is not None:
         _routine_git(repository, "merge-base", "--is-ancestor", str(previous["commit"]), target)
-    verify_local_recovery(expected_uid=expected_uid)
-    ci_run = verify_main_ci(target)
+    recovery = verify_standing_recovery(root=root, expected_uid=expected_uid)
+    ci = verify_required_main_ci(target)
     receipt = {
-        "kind": ROUTINE_KIND, "schema_version": 1, "grant_sha256": _grant_sha256(grant),
+        "kind": ROUTINE_KIND, "schema_version": 2, "grant_sha256": _grant_sha256(grant),
         "commit": target, "schaubild_image_digest": grant["schaubild_image_digest"],
-        "ci_run_id": ci_run, "admitted_at": datetime.now(timezone.utc).isoformat(),
+        **ci, "admitted_at": datetime.now(timezone.utc).isoformat(),
+        "recovery_bundle_sha256": recovery["bundle_sha256"],
+        "local_backup_manifest_sha256": recovery["local_recovery"]["backup_manifest_sha256"],
+        "local_restore_proof_sha256": recovery["local_recovery"]["restore_proof_sha256"],
     }
     directory = root / "weltgewebe"
     descriptor, temp = tempfile.mkstemp(prefix=".routine-release-", dir=directory)

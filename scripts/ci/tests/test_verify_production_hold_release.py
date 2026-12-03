@@ -261,13 +261,29 @@ class HoldReleaseVerificationTests(unittest.TestCase):
         target.write_text(content)
         return self.commit(repo)
 
+    @staticmethod
+    def routine_recovery_fixture() -> dict:
+        return {
+            "bundle_sha256": "a" * 64,
+            "local_recovery": {
+                "backup_manifest_sha256": "b" * 64,
+                "restore_proof_sha256": "c" * 64,
+            },
+        }
+
+    @staticmethod
+    def routine_ci_fixture() -> dict:
+        return {"ci_run_id": 123, "ci_run_attempt": 2, "required_gate_job_id": 456}
+
     def admit(self, repo: Path, target: str) -> dict[str, object]:
-        with mock.patch.object(verifier, "verify_local_recovery") as recovery:
-            with mock.patch.object(verifier, "verify_main_ci", return_value=123) as ci:
+        with mock.patch.object(verifier, "verify_standing_recovery",
+                               return_value=self.routine_recovery_fixture()) as recovery:
+            with mock.patch.object(verifier, "verify_required_main_ci",
+                                   return_value=self.routine_ci_fixture()) as ci:
                 receipt = verifier.admit_routine_release(
                     repo, target, root=self.root, expected_uid=self.uid,
                 )
-        recovery.assert_called_once_with(expected_uid=self.uid)
+        recovery.assert_called_once_with(root=self.root, expected_uid=self.uid)
         ci.assert_called_once_with(target)
         return receipt
 
@@ -362,6 +378,12 @@ class HoldReleaseVerificationTests(unittest.TestCase):
         receipt = self.admit(repo, target)
         self.assertEqual(self.file.read_bytes(), raw, "operator decision must never be overwritten")
         self.assertEqual(receipt["ci_run_id"], 123)
+        self.assertEqual(receipt["schema_version"], 2)
+        self.assertEqual(receipt["ci_run_attempt"], 2)
+        self.assertEqual(receipt["required_gate_job_id"], 456)
+        self.assertEqual(receipt["recovery_bundle_sha256"], "a" * 64)
+        self.assertEqual(receipt["local_backup_manifest_sha256"], "b" * 64)
+        self.assertEqual(receipt["local_restore_proof_sha256"], "c" * 64)
         self.assertEqual(self.effective(target)["commit"], target)
         self.assertEqual(self.effective(base)["commit"], base)
         self.assertEqual((self.parent / verifier.ROUTINE_FILE).stat().st_mode & 0o777, 0o600)
@@ -381,6 +403,49 @@ class HoldReleaseVerificationTests(unittest.TestCase):
         self.file.unlink()
         with self.assertRaises(verifier.HoldReleaseError):
             self.effective(target)
+
+    def test_legacy_receipt_is_not_current_admission_but_preserves_ancestry(self) -> None:
+        repo, base = self.fixture_repo()
+        first = self.change(repo, "apps/web/src/one.ts")
+        second = self.change(repo, "apps/web/src/two.ts")
+        receipt = self.admit(repo, first)
+        legacy = {key: receipt[key] for key in verifier.LEGACY_ROUTINE_FIELDS}
+        legacy.update(schema_version=1, kind=verifier.LEGACY_ROUTINE_KIND)
+        path = self.parent / verifier.ROUTINE_FILE
+        path.write_text(json.dumps(legacy))
+        with self.assertRaises(verifier.HoldReleaseError):
+            self.effective(first)
+        self.assertEqual(self.effective(base)["commit"], base)
+        self.admit(repo, first)  # same historical target can be re-admitted
+        self.assertEqual(self.effective(first)["commit"], first)
+        path.write_text(json.dumps(legacy))
+        subprocess.run(["git", "-C", str(repo), "reset", "--hard", base],
+                       check=True, capture_output=True)
+        sibling = self.change(repo, "apps/web/src/sibling.ts")
+        with self.assertRaises(verifier.HoldReleaseError):
+            self.admit(repo, sibling)
+        self.assertEqual(json.loads(path.read_text()), legacy)
+        self.admit(repo, second)
+        self.assertEqual(self.effective(second)["commit"], second)
+
+    def test_routine_v2_requires_exact_attempt_and_recovery_digests(self) -> None:
+        repo, _ = self.fixture_repo()
+        target = self.change(repo, "apps/web/src/next.ts")
+        receipt = self.admit(repo, target)
+        path = self.parent / verifier.ROUTINE_FILE
+        for key, invalid in (
+            ("ci_run_attempt", True), ("ci_run_attempt", 0),
+            ("required_gate_job_id", "456"),
+            ("recovery_bundle_sha256", ""),
+            ("local_backup_manifest_sha256", None),
+            ("local_restore_proof_sha256", "not-a-digest"),
+        ):
+            with self.subTest(key=key):
+                path.write_text(json.dumps({**receipt, key: invalid}))
+                with self.assertRaises(verifier.HoldReleaseError):
+                    self.effective(target)
+        path.write_text(json.dumps(receipt))
+        self.assertEqual(self.effective(target)["commit"], target)
 
     def test_explicit_hold_and_opt_in_invalid_types_deny_routine(self) -> None:
         repo, _ = self.fixture_repo()
@@ -438,11 +503,16 @@ class HoldReleaseVerificationTests(unittest.TestCase):
     def test_failed_ci_or_recovery_does_not_publish_receipt(self) -> None:
         repo, _ = self.fixture_repo()
         target = self.change(repo, "apps/web/src/next.ts")
-        with mock.patch.object(verifier, "verify_local_recovery", side_effect=verifier.HoldReleaseError("stale")):
-            with self.assertRaises(verifier.HoldReleaseError):
-                verifier.admit_routine_release(repo, target, root=self.root, expected_uid=self.uid)
-        with mock.patch.object(verifier, "verify_local_recovery"):
-            with mock.patch.object(verifier, "verify_main_ci", side_effect=verifier.HoldReleaseError("pending")):
+        with mock.patch.object(verifier, "verify_standing_recovery",
+                               side_effect=verifier.HoldReleaseError("stale")):
+            with mock.patch.object(verifier, "verify_required_main_ci") as ci:
+                with self.assertRaises(verifier.HoldReleaseError):
+                    verifier.admit_routine_release(repo, target, root=self.root, expected_uid=self.uid)
+                ci.assert_not_called()
+        with mock.patch.object(verifier, "verify_standing_recovery",
+                               return_value=self.routine_recovery_fixture()):
+            with mock.patch.object(verifier, "verify_required_main_ci",
+                                   side_effect=verifier.HoldReleaseError("pending")):
                 with self.assertRaises(verifier.HoldReleaseError):
                     verifier.admit_routine_release(repo, target, root=self.root, expected_uid=self.uid)
         self.assertFalse((self.parent / verifier.ROUTINE_FILE).exists())
@@ -674,12 +744,13 @@ class HoldReleaseVerificationTests(unittest.TestCase):
     def test_concurrent_operator_revocation_during_admission_leaves_no_effective_grant(self) -> None:
         repo, _ = self.fixture_repo()
         target = self.change(repo, "apps/web/src/new.ts")
-        def revoke(_commit: str) -> int:
+        def revoke(_commit: str) -> dict:
             self.data["decision"] = "hold"
             self.write()
-            return 123
-        with mock.patch.object(verifier, "verify_local_recovery"):
-            with mock.patch.object(verifier, "verify_main_ci", side_effect=revoke):
+            return self.routine_ci_fixture()
+        with mock.patch.object(verifier, "verify_standing_recovery",
+                               return_value=self.routine_recovery_fixture()):
+            with mock.patch.object(verifier, "verify_required_main_ci", side_effect=revoke):
                 with self.assertRaises(verifier.HoldReleaseError):
                     verifier.admit_routine_release(repo, target, root=self.root, expected_uid=self.uid)
         self.assertFalse((self.parent / verifier.ROUTINE_FILE).exists())
