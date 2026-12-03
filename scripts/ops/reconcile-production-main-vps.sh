@@ -1192,9 +1192,45 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# A commit is not a byte identity: retries can produce different archives.
+# Publish by commit AND content hash, never overwrite a verified archive.
+publish_web_artifact() {
+  local existing_sha mode
+  [[ "$target_commit" =~ ^[0-9a-f]{40}$ ]] || fail "frontend artifact commit is invalid"
+  [[ -f "$temporary_artifact" && -s "$temporary_artifact" && ! -L "$temporary_artifact" ]] ||
+    fail "frontend artifact stream is missing or unsafe"
+  [[ "$(stat --format=%u "$temporary_artifact")" == "0" &&
+  "$(stat --format=%h "$temporary_artifact")" == "1" ]] ||
+    fail "frontend artifact staging ownership is unsafe"
+  chmod 0600 "$temporary_artifact"
+  artifact_sha="$(sha256sum "$temporary_artifact" | awk '{print $1}')"
+  [[ "$artifact_sha" =~ ^[0-9a-f]{64}$ ]] || fail "frontend artifact hash is invalid"
+  artifact="$ARTIFACT_ROOT/web-$target_commit-$artifact_sha.tar.gz"
+  if [[ -e "$artifact" || -L "$artifact" ]]; then
+    [[ -f "$artifact" && ! -L "$artifact" &&
+      "$(stat --format=%u "$artifact")" == "0" &&
+      "$(stat --format=%h "$artifact")" == "1" ]] ||
+      fail "existing content-addressed frontend artifact is unsafe"
+    mode="$(stat --format=%a "$artifact")"
+    (((8#$mode & 022) == 0)) || fail "existing frontend artifact is writable by other users"
+    existing_sha="$(sha256sum "$artifact" | awk '{print $1}')"
+    [[ "$existing_sha" == "$artifact_sha" ]] ||
+      fail "existing content-addressed frontend artifact is corrupt"
+    rm -f -- "$temporary_artifact"
+  else
+    # The existing production lock serializes publishers. No copy or hardlink
+    # is needed, and an unexpected destination must never be overwritten.
+    mv -T --no-clobber -- "$temporary_artifact" "$artifact"
+    [[ ! -e "$temporary_artifact" ]] || fail "frontend artifact publication conflicted"
+  fi
+  temporary_artifact=""
+  # Make archive and directory entry durable before any verified receipt.
+  sync "$artifact" "$ARTIFACT_ROOT"
+}
+
 prune_artifacts() {
-  local old_artifact protected_commits
-  local -a web_artifacts=()
+  local old_artifact protected_commits last_verified verified_commit verified_sha retained_commit candidate
+  local -a web_artifacts=() retained_paths=()
   find "$ARTIFACT_ROOT" -maxdepth 1 -type f -name 'source-*.tar' -delete
 
   # Deferred builds and failed deployments must not evict a usable
@@ -1205,12 +1241,40 @@ prune_artifacts() {
   fi
   protected_commits+=$'\n'"$target_commit"
 
+  # Pin the exact last verified bytes, not every retry of the same commit.
+  # Legacy commit-only bundles remain retained for pre-upgrade installations.
+  if ! last_verified="$(last_verified_identity)"; then
+    echo "skipping web artifact pruning: last verified identity unavailable" >&2
+    return 0
+  fi
+  if [[ -n "$last_verified" ]]; then
+    read -r verified_commit verified_sha <<< "$last_verified"
+    retained_paths+=("$ARTIFACT_ROOT/web-$verified_commit-$verified_sha.tar.gz")
+  fi
+  if [[ "${artifact_sha:-}" =~ ^[0-9a-f]{64}$ ]]; then
+    retained_paths+=("$ARTIFACT_ROOT/web-$target_commit-$artifact_sha.tar.gz")
+  fi
+
+  mapfile -t web_artifacts < <(find "$ARTIFACT_ROOT" -maxdepth 1 -type f -name 'web-*.tar.gz' -printf '%T@ %p\n' | sort -nr | cut -d' ' -f2-)
+  while IFS= read -r retained_commit; do
+    [[ "$retained_commit" =~ ^[0-9a-f]{40}$ ]] || continue
+    retained_paths+=("$ARTIFACT_ROOT/web-$retained_commit.tar.gz")
+    # Keep one newest content-addressed archive for each ordinary marker.
+    # Older failed retry variants remain subject to normal age/count pruning.
+    for candidate in "${web_artifacts[@]}"; do
+      if [[ "$candidate" == "$ARTIFACT_ROOT/web-$retained_commit-"* &&
+        "${candidate##*/}" =~ ^web-[0-9a-f]{40}-[0-9a-f]{64}\.tar\.gz$ ]]; then
+        retained_paths+=("$candidate")
+        break
+      fi
+    done
+  done <<< "$protected_commits"
+
   is_retained_web_artifact() {
-    local candidate="$1" retained_commit
-    while IFS= read -r retained_commit; do
-      [[ "$retained_commit" =~ ^[0-9a-f]{40}$ ]] || continue
-      [[ "$candidate" == "$ARTIFACT_ROOT/web-$retained_commit.tar.gz" ]] && return 0
-    done <<< "$protected_commits"
+    local candidate="$1" retained_path
+    for retained_path in "${retained_paths[@]}"; do
+      [[ "$candidate" == "$retained_path" ]] && return 0
+    done
     return 1
   }
 
@@ -1467,10 +1531,18 @@ protected_release_commits() {
   # A newer no-op or partial deploy may move every ordinary marker.
   # Keep the last fully verified release even then; this historical
   # receipt is retention evidence, never automatic rollback authority.
+  local last_verified
+  last_verified="$(last_verified_identity)" || return 1
+  if [[ -n "$last_verified" ]]; then
+    printf '%s\n' "${last_verified%% *}"
+  fi
+}
+
+last_verified_identity() {
+  local marker
   marker="$STATE_ROOT/reconcile-receipts/last-verified.json"
   if [[ -e "$marker" || -L "$marker" ]]; then
-    commit="$(
-      run_ops_python "$marker" << 'PY_LAST_VERIFIED'
+    run_ops_python "$marker" << 'PY_LAST_VERIFIED'
 import os
 import re
 import sys
@@ -1489,10 +1561,8 @@ if (type(receipt.get("schema_version")) is not int
         or receipt.get("lock_domain") != "weltgewebe-production-deployment-v1"
         or receipt.get("lock_owner_entrypoint") != "reconciler"):
     raise SystemExit("last verified deployment receipt is invalid")
-print(commit)
+print(commit, digest)
 PY_LAST_VERIFIED
-    )" || return 1
-    printf '%s\n' "$commit"
   fi
 }
 
@@ -2001,12 +2071,7 @@ PY_BASEMAP_IDENTITY
   fail "frontend basemap build identity mismatch"
 fi
 
-artifact="$ARTIFACT_ROOT/web-$target_commit.tar.gz"
-mv "$temporary_artifact" "$artifact"
-temporary_artifact=""
-chmod 0600 "$artifact"
-artifact_sha="$(sha256sum "$artifact" | awk '{print $1}')"
-[[ "$artifact_sha" =~ ^[0-9a-f]{64}$ ]] || fail "frontend artifact hash is invalid"
+publish_web_artifact
 write_state "artifact_validated" "$target_commit" "frontend artifact ready"
 
 current_main="$(fetch_main)"

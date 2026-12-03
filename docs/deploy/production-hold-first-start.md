@@ -550,3 +550,14 @@ Adoption bleiben notwendige Integrationsarbeiten. Der bestehende
 Deploy-Helper erzwingt Main und kann keinen älteren gesunden Release
 als Rollback aktivieren; ein bloßer alter SHA ist deshalb kein
 funktionsfähiger Rückfallplan.
+
+### Exakte Web-Artefaktidentität für den Rückfall
+
+Neue Web-Archive werden im vorhandenen Artefaktverzeichnis nach Commit und
+SHA-256 benannt. Ein erneuter Build desselben Commits überschreibt daher keine
+bereits geprüften Bytes. Identische Archive werden wiederverwendet; ein
+vorhandenes unsicheres oder beschädigtes Archiv wird nicht überschrieben.
+Die Bereinigung erhält exakt das im letzten verifizierten Receipt genannte
+Archiv sowie die neueste Variante je geschütztem Commit und vorhandene alte
+Commit-only-Archive. Weitere Varianten unterliegen weiterhin der bisherigen
+Alters- und Anzahlgrenze. Das ist Aufbewahrung, keine Rückfallfreigabe.
