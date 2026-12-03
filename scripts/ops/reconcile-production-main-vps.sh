@@ -1648,6 +1648,7 @@ preflight_main="$(git -C "$SOURCE_CHECKOUT" ls-remote --exit-code origin refs/he
 # Any malformed/withdrawn HOLD remains fatal through the preceding --preflight.
 approval_error=""
 routine_lock_held=false
+admitted_routine_commit=""
 if ! approval_error="$(python3 -I "$AUTHORIZER" --commit "$preflight_main" 2>&1)"; then
   approved_commit="$(python3 -I "$AUTHORIZER" --approved-commit)" ||
     fail "production HOLD approval could not be revalidated"
@@ -1677,6 +1678,7 @@ if ! approval_error="$(python3 -I "$AUTHORIZER" --commit "$preflight_main" 2>&1)
     echo "production_reconcile=awaiting_approval reason=routine_admission_rejected approved=$approved_commit remote=$preflight_main no_deploy_effects=true"
     exit "$EXIT_APPROVAL_PENDING"
   fi
+  admitted_routine_commit="$preflight_main"
 fi
 # Admission must bind the OCI digest from immutable source bytes before
 # shared state directories, tracking refs, timers, locks or Docker effects.
@@ -1887,6 +1889,21 @@ if "$LIVE_VERIFIER" \
   fi
 fi
 
+# An already-admitted target may have failed on a previous invocation.
+# Refresh exact CI and recovery before trying to change the live release again.
+# The healthy no-op path above never spends additional GitHub API calls.
+approved_commit="$(python3 -I "$AUTHORIZER" --approved-commit)" ||
+  fail "production HOLD approval could not be revalidated before mutation"
+[[ "$approved_commit" =~ ^[0-9a-f]{40}$ ]] ||
+  fail "production HOLD approved commit projection is invalid"
+if [[ "$target_commit" != "$approved_commit" && "$target_commit" != "$admitted_routine_commit" ]]; then
+  if ! python3 -I "$AUTHORIZER" --admit-routine "$target_commit" \
+    --source-repository "$SOURCE_CHECKOUT" --production-lock-file "$PRODUCTION_LOCK_FILE"; then
+    write_state "deferred" "$target_commit" "routine admission refresh rejected before mutation"
+    echo "production_reconcile=awaiting_approval reason=routine_refresh_rejected approved=$approved_commit remote=$target_commit no_deploy_effects=true"
+    exit "$EXIT_APPROVAL_PENDING"
+  fi
+fi
 python3 -I "$AUTHORIZER" --commit "$target_commit" \
   --image-digest "${expected_schauwerk_image_ref##*@}" ||
   fail "production HOLD was withdrawn before build-cache or release mutation"

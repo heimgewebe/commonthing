@@ -92,14 +92,21 @@ Produktionslock: Nachfolger des freigegebenen Commits (und der letzten
 Routinezulassung), ausschließlich reguläre Dateien unter `apps/web/src/`,
 `apps/web/tests/` oder die bestehende Performance-Policy (ausgenommen
 Authentifizierungs- und Service-Worker-Einstiegspfade), unveränderter
-Schaubild-OCI-Digest, erfolgreiche exakte Main-Push-CI sowie frische vorhandene
-lokale Backup- und Restore-Belege (26 beziehungsweise 192 Stunden).
+Schaubild-OCI-Digest, erfolgreiche exakte Main-Push-CI einschließlich des
+Required-Merge-Gate-Jobs im jüngsten Attempt sowie tatsächlich adoptierte
+native externe Recovery (36 Stunden für Backup und Pull, 48 Stunden für
+Restore-Evidenz) und lokale Backup- und Restore-Belege (26 beziehungsweise
+192 Stunden).
 GitHub-Störung, fehlende CI, Scope- oder Recovery-Abweichung lassen den alten
 Stand aktiv; besondere Releases benötigen weiterhin eine exakte Entscheidung.
 
 Die automatisch erzeugte, root-eigene Datei
 `/etc/weltgewebe/production-routine-release.json` bindet genau einen Zielcommit
-und CI-Lauf an den Hash der unveränderten Operatorentscheidung. Alle bestehenden
+und den exakten CI-Lauf, Attempt und Gate-Job sowie die Hashes des adoptierten
+Recovery-Bundles und der gelesenen lokalen Manifest-/Restore-Belege an die
+unveränderte Operatorentscheidung. V1-Receipts bleiben historische
+Abstammungsevidenz, autorisieren aber nach Adoption des neuen Verifiers
+keine erneute Bereitstellung. Alle bestehenden
 Deploy-Helfer prüfen den Zielcommit weiterhin exakt. Der Reconciler ändert
 niemals die Operatorentscheidung selbst. Eine Änderung, Rücknahme oder das
 Entfernen der Root-Freigabe entwertet die abgeleitete Zulassung sofort bei
@@ -508,11 +515,17 @@ exakten jüngsten Main-Push-Attempts. Die GitHub-Jobs-Antwort muss vollständig
 sein; Job, Run-ID, Attempt, Head-SHA und Erfolg müssen übereinstimmen.
 Ein erneutes Lesen des Run-Zustands verweigert Zulassung bei einem
 zwischenzeitlich begonnenen oder abgeschlossenen neueren Attempt.
-Der bestehende `verify_main_ci`-Pfad der v1-Routinezulassung bleibt bei
-einer exakten Run-Abfrage und unverändertem Receipt (CI-Run-ID).
-Vor Adoption des stärkeren Gates sind Abfragebudget, Authentisierung
-und der exakte Jobname im realen Reconciler nachzuweisen. Dies ist keine
-zusätzliche Review- oder manuelle Freigabeanforderung.
+Die Routinezulassung verwendet im V2-Receipt nun die exakte Run-ID, den
+Attempt und die Gate-Job-ID. Der öffentliche GitHub-API-Pfad wurde von
+commonserver ohne zusätzliche Zugangsdaten erfolgreich geprüft (Main
+`d04b6fef`, Run 47062202582, Attempt 1, Gate-Job 144109604916). Bei
+fehlender Recovery wird keine CI-Abfrage ausgeführt; ein noch nicht
+erfolgreicher Run benötigt nur eine Abfrage, ein erfolgreicher regulärer
+Zulassungsversuch drei. Gesunde No-op-Beobachtungen benötigen keine
+erneute CI-Abfrage. Vor einem erneuten Routine-Deployment nach Fehlschlag
+oder Identitätsdrift prüft der Reconciler die Zulassung unter demselben
+Produktionslock neu. Der Timer bleibt unverändert. Kein neuer Token,
+keine zusätzliche Review- oder manuelle Freigabeanforderung.
 
 `verify_standing_recovery` verbindet die vom Produktionsoperator adoptierte native Restic-
 und PostgreSQL-Evidenz mit dem bereits vorhandenen lokalen Backup- und
@@ -527,8 +540,10 @@ Restic-Snapshot gebundener Pull die 36-Stunden-Grenze erfüllt, ist
 zusätzliche aktuelle, adoptierte Pull-Evidenz erforderlich; der
 Kandidat behauptet diese derzeit nicht.
 
-Der neue Recovery-Evaluator ist noch nicht an aktive Routinezulassung
-angeschlossen. Dauerhaftes Root-Opt-in, tatsächlich gesunde Baseline,
+Der Recovery-Evaluator ist im Quellcode mit der bestehenden eng begrenzten
+UI-Routinezulassung verbunden; die produktive Adoption steht aus.
+Die weitergehende stehende Freigabe für reguläre Backend-/Renderer-Releases,
+tatsächlich gesunde Baseline,
 Kompatibilitäts- und Rückfallnachweis, OCI-Evidenz und produktive
 Adoption bleiben notwendige Integrationsarbeiten. Der bestehende
 Deploy-Helper erzwingt Main und kann keinen älteren gesunden Release

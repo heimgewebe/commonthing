@@ -1404,10 +1404,11 @@ class DeployExactCommitIntegrationTests(unittest.TestCase):
         insertion = 'if __name__ == "__main__":'
         self.assertEqual(checker.count(insertion), 1)
         checker = checker.replace(insertion, (
-            "def verify_local_recovery(*args, **kwargs):\n"
-            "    return None\n"
-            "def verify_main_ci(commit):\n"
-            "    return 123\n\n"
+            "def verify_standing_recovery(*args, **kwargs):\n"
+            "    return {'bundle_sha256': 'a' * 64, 'local_recovery': "
+            "{'backup_manifest_sha256': 'b' * 64, 'restore_proof_sha256': 'c' * 64}}\n"
+            "def verify_required_main_ci(commit):\n"
+            "    return {'ci_run_id': 123, 'ci_run_attempt': 2, 'required_gate_job_id': 456}\n\n"
         ) + insertion)
         self.install_root_text(self.test_hold_checker, checker)
         run(self.privileged(["chmod", "0755", str(self.test_hold_checker)]))
@@ -1421,15 +1422,50 @@ class DeployExactCommitIntegrationTests(unittest.TestCase):
         self.assertNotEqual(self.commit, baseline)
         self.make_artifact()
         result = self.reconcile_stale_public_commit(deploy_helper=self.test_deploy_script)
-        self.restore_test_ownership()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("production_routine_release=admitted", result.stdout)
         self.assertIn("production_reconcile=verified", result.stdout)
-        self.assertEqual(json.loads(self.hold_file.read_text()), root_grant)
-        receipt = json.loads((self.hold_file.parent / "production-routine-release.json").read_text())
+        self.assertEqual(json.loads(run(self.privileged(["cat", str(self.hold_file)])).stdout), root_grant)
+        receipt = json.loads(run(self.privileged(["cat", str(self.hold_file.parent / "production-routine-release.json")])).stdout)
         self.assertEqual(receipt["commit"], self.commit)
         self.assertEqual(receipt["ci_run_id"], 123)
-        self.assertTrue((self.root / "deploy-complete").exists())
+        self.assertEqual(receipt["ci_run_attempt"], 2)
+        self.assertEqual(receipt["required_gate_job_id"], 456)
+        self.assertEqual(receipt["recovery_bundle_sha256"], "a" * 64)
+        self.assertEqual(receipt["local_backup_manifest_sha256"], "b" * 64)
+        self.assertEqual(receipt["local_restore_proof_sha256"], "c" * 64)
+        marker = self.root / "deploy-complete"
+        self.assertTrue(marker.exists())
+        receipt_path = self.hold_file.parent / "production-routine-release.json"
+        admitted_bytes = run(self.privileged(["cat", str(receipt_path)])).stdout
+        log = self.root / "weltgewebe-up.log"
+        previous_calls = run(self.privileged(["cat", str(log)])).stdout
+
+        # Recovery may go stale after a successful admission. The unchanged
+        # healthy deployment needs no API call or new admission, but a retry
+        # with live identity drift must verify current evidence again.
+        checker = run(self.privileged(["cat", str(self.test_hold_checker)])).stdout
+        checker = checker.replace(insertion, (
+            "def verify_standing_recovery(*args, **kwargs):\n"
+            "    raise HoldReleaseError('fixture stale recovery')\n\n"
+        ) + insertion)
+        self.install_root_text(self.test_hold_checker, checker)
+        run(self.privileged(["chmod", "0755", str(self.test_hold_checker)]))
+        result = self.reconcile_existing_public_commit(extra_env={"PUBLIC_COMMIT": self.commit})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("production_reconcile=noop", result.stdout)
+        self.assertEqual(run(self.privileged(["cat", str(receipt_path)])).stdout, admitted_bytes)
+        self.assertEqual(run(self.privileged(["cat", str(log)])).stdout, previous_calls)
+
+        run(self.privileged(["rm", "--", str(marker)]))
+        result = self.reconcile_stale_public_commit(deploy_helper=self.test_deploy_script)
+        self.assertEqual(result.returncode, 76, result.stdout + result.stderr)
+        self.assertIn("reason=routine_refresh_rejected", result.stdout)
+        self.assertIn("fixture stale recovery", result.stderr)
+        self.assertEqual(run(self.privileged(["cat", str(receipt_path)])).stdout, admitted_bytes)
+        self.assertEqual(run(self.privileged(["cat", str(log)])).stdout, previous_calls)
+        self.assertFalse(marker.exists())
+        self.restore_test_ownership()
 
     def test_reconciler_repairs_same_commit_regional_public_bundle(self) -> None:
         marker = self.root / "deploy-complete"
