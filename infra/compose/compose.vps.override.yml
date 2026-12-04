@@ -113,7 +113,8 @@ services:
         target: /run/forgejo-frontdoor
         read_only: true
         bind:
-          create_host_path: false
+          # A cold Commonthing restore must not require Forgejo.
+          create_host_path: true
     environment:
       WELTGEWEBE_BUILD: ${WELTGEWEBE_BUILD:?WELTGEWEBE_BUILD must be set}
     # Caddy sits only on `ingress`, so `api` and `schaubild` resolve to their

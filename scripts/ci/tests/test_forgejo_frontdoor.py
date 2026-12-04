@@ -39,7 +39,7 @@ class ForgejoFrontdoorTests(unittest.TestCase):
             "source": "/var/lib/forgejo-course/frontdoor",
             "target": "/run/forgejo-frontdoor",
             "read_only": True,
-            "bind": {"create_host_path": False},
+            "bind": {"create_host_path": True},
         }])
         self.assertTrue(all(
             "/run/forgejo-frontdoor" not in str(service.get("volumes", []))
