@@ -876,6 +876,8 @@ class SchaubildProducerEvidenceTests(unittest.TestCase):
             with self.subTest(change=change):
                 with self.assertRaises(verifier.HoldReleaseError):
                     verifier._select_schaubild_publish_run({"workflow_runs": [{**run, **change}]}, COMMIT)
+        with self.assertRaisesRegex(verifier.HoldReleaseError, "ambiguous"):
+            verifier._select_schaubild_publish_run({"workflow_runs": [run, {**run, "id": 99}]}, COMMIT)
         newer = {**run, "run_attempt": 3, "status": "in_progress", "conclusion": None}
         with self.assertRaises(verifier.HoldReleaseError):
             verifier._select_schaubild_publish_run({"workflow_runs": [run, newer]}, COMMIT)
@@ -886,6 +888,14 @@ class SchaubildProducerEvidenceTests(unittest.TestCase):
                 ]}
                 with self.assertRaises(verifier.HoldReleaseError):
                     verifier._verify_schaubild_publish_jobs(bad_jobs, COMMIT, 13, 2)
+
+    def test_invalid_registry_reference_and_plain_http_fail_before_network(self):
+        with mock.patch.object(verifier.urllib.request, "build_opener") as opener:
+            with self.assertRaises(verifier.HoldReleaseError):
+                verifier._read_public_release_bytes("http://ghcr.io/v2/")
+            with self.assertRaises(verifier.HoldReleaseError):
+                verifier._verify_schaubild_registry("../other", IMAGE)
+            opener.assert_not_called()
 
     def test_publish_rerun_during_registry_verification_is_rejected(self):
         paths, read, digest, _, run, _ = self.fixture()

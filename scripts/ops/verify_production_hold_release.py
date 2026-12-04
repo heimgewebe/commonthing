@@ -675,6 +675,8 @@ class _HttpsOnlyRedirect(urllib.request.HTTPRedirectHandler):
 def _read_public_release_bytes(url: str, *, accept: str = "application/json",
                                registry_token: str | None = None,
                                maximum: int = _PUBLIC_EVIDENCE_MAX) -> bytes:
+    if urllib.parse.urlsplit(url).scheme != "https":
+        raise HoldReleaseError("producer evidence URL must use HTTPS")
     request = urllib.request.Request(url, headers={
         "Accept": accept, "User-Agent": "commonthing-production-reconciler",
         "Accept-Encoding": "identity",
@@ -724,7 +726,11 @@ def _select_schaubild_publish_run(payload: dict, source_commit: str) -> dict:
     ]
     if not exact:
         raise HoldReleaseError("exact Schaubild producer publish missing")
-    latest = max(exact, key=lambda run: (run["run_number"], run["run_attempt"]))
+    order = max((run["run_number"], run["run_attempt"]) for run in exact)
+    newest = [run for run in exact if (run["run_number"], run["run_attempt"]) == order]
+    if len(newest) != 1:
+        raise HoldReleaseError("latest exact Schaubild producer publish ambiguous")
+    latest = newest[0]
     if latest.get("status") != "completed" or latest.get("conclusion") != "success":
         raise HoldReleaseError("latest exact Schaubild producer publish not successful")
     return latest
@@ -770,6 +776,8 @@ def _oci_descriptor(value: object, media_types: tuple[str, ...]) -> tuple[str, i
 
 
 def _verify_schaubild_registry(source_commit: str, expected_digest: str) -> dict[str, str]:
+    if not SHA40.fullmatch(source_commit) or not DIGEST.fullmatch(expected_digest):
+        raise HoldReleaseError("Schaubild registry reference invalid")
     token_url = "https://ghcr.io/token?" + urllib.parse.urlencode({
         "service": "ghcr.io", "scope": "repository:" + _SCHAUWERK_OCI + ":pull",
     })
@@ -782,8 +790,8 @@ def _verify_schaubild_registry(source_commit: str, expected_digest: str) -> dict
     def manifest(reference: str, size: int | None = None) -> tuple[bytes, dict]:
         raw = _read_public_release_bytes(registry + "/manifests/" + reference,
                                          accept=_OCI_ACCEPT, registry_token=token)
-        if (DIGEST.fullmatch(reference) and _oci_digest(raw) != reference
-                or size is not None and len(raw) != size):
+        if ((DIGEST.fullmatch(reference) and _oci_digest(raw) != reference)
+                or (size is not None and len(raw) != size)):
             raise HoldReleaseError("Schaubild OCI manifest bytes do not match descriptor")
         value = _release_json(raw)
         if type(value.get("schemaVersion")) is not int or value["schemaVersion"] != 2:
