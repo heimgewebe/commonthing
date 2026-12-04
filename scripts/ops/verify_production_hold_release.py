@@ -20,6 +20,7 @@ import sys
 import tempfile
 import urllib.error
 import urllib.request
+import urllib.parse
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -189,9 +190,9 @@ LOCK_SOURCE_FIELDS = frozenset({
 })
 
 
-def read_locked_image_digest(
+def read_locked_image_identity(
     source_repository: Path, commit: str, *, expected_uid: int = 0,
-) -> str:
+) -> dict[str, str]:
     """Read the exact Git object, not a mutable worktree or caller-supplied digest.
 
     The commit object must already exist locally. The production reconciler
@@ -308,8 +309,13 @@ def read_locked_image_digest(
     digest = record["image_digest"]
     if not isinstance(digest, str) or not DIGEST.fullmatch(digest):
         raise HoldReleaseError("source commit lock OCI digest is invalid")
-    return digest
+    return record
 
+
+def read_locked_image_digest(
+    source_repository: Path, commit: str, *, expected_uid: int = 0,
+) -> str:
+    return read_locked_image_identity(source_repository, commit, expected_uid=expected_uid)["image_digest"]
 
 
 def _grant_sha256(grant: dict[str, object]) -> str:
@@ -638,6 +644,240 @@ def verify_required_main_ci(commit: str) -> dict[str, int]:
     if (current["id"], current["run_attempt"]) != (run_id, attempt):
         raise HoldReleaseError("exact main CI attempt changed during verification")
     return {"ci_run_id": run_id, "ci_run_attempt": attempt, "required_gate_job_id": gate_id}
+
+
+# Read-only producer evidence: never changes the HOLD or registry.
+_SCHAUWERK_REPO = "heimgewebe/schauwerk"
+_SCHAUWERK_OCI = "heimgewebe/schauwerk-schaubild"
+_OCI_MANIFEST_TYPES = (
+    "application/vnd.oci.image.manifest.v1+json",
+    "application/vnd.docker.distribution.manifest.v2+json",
+)
+_OCI_INDEX_TYPES = (
+    "application/vnd.oci.image.index.v1+json",
+    "application/vnd.docker.distribution.manifest.list.v2+json",
+)
+_OCI_CONFIG_TYPES = (
+    "application/vnd.oci.image.config.v1+json",
+    "application/vnd.docker.container.image.v1+json",
+)
+_OCI_ACCEPT = ", ".join((*_OCI_INDEX_TYPES, *_OCI_MANIFEST_TYPES))
+_PUBLIC_EVIDENCE_MAX = 2 * 1024 * 1024
+
+
+class _HttpsOnlyRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if urllib.parse.urlsplit(newurl).scheme != "https":
+            raise HoldReleaseError("producer evidence redirect must remain HTTPS")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _read_public_release_bytes(url: str, *, accept: str = "application/json",
+                               registry_token: str | None = None,
+                               maximum: int = _PUBLIC_EVIDENCE_MAX) -> bytes:
+    if urllib.parse.urlsplit(url).scheme != "https":
+        raise HoldReleaseError("producer evidence URL must use HTTPS")
+    request = urllib.request.Request(url, headers={
+        "Accept": accept, "User-Agent": "commonthing-production-reconciler",
+        "Accept-Encoding": "identity",
+    })
+    if registry_token is not None:
+        # Anonymous, repository-scoped read token; do not forward it to a
+        # redirected blob-storage URL.
+        if urllib.parse.urlsplit(url).netloc != "ghcr.io":
+            raise HoldReleaseError("registry evidence token scope invalid")
+        request.add_unredirected_header("Authorization", "Bearer " + registry_token)
+    try:
+        opener = urllib.request.build_opener(_HttpsOnlyRedirect())
+        with opener.open(request, timeout=12) as response:
+            raw = response.read(maximum + 1)
+    except (OSError, ValueError, urllib.error.URLError) as exc:
+        raise HoldReleaseError("public producer evidence unavailable") from exc
+    if not 1 <= len(raw) <= maximum:
+        raise HoldReleaseError("public producer evidence exceeds size budget or is empty")
+    return raw
+
+
+def _release_json(raw: bytes) -> dict:
+    try:
+        value = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_pairs)
+    except (UnicodeError, ValueError) as exc:
+        raise HoldReleaseError("public producer evidence JSON invalid") from exc
+    if not isinstance(value, dict):
+        raise HoldReleaseError("public producer evidence must be an object")
+    return value
+
+
+def _select_schaubild_publish_run(payload: dict, source_commit: str) -> dict:
+    runs = payload.get("workflow_runs")
+    if not isinstance(runs, list):
+        raise HoldReleaseError("producer workflow response invalid")
+    exact = [
+        run for run in runs if isinstance(run, dict)
+        and run.get("head_sha") == source_commit
+        and run.get("head_branch") == "main"
+        and run.get("event") == "workflow_dispatch"
+        and run.get("path") == ".github/workflows/native-schaubild-image.yml"
+        and all(isinstance(run.get(key), dict)
+                and run[key].get("full_name") == _SCHAUWERK_REPO
+                for key in ("repository", "head_repository"))
+    ]
+    if not exact:
+        raise HoldReleaseError("exact Schaubild producer publish missing")
+    # Never discard a matching run with an invalid identity and silently
+    # select an older successful run: its ordering cannot be established.
+    if any(not all(type(run.get(key)) is int and run[key] > 0
+                   for key in ("id", "run_number", "run_attempt"))
+           for run in exact):
+        raise HoldReleaseError("exact Schaubild producer publish identity invalid")
+    order = max((run["run_number"], run["run_attempt"]) for run in exact)
+    newest = [run for run in exact if (run["run_number"], run["run_attempt"]) == order]
+    if len(newest) != 1:
+        raise HoldReleaseError("latest exact Schaubild producer publish ambiguous")
+    latest = newest[0]
+    if latest.get("status") != "completed" or latest.get("conclusion") != "success":
+        raise HoldReleaseError("latest exact Schaubild producer publish not successful")
+    return latest
+
+
+def _verify_schaubild_publish_jobs(payload: dict, source_commit: str,
+                                  run_id: int, attempt: int) -> dict[str, int]:
+    jobs = payload.get("jobs")
+    count = payload.get("total_count")
+    if (not isinstance(jobs, list) or type(count) is not int
+            or not 1 <= count <= 100 or count != len(jobs)):
+        raise HoldReleaseError("Schaubild producer jobs response incomplete")
+    result = {}
+    for name in ("build-smoke", "publish"):
+        matches = [job for job in jobs if isinstance(job, dict) and job.get("name") == name]
+        if len(matches) != 1:
+            raise HoldReleaseError("Schaubild producer job missing or ambiguous: " + name)
+        job = matches[0]
+        if (job.get("head_sha") != source_commit
+                or type(job.get("run_id")) is not int or job["run_id"] != run_id
+                or type(job.get("run_attempt")) is not int or job["run_attempt"] != attempt
+                or type(job.get("id")) is not int or job["id"] <= 0
+                or job.get("status") != "completed" or job.get("conclusion") != "success"):
+            raise HoldReleaseError("Schaubild producer job not successful: " + name)
+        result[name] = job["id"]
+    if len(set(result.values())) != 2:
+        raise HoldReleaseError("Schaubild producer job identities ambiguous")
+    return result
+
+
+def _oci_digest(raw: bytes) -> str:
+    return "sha256:" + hashlib.sha256(raw).hexdigest()
+
+
+def _oci_descriptor(value: object, media_types: tuple[str, ...]) -> tuple[str, int]:
+    if (not isinstance(value, dict) or value.get("mediaType") not in media_types
+            or not isinstance(value.get("digest"), str)
+            or not DIGEST.fullmatch(value["digest"])
+            or type(value.get("size")) is not int
+            or not 1 <= value["size"] <= _PUBLIC_EVIDENCE_MAX):
+        raise HoldReleaseError("Schaubild OCI descriptor invalid")
+    return value["digest"], value["size"]
+
+
+def _verify_schaubild_registry(source_commit: str, expected_digest: str) -> dict[str, str]:
+    if not SHA40.fullmatch(source_commit) or not DIGEST.fullmatch(expected_digest):
+        raise HoldReleaseError("Schaubild registry reference invalid")
+    token_url = "https://ghcr.io/token?" + urllib.parse.urlencode({
+        "service": "ghcr.io", "scope": "repository:" + _SCHAUWERK_OCI + ":pull",
+    })
+    token = _release_json(_read_public_release_bytes(token_url, maximum=65536)).get("token")
+    if (not isinstance(token, str) or not 1 <= len(token) <= 16384
+            or any(ord(char) < 33 or ord(char) > 126 for char in token)):
+        raise HoldReleaseError("public registry read token invalid")
+    registry = "https://ghcr.io/v2/" + _SCHAUWERK_OCI
+
+    def manifest(reference: str, size: int | None = None) -> tuple[bytes, dict]:
+        raw = _read_public_release_bytes(registry + "/manifests/" + reference,
+                                         accept=_OCI_ACCEPT, registry_token=token)
+        if ((DIGEST.fullmatch(reference) and _oci_digest(raw) != reference)
+                or (size is not None and len(raw) != size)):
+            raise HoldReleaseError("Schaubild OCI manifest bytes do not match descriptor")
+        value = _release_json(raw)
+        if type(value.get("schemaVersion")) is not int or value["schemaVersion"] != 2:
+            raise HoldReleaseError("Schaubild OCI manifest schema invalid")
+        return raw, value
+
+    tag_raw, _ = manifest(source_commit)
+    exact_raw, image = manifest(expected_digest)
+    if _oci_digest(tag_raw) != expected_digest or tag_raw != exact_raw:
+        raise HoldReleaseError("Schaubild producer commit tag differs from locked digest")
+    selected = expected_digest
+    if image.get("mediaType") in _OCI_INDEX_TYPES:
+        manifests = image.get("manifests")
+        if not isinstance(manifests, list):
+            raise HoldReleaseError("Schaubild OCI index invalid")
+        matches = [
+            item for item in manifests if isinstance(item, dict)
+            and isinstance(item.get("platform"), dict)
+            and item["platform"].get("os") == "linux"
+            and item["platform"].get("architecture") == "amd64"
+        ]
+        if len(matches) != 1:
+            raise HoldReleaseError("Schaubild OCI linux/amd64 image missing or ambiguous")
+        selected, size = _oci_descriptor(matches[0], _OCI_MANIFEST_TYPES)
+        _, image = manifest(selected, size)
+    if image.get("mediaType") not in _OCI_MANIFEST_TYPES:
+        raise HoldReleaseError("Schaubild OCI image manifest type invalid")
+    config_digest, config_size = _oci_descriptor(image.get("config"), _OCI_CONFIG_TYPES)
+    config_raw = _read_public_release_bytes(registry + "/blobs/" + config_digest,
+                                            registry_token=token)
+    if len(config_raw) != config_size or _oci_digest(config_raw) != config_digest:
+        raise HoldReleaseError("Schaubild OCI config bytes do not match descriptor")
+    config = _release_json(config_raw)
+    labels = config.get("config")
+    labels = labels.get("Labels") if isinstance(labels, dict) else None
+    if (config.get("os") != "linux" or config.get("architecture") != "amd64"
+            or not isinstance(labels, dict)
+            or labels.get("org.opencontainers.image.source") != "https://github.com/" + _SCHAUWERK_REPO
+            or labels.get("org.opencontainers.image.revision") != source_commit):
+        raise HoldReleaseError("Schaubild OCI platform or source labels do not match lock")
+    return {"manifest_digest": selected, "config_digest": config_digest}
+
+
+def verify_standing_schaubild_release(repository: Path, target: str,
+                                     *, expected_uid: int = 0) -> dict[str, object]:
+    """Bind the exact consumer Git lock to real producer and immutable OCI bytes.
+
+    This is release evidence only: no deployment, grant or recovery decision.
+    """
+    lock = read_locked_image_identity(repository, target, expected_uid=expected_uid)
+    source_commit = lock["source_commit"]
+    digest = lock["image_digest"]
+    runs_url = (
+        "https://api.github.com/repos/" + _SCHAUWERK_REPO
+        + "/actions/workflows/native-schaubild-image.yml/runs?"
+        + urllib.parse.urlencode({"head_sha": source_commit, "branch": "main",
+                                  "event": "workflow_dispatch", "per_page": 10})
+    )
+
+    def latest() -> dict:
+        return _select_schaubild_publish_run(_release_json(
+            _read_public_release_bytes(runs_url, accept="application/vnd.github+json")
+        ), source_commit)
+
+    run = latest()
+    run_id, attempt = run["id"], run["run_attempt"]
+    jobs_url = (f"https://api.github.com/repos/{_SCHAUWERK_REPO}/actions/runs/"
+                f"{run_id}/attempts/{attempt}/jobs?per_page=100")
+    jobs = _verify_schaubild_publish_jobs(_release_json(
+        _read_public_release_bytes(jobs_url, accept="application/vnd.github+json")
+    ), source_commit, run_id, attempt)
+    registry = _verify_schaubild_registry(source_commit, digest)
+    current = latest()
+    if (current["id"], current["run_attempt"]) != (run_id, attempt):
+        raise HoldReleaseError("Schaubild producer publish attempt changed during verification")
+    return {
+        "consumer_commit": target, "source_commit": source_commit,
+        "image_digest": digest, **registry, "platform": "linux/amd64",
+        "producer_run_id": run_id, "producer_run_attempt": attempt,
+        "build_smoke_job_id": jobs["build-smoke"], "publish_job_id": jobs["publish"],
+        "release_authorized": False,
+    }
 
 
 def verify_main_ci(commit: str) -> int:
