@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import re
 import shlex
@@ -76,6 +77,99 @@ class ProductionReconcilerContractTests(unittest.TestCase):
             )
             self.assertEqual(result.stdout.strip(), "trusted")
             self.assertFalse(marker.exists())
+
+    def test_recovery_import_bootstrap_is_separate_from_release(self) -> None:
+        installer = self.read("scripts/ops/install-production-reconciler.sh")
+        self.assertIn("--recovery-import-only cannot be combined with deployment modes", installer)
+        gate = installer.index("if ((RECOVERY_IMPORT_ONLY == 0)); then")
+        branch = installer.index("if ((RECOVERY_IMPORT_ONLY == 1)); then")
+        self.assertIn('python3 -I "$authorization_checker" --commit "$COMMIT"', installer[gate:branch])
+        self.assertIn("prepare_recovery_import\n  exit 0", installer[branch:])
+        self.assertLess(branch, installer.index('timer_was_enabled=0'))
+        self.assertLess(branch, installer.index('systemctl disable --now'))
+        self.assertLess(branch, installer.index('atomic_install "$staging/weltgewebe-verify-production-hold-release"'))
+        function = installer[installer.index("prepare_recovery_import() ("):branch]
+        self.assertNotIn("systemctl", function)
+        self.assertNotIn("sudoers", function)
+        self.assertNotIn("production-hold-release.json", function)
+        self.assertNotIn("production-recovery-signer.json", function)
+
+    def test_recovery_import_bootstrap_exact_source_and_fail_closed(self) -> None:
+        installer = self.read("scripts/ops/install-production-reconciler.sh")
+        start = installer.index("prepare_recovery_import() (")
+        end = installer.index("if ((RECOVERY_IMPORT_ONLY == 1)); then", start)
+        function = installer[start:end]
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            repo = root / "repo"
+            repo.mkdir()
+            destination = root / "trusted"
+            destination.mkdir()
+            target = destination / "weltgewebe-recovery-import-verifier"
+            target.write_bytes(b"old")
+            source = repo / "scripts/ops/verify_production_hold_release.py"
+            source.parent.mkdir(parents=True)
+            def git(*args: str) -> str:
+                return subprocess.check_output(
+                    ["git", "-C", str(repo), *args], text=True,
+                    stderr=subprocess.DEVNULL,
+                ).strip()
+            git("init", "-b", "main")
+            git("config", "user.name", "Recovery fixture")
+            git("config", "user.email", "recovery@example.invalid")
+            git("remote", "add", "origin", str(repo))
+
+            def commit(content: str) -> str:
+                source.write_text(content, encoding="utf-8")
+                git("add", "scripts/ops/verify_production_hold_release.py")
+                git("commit", "-m", "fixture")
+                return git("rev-parse", "HEAD")
+
+            def run(revision: str, *, trusted: bool = True) -> subprocess.CompletedProcess[str]:
+                # Redirect only the hard-coded destination in this test fixture.
+                # Production has no destination parameter. The root-owned
+                # ancestor guard is exercised by existing installer tests.
+                isolated = function.replace(
+                    '"/usr/local/libexec/weltgewebe-recovery-import-verifier"',
+                    shlex.quote(str(target)),
+                )
+                guard = '[[ "$1" == ' + shlex.quote(str(destination)) + ' ]]'
+                if not trusted:
+                    guard = "return 1"
+                script = (
+                    "set -Eeuo pipefail\n"
+                    "fail() { echo \"$*\" >&2; exit 1; }\n"
+                    "require_root_trusted_git_directory_chain() { " + guard + "; }\n"
+                    + isolated
+                    + "\nREPO_DIR=" + shlex.quote(str(repo))
+                    + "\nCOMMIT=" + shlex.quote(revision)
+                    + "\nprepare_recovery_import\n"
+                )
+                return subprocess.run(
+                    ["bash", "-c", script], text=True, capture_output=True,
+                    check=False,
+                )
+
+            approved = "# --adopt-external-recovery\nprint('reviewed')\n"
+            revision = commit(approved)
+            # The installer must read the commit object, never mutable worktree bytes.
+            source.write_text("raise RuntimeError('unreviewed')\n", encoding="utf-8")
+            self.assertNotEqual(run(revision, trusted=False).returncode, 0)
+            self.assertEqual(target.read_bytes(), b"old")
+            passed = run(revision)
+            self.assertEqual(passed.returncode, 0, passed.stderr)
+            self.assertIn("release_authorized=false", passed.stdout)
+            self.assertEqual(target.read_text(encoding="utf-8"), approved)
+            self.assertEqual(target.stat().st_mode & 0o777, 0o644)
+
+            missing = commit("print('no import')\n")
+            self.assertNotEqual(run(missing).returncode, 0)
+            broken = commit("# --adopt-external-recovery\nnot valid python !\n")
+            self.assertNotEqual(run(broken).returncode, 0)
+            # Main advanced: the former valid commit may not be republished.
+            self.assertNotEqual(run(revision).returncode, 0)
+            self.assertEqual(target.read_text(encoding="utf-8"), approved)
+            self.assertEqual(list(destination.iterdir()), [target])
 
     def test_deploy_helper_rechecks_main_after_public_readback(self) -> None:
         script = self.read("scripts/ops/deploy-exact-commit-vps.sh")
@@ -553,6 +647,322 @@ cleanup
             self.assertIn("not exclusively owned and protected", result.stderr)
             self.assertTrue(unsafe.exists())
 
+    def fixture_receipt_python(self) -> str:
+        # Production uses uid 0. Exercise the same descriptor-bound reader
+        # and writer in a non-root temporary test directory.
+        code = (
+            "import functools,os,sys;"
+            "sys.path.insert(0,os.environ['WELTGEWEBE_OPS_SCRIPT_DIR']);"
+            "import weltgewebe_secure_receipt_io as io;"
+            "io.read_secure_json=functools.partial(io.read_secure_json,expected_uid=os.getuid());"
+            "io.write_secure_json=functools.partial(io.write_secure_json,expected_uid=os.getuid());"
+            "exec(compile(sys.stdin.read(),'<receipt-fixture>','exec'))"
+        )
+        return (
+            "run_ops_python() { WELTGEWEBE_OPS_SCRIPT_DIR="
+            + shlex.quote(str(ROOT / "scripts/ops")) + " "
+            + shlex.quote(sys.executable) + " -I -c " + shlex.quote(code)
+            + ' "$@"; }'
+        )
+
+    def run_artifact_retention(self, root: Path) -> subprocess.CompletedProcess[str]:
+        script = self.read("scripts/ops/reconcile-production-main-vps.sh")
+        artifact_functions = script[
+            script.index("prune_artifacts() {"):
+            script.index("\nprune_deploy_contention_receipts() {")
+        ]
+        release_functions = script[
+            script.index("path_contains_mount() {"):
+            script.index('\n[[ "$EUID" -eq 0 ]]')
+        ]
+        command = f"""set -Eeuo pipefail
+STATE_ROOT="$1/state"
+RELEASE_ROOT="$1/releases"
+ARTIFACT_ROOT="$1/artifacts"
+SOURCE_CHECKOUT="$1/source"
+target_commit="$2"
+{self.fixture_receipt_python()}
+# Only emulate privileged ownership and Git worktree bookkeeping.
+# All age, count, path, mode, marker, and removal operations are real.
+stat() {{
+  if [[ "$1" == "--format=%u" ]]; then
+    printf '0\\n'
+  else
+    command stat "$@"
+  fi
+}}
+git() {{
+  if [[ "$3" == "rev-parse" && "$4" == "HEAD" ]]; then
+    printf '%s\\n' "${{2##*/}}"
+  elif [[ "$3" == "worktree" && "$4" == "remove" ]]; then
+    command rm -rf -- "$5"
+  elif [[ "$3" != "status" && "$3" != "worktree" ]]; then
+    return 1
+  fi
+}}
+{artifact_functions}
+{release_functions}
+cleanup_release_runtime_paths() {{ return 0; }}
+prune_artifacts
+prune_releases
+"""
+        return subprocess.run(
+            ["bash", "-c", command, "artifact-retention", str(root), "d" * 40],
+            cwd=ROOT, text=True, capture_output=True, check=False,
+        )
+
+    def make_retention_fixture(self, root: Path) -> None:
+        for directory in ("state/reconcile-receipts", "releases", "artifacts", "source"):
+            (root / directory).mkdir(parents=True)
+        for letter in "abcde":
+            commit = letter * 40
+            release = root / "releases" / commit
+            release.mkdir()
+            artifact = root / "artifacts" / f"web-{commit}.tar.gz"
+            artifact.write_text("fixture", encoding="utf-8")
+            for path in (release, artifact):
+                os.utime(path, (1_600_000_000, 1_600_000_000))
+        state = root / "state"
+        (state / "current-release").symlink_to(root / "releases" / ("a" * 40))
+        (state / "previous-release").symlink_to(root / "releases" / ("b" * 40))
+        receipt = state / "reconcile-receipts" / f'{"c" * 40}.json'
+        receipt.write_text("{}", encoding="utf-8")
+        receipt.chmod(0o600)
+        (state / "reconcile-current.json").symlink_to(
+            f'reconcile-receipts/{"c" * 40}.json'
+        )
+
+    def test_reconciler_preserves_rollback_artifacts_across_pruning(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            self.make_retention_fixture(root)
+            artifacts = root / "artifacts"
+            # Exercise the count cap as well as age: keep the current,
+            # previous, last reconciled, and in-progress target, even
+            # when all four are older than twenty unrelated builds.
+            for number in range(25):
+                artifact = artifacts / f"web-{number:040x}.tar.gz"
+                artifact.write_text("newer unrelated fixture", encoding="utf-8")
+            result = self.run_artifact_retention(root)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            for letter in "abcd":
+                self.assertTrue(
+                    (artifacts / f"web-{letter * 40}.tar.gz").is_file(), letter
+                )
+            for letter in "abc":
+                self.assertTrue((root / "releases" / (letter * 40)).is_dir(), letter)
+            self.assertFalse((artifacts / f'web-{"e" * 40}.tar.gz').exists())
+            self.assertFalse((root / "releases" / ("e" * 40)).exists())
+            self.assertEqual(len(list(artifacts.glob("web-*.tar.gz"))), 24)
+
+    def test_same_commit_rebuild_preserves_exact_verified_bytes(self) -> None:
+        import hashlib
+        script = self.read("scripts/ops/reconcile-production-main-vps.sh")
+        publisher = script[script.index("publish_web_artifact() {"):
+                           script.index("\nprune_artifacts() {")]
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            self.make_retention_fixture(root)
+            artifacts = root / "artifacts"
+            commit = "e" * 40
+            first = b"first verified build"
+            second = b"second failed build of same source"
+            first_sha = hashlib.sha256(first).hexdigest()
+            second_sha = hashlib.sha256(second).hexdigest()
+            (artifacts / ".first").write_bytes(first)
+            (artifacts / ".second").write_bytes(second)
+            (artifacts / ".duplicate").write_bytes(first)
+            command = f"""set -Eeuo pipefail
+ARTIFACT_ROOT="$1/artifacts"
+target_commit={commit}
+fail() {{ echo "$*" >&2; exit 1; }}
+stat() {{
+  if [[ "$1" == "--format=%u" ]]; then printf '0\\n'; else command stat "$@"; fi
+}}
+{publisher}
+temporary_artifact="$ARTIFACT_ROOT/.first"
+publish_web_artifact
+first_inode="$(stat --format=%i "$artifact")"
+temporary_artifact="$ARTIFACT_ROOT/.second"
+publish_web_artifact
+temporary_artifact="$ARTIFACT_ROOT/.duplicate"
+publish_web_artifact
+[[ "$(stat --format=%i "$artifact")" == "$first_inode" ]]
+"""
+            result = subprocess.run(["bash", "-c", command, "publication", str(root)],
+                                    cwd=ROOT, text=True, capture_output=True, check=False)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            old = artifacts / f"web-{commit}-{first_sha}.tar.gz"
+            new = artifacts / f"web-{commit}-{second_sha}.tar.gz"
+            self.assertEqual(old.read_bytes(), first)
+            self.assertEqual(new.read_bytes(), second)
+            self.assertEqual(old.stat().st_nlink, 1)
+            self.assertFalse((artifacts / ".duplicate").exists())
+            receipt = root / "state/reconcile-receipts/last-verified.json"
+            receipt.write_text(json.dumps({
+                "schema_version": 3, "result": "verified",
+                "target_commit": commit, "observed_main": commit,
+                "web_artifact_sha256": first_sha,
+                "lock_domain": "weltgewebe-production-deployment-v1",
+                "lock_owner_entrypoint": "reconciler",
+            }), encoding="utf-8")
+            receipt.chmod(0o600)
+            os.utime(old, (1_600_000_000, 1_600_000_000))
+            # Retain exact old bytes plus the newest candidate, not all retries.
+            stale = artifacts / f"web-{commit}-{'7' * 64}.tar.gz"
+            stale.write_bytes(b"obsolete candidate")
+            os.utime(stale, (1_600_000_001, 1_600_000_001))
+            result = self.run_artifact_retention(root)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(old.read_bytes(), first)
+            self.assertEqual(new.read_bytes(), second)
+            self.assertFalse(stale.exists())
+
+    def test_content_addressed_publication_refuses_unsafe_existing_bytes(self) -> None:
+        import hashlib
+        script = self.read("scripts/ops/reconcile-production-main-vps.sh")
+        publisher = script[script.index("publish_web_artifact() {"):
+                           script.index("\nprune_artifacts() {")]
+        for unsafe in ("corrupt", "symlink", "hardlink", "writable"):
+            with self.subTest(unsafe=unsafe), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                payload = b"candidate"
+                staging = root / ".staging"
+                staging.write_bytes(payload)
+                digest = hashlib.sha256(payload).hexdigest()
+                destination = root / f"web-{'e' * 40}-{digest}.tar.gz"
+                other = root / "other"
+                if unsafe in ("symlink", "hardlink"):
+                    other.write_bytes(payload)
+                    if unsafe == "symlink":
+                        destination.symlink_to(other)
+                    else:
+                        os.link(other, destination)
+                else:
+                    destination.write_bytes(b"wrong" if unsafe == "corrupt" else payload)
+                    destination.chmod(0o666 if unsafe == "writable" else 0o600)
+                before = destination.read_bytes()
+                command = f"""set -Eeuo pipefail
+ARTIFACT_ROOT="$1"
+target_commit={'e' * 40}
+temporary_artifact="$1/.staging"
+fail() {{ echo "$*" >&2; exit 1; }}
+stat() {{
+  if [[ "$1" == "--format=%u" ]]; then printf '0\\n'; else command stat "$@"; fi
+}}
+{publisher}
+publish_web_artifact
+"""
+                result = subprocess.run(["bash", "-c", command, "publication", str(root)],
+                                        cwd=ROOT, text=True, capture_output=True, check=False)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertEqual(destination.read_bytes(), before)
+                self.assertEqual(staging.read_bytes(), payload)
+
+    def test_last_verified_receipt_survives_noop_and_failed_candidate(self) -> None:
+        script = self.read("scripts/ops/reconcile-production-main-vps.sh")
+        writer = script[script.index("write_state() {"):
+                        script.index("\nread_deploy_terminal_result() {")]
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            self.make_retention_fixture(root)
+            state = root / "state"
+            receipt = state / "reconcile-receipts/last-verified.json"
+            command = f"""set -Eeuo pipefail
+RECEIPT_ROOT="$1/state/reconcile-receipts"
+{self.fixture_receipt_python()}
+{writer}
+target_commit={"e" * 40}
+artifact_sha={"1" * 64}
+write_state verified "$target_commit" 'full public verification'
+cp "$RECEIPT_ROOT/last-verified.json" "$1/before.json"
+write_state observed "$target_commit" 'periodic observation'
+write_state consistent_observed_unattested "$target_commit" 'version only'
+target_commit={"d" * 40}
+artifact_sha={"2" * 64}
+write_state building "$target_commit" 'next candidate'
+write_state failed "" 'candidate failure'
+cmp "$RECEIPT_ROOT/last-verified.json" "$1/before.json"
+"""
+            result = subprocess.run(
+                ["bash", "-c", command, "last-verified", str(root)],
+                cwd=ROOT, text=True, capture_output=True, check=False,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            healthy = json.loads(receipt.read_text(encoding="utf-8"))
+            self.assertEqual(healthy["target_commit"], "e" * 40)
+            self.assertEqual(healthy["result"], "verified")
+            self.assertEqual(healthy["web_artifact_sha256"], "1" * 64)
+            self.assertEqual(receipt.stat().st_mode & 0o777, 0o600)
+            result = self.run_artifact_retention(root)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue((root / "releases" / ("e" * 40)).is_dir())
+            self.assertTrue((root / "artifacts" / f'web-{"e" * 40}.tar.gz').is_file())
+
+    def test_invalid_last_verified_receipt_inhibits_pruning(self) -> None:
+        for invalid in ("wrong-result", "wrong-commit", "wrong-digest", "symlink", "unsafe-mode"):
+            with self.subTest(invalid=invalid), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                self.make_retention_fixture(root)
+                receipt = root / "state/reconcile-receipts/last-verified.json"
+                payload = {
+                    "schema_version": 3, "result": "verified",
+                    "target_commit": "e" * 40, "observed_main": "e" * 40,
+                    "web_artifact_sha256": "1" * 64,
+                    "lock_domain": "weltgewebe-production-deployment-v1",
+                    "lock_owner_entrypoint": "reconciler",
+                }
+                if invalid == "wrong-result":
+                    payload["result"] = "consistent_observed_unattested"
+                elif invalid == "wrong-commit":
+                    payload["observed_main"] = "a" * 40
+                elif invalid == "wrong-digest":
+                    payload["web_artifact_sha256"] = None
+                if invalid == "symlink":
+                    other = receipt.with_name("other.json")
+                    other.write_text(json.dumps(payload), encoding="utf-8")
+                    receipt.symlink_to(other)
+                else:
+                    receipt.write_text(json.dumps(payload), encoding="utf-8")
+                    receipt.chmod(0o666 if invalid == "unsafe-mode" else 0o600)
+                result = self.run_artifact_retention(root)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("skipping web artifact pruning", result.stderr)
+                self.assertIn("skipping release pruning", result.stderr)
+                self.assertTrue((root / "releases" / ("e" * 40)).is_dir())
+
+    def test_reconciler_refuses_pruning_on_ambiguous_retention_markers(self) -> None:
+        for invalid in ("missing-current", "outside-previous", "broken-reconciled",
+                        "nonlink-reconciled", "unsafe-receipt-mode"):
+            with self.subTest(invalid=invalid), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                self.make_retention_fixture(root)
+                state = root / "state"
+                if invalid == "missing-current":
+                    (state / "current-release").unlink()
+                elif invalid == "outside-previous":
+                    (state / "previous-release").unlink()
+                    (state / "previous-release").symlink_to(root)
+                elif invalid == "broken-reconciled":
+                    (state / "reconcile-current.json").unlink()
+                    (state / "reconcile-current.json").symlink_to(
+                        f'reconcile-receipts/{"f" * 40}.json'
+                    )
+                elif invalid == "nonlink-reconciled":
+                    (state / "reconcile-current.json").unlink()
+                    (state / "reconcile-current.json").write_text("{}", encoding="utf-8")
+                else:
+                    (state / "reconcile-current.json").resolve().chmod(0o666)
+                result = self.run_artifact_retention(root)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("skipping web artifact pruning", result.stderr)
+                self.assertIn("skipping release pruning", result.stderr)
+                for letter in "abcde":
+                    self.assertTrue(
+                        (root / "artifacts" / f"web-{letter * 40}.tar.gz").exists()
+                    )
+                    self.assertTrue((root / "releases" / (letter * 40)).exists())
+
     def test_reconciler_retains_release_when_guarded_cleanup_refuses(self) -> None:
         script = self.read("scripts/ops/reconcile-production-main-vps.sh")
         start = script.index("path_contains_mount() {")
@@ -801,7 +1211,9 @@ prune_releases
         self.assertIn('"schema_version": 6', script)
         self.assertIn('"attestation_verified": verification.get', script)
         self.assertIn('ln -sfn "receipts/$target_commit.json"', script)
-        self.assertIn('chmod 0600 "$artifact"', script)
+        self.assertIn('chmod 0600 "$temporary_artifact"', script)
+        self.assertIn('mv -T --no-clobber -- "$temporary_artifact" "$artifact"', script)
+        self.assertIn('sync "$artifact" "$ARTIFACT_ROOT"', script)
         self.assertIn('DOCKER_CONFIG="$STATE_ROOT/docker-config"', script)
         self.assertIn("export DOCKER_CONFIG", script)
         self.assertIn('"$DEPLOY_RECEIPT_ROOT" "$DOCKER_CONFIG"', script)
@@ -1183,6 +1595,8 @@ prune_releases
         self.assertIn('print(authorization["commit"])', checker)
         self.assertIn("production_reconcile=awaiting_approval", reconciler)
         self.assertIn("no_deploy_effects=true", reconciler)
+        self.assertIn("reason=routine_not_enabled", reconciler)
+        self.assertIn("reason=routine_admission_rejected", reconciler)
         self.assertLess(
             reconciler.index('python3 -I "$AUTHORIZER" --preflight'),
             reconciler.index('python3 -I "$AUTHORIZER" --approved-commit'),

@@ -651,6 +651,21 @@ remote_main="$(fetch_main)"
   fail "requested commit is no longer current origin/main: expected $COMMIT, got $remote_main"
 git -C "$SOURCE_CHECKOUT" cat-file -e "$COMMIT^{commit}"
 
+# Direct invocations may reuse an existing exact routine admission, but
+# must refresh its evidence under the same production lock before effects.
+# The inherited path is already refreshed by the lock-holding reconciler.
+if [[ "$lock_handoff" == direct ]]; then
+  approved_commit="$(python3 -I "$AUTHORIZER" --approved-commit)" ||
+    fail "production HOLD approval could not be revalidated"
+  [[ "$approved_commit" =~ ^[0-9a-f]{40}$ ]] ||
+    fail "production HOLD approved commit projection is invalid"
+  if [[ "$COMMIT" != "$approved_commit" ]]; then
+    python3 -I "$AUTHORIZER" --admit-routine "$COMMIT" \
+      --source-repository "$SOURCE_CHECKOUT" --production-lock-file "$PRODUCTION_LOCK_FILE" ||
+      fail "direct routine admission refresh rejected before mutation"
+  fi
+fi
+
 release_dir="$RELEASE_ROOT/$COMMIT"
 if [[ -e "$release_dir" ]]; then
   [[ -d "$release_dir" && ! -L "$release_dir" ]] || fail "release path is not a directory"

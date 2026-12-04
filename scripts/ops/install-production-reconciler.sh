@@ -7,6 +7,7 @@ BUILD_MIN_FREE_BYTES="${WELTGEWEBE_PRODUCTION_BUILD_MIN_FREE_BYTES:-51539607552}
 COMMIT=""
 DEFER_RECONCILE=0
 PREFLIGHT_ONLY=0
+RECOVERY_IMPORT_ONLY=0
 staging=""
 
 fail() {
@@ -40,6 +41,10 @@ while [[ $# -gt 0 ]]; do
       DEFER_RECONCILE=1
       shift
       ;;
+    --recovery-import-only)
+      RECOVERY_IMPORT_ONLY=1
+      shift
+      ;;
     --preflight-only)
       PREFLIGHT_ONLY=1
       shift
@@ -47,6 +52,9 @@ while [[ $# -gt 0 ]]; do
     *) fail "unknown argument: $1" ;;
   esac
 done
+
+((RECOVERY_IMPORT_ONLY == 0 || (DEFER_RECONCILE == 0 && PREFLIGHT_ONLY == 0))) ||
+  fail "--recovery-import-only cannot be combined with deployment modes"
 
 [[ "$EUID" -eq 0 ]] || fail "install-production-reconciler.sh must run as root"
 [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]] || fail "--commit must be a full lowercase SHA-1"
@@ -142,8 +150,10 @@ authorization_checker="$installer_dir/verify_production_hold_release.py"
   fail "production HOLD checker is not root-owned"
 checker_mode="$(stat --format=%a "$authorization_checker")"
 (((8#$checker_mode & 022) == 0)) || fail "production HOLD checker is writable by group/world"
-python3 -I "$authorization_checker" --commit "$COMMIT" ||
-  fail "production HOLD release is not authorized for exact commit $COMMIT"
+if ((RECOVERY_IMPORT_ONLY == 0)); then
+  python3 -I "$authorization_checker" --commit "$COMMIT" ||
+    fail "production HOLD release is not authorized for exact commit $COMMIT"
+fi
 
 # Read-only remote check. A later fetch rechecks the same immutable commit.
 remote_main="$(git -C "$REPO_DIR" ls-remote --exit-code origin refs/heads/main | awk 'NR==1 {print $1}')" ||
@@ -155,6 +165,37 @@ remote_main="$(git -C "$REPO_DIR" ls-remote --exit-code origin refs/heads/main |
 if ! git -C "$REPO_DIR" cat-file -e "$COMMIT^{commit}" 2> /dev/null; then
   git -C "$REPO_DIR" fetch --no-write-fetch-head --no-tags --no-auto-gc --no-recurse-submodules origin "$COMMIT" ||
     fail "authorized source commit cannot be inspected before installation"
+fi
+# This explicit root-only bootstrap installs only a separate, pinned verifier.
+# It cannot release HOLD, replace the active authorizer, install sudo privileges,
+# or start a service. Adoption uses only the existing production root operator
+# and validates the native bundle; never delegate it to backup readers.
+prepare_recovery_import() (
+  local target="/usr/local/libexec/weltgewebe-recovery-import-verifier"
+  local directory temporary expected observed
+  directory="$(dirname "$target")"
+  require_root_trusted_git_directory_chain "$directory" "recovery import destination"
+  temporary="$(mktemp "$directory/.recovery-import-verifier.XXXXXX")"
+  trap 'rm -f -- "$temporary"' EXIT
+  GIT_NO_REPLACE_OBJECTS=1 git -C "$REPO_DIR" show \
+    "$COMMIT:scripts/ops/verify_production_hold_release.py" > "$temporary"
+  python3 -I -B -c 'import sys; from pathlib import Path; compile(Path(sys.argv[1]).read_bytes(), sys.argv[1], "exec")' "$temporary"
+  grep -Fq -- "--adopt-external-recovery" "$temporary" ||
+    fail "source revision has no recovery import mode"
+  expected="$(sha256sum "$temporary" | awk 'NR==1 {print $1}')"
+  chmod 0644 "$temporary"
+  # Recheck the reviewed source immediately before the only publication.
+  [[ "$(git -C "$REPO_DIR" ls-remote --exit-code origin refs/heads/main | awk 'NR==1 {print $1}')" == "$COMMIT" ]] ||
+    fail "source main changed before recovery import installation"
+  mv -fT -- "$temporary" "$target"
+  observed="$(sha256sum "$target" | awk 'NR==1 {print $1}')"
+  [[ "$observed" == "$expected" ]] || fail "recovery import verifier hash mismatch"
+  printf 'recovery_import_prepared=1 commit=%s sha256=%s release_authorized=false\n' "$COMMIT" "$observed"
+)
+
+if ((RECOVERY_IMPORT_ONLY == 1)); then
+  prepare_recovery_import
+  exit 0
 fi
 python3 -I "$authorization_checker" --commit "$COMMIT" \
   --source-repository "$REPO_DIR" ||

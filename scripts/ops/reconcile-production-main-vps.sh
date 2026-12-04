@@ -580,6 +580,16 @@ payload = {
     "recorded_at": datetime.now(timezone.utc).isoformat(),
 }
 write_secure_json(path, payload)
+# The per-commit receipt is mutable progress, including on a later no-op.
+# Preserve the last fully verified deployment separately. An observation
+# of matching version strings is not a verified deployment.
+if payload["result"] == "verified":
+    import re
+    if (payload["observed_main"] != payload["target_commit"]
+            or not re.fullmatch(r"[0-9a-f]{40}", payload["target_commit"])
+            or not re.fullmatch(r"[0-9a-f]{64}", payload["web_artifact_sha256"] or "")):
+        raise SystemExit("verified deployment state lacks exact source/artifact identity")
+    write_secure_json(path.with_name("last-verified.json"), payload)
 PY
   state_result="$result"
 }
@@ -1182,19 +1192,101 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# A commit is not a byte identity: retries can produce different archives.
+# Publish by commit AND content hash, never overwrite a verified archive.
+publish_web_artifact() {
+  local existing_sha mode
+  [[ "$target_commit" =~ ^[0-9a-f]{40}$ ]] || fail "frontend artifact commit is invalid"
+  [[ -f "$temporary_artifact" && -s "$temporary_artifact" && ! -L "$temporary_artifact" ]] ||
+    fail "frontend artifact stream is missing or unsafe"
+  [[ "$(stat --format=%u "$temporary_artifact")" == "0" &&
+  "$(stat --format=%h "$temporary_artifact")" == "1" ]] ||
+    fail "frontend artifact staging ownership is unsafe"
+  chmod 0600 "$temporary_artifact"
+  artifact_sha="$(sha256sum "$temporary_artifact" | awk '{print $1}')"
+  [[ "$artifact_sha" =~ ^[0-9a-f]{64}$ ]] || fail "frontend artifact hash is invalid"
+  artifact="$ARTIFACT_ROOT/web-$target_commit-$artifact_sha.tar.gz"
+  if [[ -e "$artifact" || -L "$artifact" ]]; then
+    [[ -f "$artifact" && ! -L "$artifact" &&
+      "$(stat --format=%u "$artifact")" == "0" &&
+      "$(stat --format=%h "$artifact")" == "1" ]] ||
+      fail "existing content-addressed frontend artifact is unsafe"
+    mode="$(stat --format=%a "$artifact")"
+    (((8#$mode & 022) == 0)) || fail "existing frontend artifact is writable by other users"
+    existing_sha="$(sha256sum "$artifact" | awk '{print $1}')"
+    [[ "$existing_sha" == "$artifact_sha" ]] ||
+      fail "existing content-addressed frontend artifact is corrupt"
+    rm -f -- "$temporary_artifact"
+  else
+    # The existing production lock serializes publishers. No copy or hardlink
+    # is needed, and an unexpected destination must never be overwritten.
+    mv -T --no-clobber -- "$temporary_artifact" "$artifact"
+    [[ ! -e "$temporary_artifact" ]] || fail "frontend artifact publication conflicted"
+  fi
+  temporary_artifact=""
+  # Make archive and directory entry durable before any verified receipt.
+  sync "$artifact" "$ARTIFACT_ROOT"
+}
+
 prune_artifacts() {
-  local old_artifact
-  local -a web_artifacts=()
+  local old_artifact protected_commits last_verified verified_commit verified_sha retained_commit candidate
+  local -a web_artifacts=() retained_paths=()
   find "$ARTIFACT_ROOT" -maxdepth 1 -type f -name 'source-*.tar' -delete
+
+  # Deferred builds and failed deployments must not evict a usable
+  # previous web bundle. Invalid release markers inhibit web pruning.
+  if ! protected_commits="$(protected_release_commits)"; then
+    echo "skipping web artifact pruning: protected release identity unavailable" >&2
+    return 0
+  fi
+  protected_commits+=$'\n'"$target_commit"
+
+  # Pin the exact last verified bytes, not every retry of the same commit.
+  # Legacy commit-only bundles remain retained for pre-upgrade installations.
+  if ! last_verified="$(last_verified_identity)"; then
+    echo "skipping web artifact pruning: last verified identity unavailable" >&2
+    return 0
+  fi
+  if [[ -n "$last_verified" ]]; then
+    read -r verified_commit verified_sha <<< "$last_verified"
+    retained_paths+=("$ARTIFACT_ROOT/web-$verified_commit-$verified_sha.tar.gz")
+  fi
+  if [[ "${artifact_sha:-}" =~ ^[0-9a-f]{64}$ ]]; then
+    retained_paths+=("$ARTIFACT_ROOT/web-$target_commit-$artifact_sha.tar.gz")
+  fi
+
+  mapfile -t web_artifacts < <(find "$ARTIFACT_ROOT" -maxdepth 1 -type f -name 'web-*.tar.gz' -printf '%T@ %p\n' | sort -nr | cut -d' ' -f2-)
+  while IFS= read -r retained_commit; do
+    [[ "$retained_commit" =~ ^[0-9a-f]{40}$ ]] || continue
+    retained_paths+=("$ARTIFACT_ROOT/web-$retained_commit.tar.gz")
+    # Keep one newest content-addressed archive for each ordinary marker.
+    # Older failed retry variants remain subject to normal age/count pruning.
+    for candidate in "${web_artifacts[@]}"; do
+      if [[ "$candidate" == "$ARTIFACT_ROOT/web-$retained_commit-"* &&
+        "${candidate##*/}" =~ ^web-[0-9a-f]{40}-[0-9a-f]{64}\.tar\.gz$ ]]; then
+        retained_paths+=("$candidate")
+        break
+      fi
+    done
+  done <<< "$protected_commits"
+
+  is_retained_web_artifact() {
+    local candidate="$1" retained_path
+    for retained_path in "${retained_paths[@]}"; do
+      [[ "$candidate" == "$retained_path" ]] && return 0
+    done
+    return 1
+  }
+
   while IFS= read -r old_artifact; do
-    [[ "$old_artifact" == "$ARTIFACT_ROOT/web-$target_commit.tar.gz" ]] && continue
+    is_retained_web_artifact "$old_artifact" && continue
     rm -f -- "$old_artifact"
   done < <(find "$ARTIFACT_ROOT" -maxdepth 1 -type f -name 'web-*.tar.gz' -mtime +7 -print)
 
   mapfile -t web_artifacts < <(find "$ARTIFACT_ROOT" -maxdepth 1 -type f -name 'web-*.tar.gz' -printf '%T@ %p\n' | sort -nr | cut -d' ' -f2-)
   if ((${#web_artifacts[@]} > 20)); then
     for old_artifact in "${web_artifacts[@]:20}"; do
-      [[ "$old_artifact" == "$ARTIFACT_ROOT/web-$target_commit.tar.gz" ]] && continue
+      is_retained_web_artifact "$old_artifact" && continue
       rm -f -- "$old_artifact"
     done
   fi
@@ -1395,80 +1487,96 @@ cleanup_release_runtime_paths() {
   rmdir "$release_dir/build" 2> /dev/null || true
 }
 
+# Retention is not authorization: these markers identify artifacts that must
+# survive pruning, not proof that a release is currently safe to deploy.
+protected_release_commits() {
+  local release_root_real marker release commit mode
+  release_root_real="$(realpath -e -- "$RELEASE_ROOT")" || return 1
+  for marker in current-release previous-release; do
+    if [[ ! -e "$STATE_ROOT/$marker" && ! -L "$STATE_ROOT/$marker" ]]; then
+      if [[ "$marker" == current-release ]]; then
+        echo "current release marker is unavailable" >&2
+        return 1
+      fi
+      continue
+    fi
+    [[ -L "$STATE_ROOT/$marker" ]] || return 1
+    release="$(readlink -f -- "$STATE_ROOT/$marker")" || return 1
+    commit="${release##*/}"
+    [[ "${release%/*}" == "$release_root_real" &&
+      "$commit" =~ ^[0-9a-f]{40}$ && -d "$release" && ! -L "$release" ]] || return 1
+    [[ "$(stat --format=%u "$release")" == "0" ]] || return 1
+    mode="$(stat --format=%a "$release")" || return 1
+    (((8#$mode & 022) == 0)) || return 1
+    printf '%s\n' "$commit"
+  done
+
+  # The deployment helper advances current-release after its own public
+  # readback, before the reconciler's additional basemap/renderer checks.
+  # Retain the last reconciled candidate even if subsequent attempts have
+  # moved both deployment markers. Do not equate this pointer with approval.
+  marker="$STATE_ROOT/reconcile-current.json"
+  if [[ -e "$marker" || -L "$marker" ]]; then
+    [[ -L "$marker" ]] || return 1
+    release="$(readlink -- "$marker")" || return 1
+    [[ "$release" =~ ^reconcile-receipts/([0-9a-f]{40})\.json$ ]] || return 1
+    commit="${BASH_REMATCH[1]}"
+    [[ -f "$STATE_ROOT/$release" && ! -L "$STATE_ROOT/$release" ]] || return 1
+    [[ "$(stat --format=%u "$STATE_ROOT/$release")" == "0" ]] || return 1
+    mode="$(stat --format=%a "$STATE_ROOT/$release")" || return 1
+    (((8#$mode & 022) == 0)) || return 1
+    printf '%s\n' "$commit"
+  fi
+
+  # A newer no-op or partial deploy may move every ordinary marker.
+  # Keep the last fully verified release even then; this historical
+  # receipt is retention evidence, never automatic rollback authority.
+  local last_verified
+  last_verified="$(last_verified_identity)" || return 1
+  if [[ -n "$last_verified" ]]; then
+    printf '%s\n' "${last_verified%% *}"
+  fi
+}
+
+last_verified_identity() {
+  local marker
+  marker="$STATE_ROOT/reconcile-receipts/last-verified.json"
+  if [[ -e "$marker" || -L "$marker" ]]; then
+    run_ops_python "$marker" << 'PY_LAST_VERIFIED'
+import os
+import re
+import sys
+sys.path.insert(0, os.environ["WELTGEWEBE_OPS_SCRIPT_DIR"])
+from weltgewebe_secure_receipt_io import read_secure_json
+
+receipt = read_secure_json(sys.argv[1])
+commit = receipt.get("target_commit")
+digest = receipt.get("web_artifact_sha256")
+if (type(receipt.get("schema_version")) is not int
+        or receipt["schema_version"] != 3
+        or receipt.get("result") != "verified"
+        or not isinstance(commit, str) or not re.fullmatch(r"[0-9a-f]{40}", commit)
+        or receipt.get("observed_main") != commit
+        or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)
+        or receipt.get("lock_domain") != "weltgewebe-production-deployment-v1"
+        or receipt.get("lock_owner_entrypoint") != "reconciler"):
+    raise SystemExit("last verified deployment receipt is invalid")
+print(commit, digest)
+PY_LAST_VERIFIED
+  fi
+}
+
 prune_releases() {
-  local release_root_real
-  local current_release=""
-  local previous_release=""
-  local current_name
-  local previous_name
-  local release_candidates
-  local release_dir
-  local release_name
-  local release_head
-  local release_status
-  local release_mode
+  local release_root_real protected_commits
+  local release_candidates release_dir release_name release_head release_status
 
   release_root_real="$(realpath -e -- "$RELEASE_ROOT")" || {
     echo "skipping release pruning: release root is unavailable" >&2
     return 0
   }
-  if [[ -e "$STATE_ROOT/current-release" || -L "$STATE_ROOT/current-release" ]]; then
-    [[ -L "$STATE_ROOT/current-release" ]] || {
-      echo "skipping release pruning: current release marker is unsafe" >&2
-      return 0
-    }
-    current_release="$(readlink -f "$STATE_ROOT/current-release" 2> /dev/null || true)"
-  fi
-  if [[ -e "$STATE_ROOT/previous-release" || -L "$STATE_ROOT/previous-release" ]]; then
-    [[ -L "$STATE_ROOT/previous-release" ]] || {
-      echo "skipping release pruning: previous release marker is unsafe" >&2
-      return 0
-    }
-    previous_release="$(readlink -f "$STATE_ROOT/previous-release" 2> /dev/null || true)"
-    if [[ -z "$previous_release" ]]; then
-      echo "skipping release pruning: previous release marker is broken" >&2
-      return 0
-    fi
-  fi
-  if [[ -z "$current_release" ]]; then
-    echo "skipping release pruning: current release marker is unavailable" >&2
+  if ! protected_commits="$(protected_release_commits)"; then
+    echo "skipping release pruning: protected release identity unavailable" >&2
     return 0
-  fi
-
-  current_name="${current_release##*/}"
-  if [[ "${current_release%/*}" != "$release_root_real" ||
-    ! "$current_name" =~ ^[0-9a-f]{40}$ ||
-    ! -d "$current_release" || -L "$current_release" ]]; then
-    echo "skipping release pruning: current release marker is not a canonical release" >&2
-    return 0
-  fi
-  [[ "$(stat --format=%u "$current_release")" == "0" ]] || {
-    echo "skipping release pruning: current release is not root-owned" >&2
-    return 0
-  }
-  release_mode="$(stat --format=%a "$current_release")"
-  (((8#$release_mode & 022) == 0)) || {
-    echo "skipping release pruning: current release is group- or world-writable" >&2
-    return 0
-  }
-
-  if [[ -n "$previous_release" ]]; then
-    previous_name="${previous_release##*/}"
-    if [[ "${previous_release%/*}" != "$release_root_real" ||
-      ! "$previous_name" =~ ^[0-9a-f]{40}$ ||
-      ! -d "$previous_release" || -L "$previous_release" ]]; then
-      echo "skipping release pruning: previous release marker is not a canonical release" >&2
-      return 0
-    fi
-    [[ "$(stat --format=%u "$previous_release")" == "0" ]] || {
-      echo "skipping release pruning: previous release is not root-owned" >&2
-      return 0
-    }
-    release_mode="$(stat --format=%a "$previous_release")"
-    (((8#$release_mode & 022) == 0)) || {
-      echo "skipping release pruning: previous release is group- or world-writable" >&2
-      return 0
-    }
   fi
 
   if ! release_candidates="$(
@@ -1482,7 +1590,7 @@ prune_releases() {
     [[ -n "$release_name" ]] || continue
     [[ "$release_name" =~ ^[0-9a-f]{40}$ ]] || continue
     release_dir="$release_root_real/$release_name"
-    [[ "$release_dir" == "$current_release" || "$release_dir" == "$previous_release" ]] && continue
+    grep -Fxq -- "$release_name" <<< "$protected_commits" && continue
     [[ -d "$release_dir" && ! -L "$release_dir" ]] || continue
     [[ "$(stat --format=%u "$release_dir")" == "0" ]] || continue
     release_head="$(git -C "$release_dir" rev-parse HEAD 2> /dev/null || true)"
@@ -1610,6 +1718,7 @@ preflight_main="$(git -C "$SOURCE_CHECKOUT" ls-remote --exit-code origin refs/he
 # Any malformed/withdrawn HOLD remains fatal through the preceding --preflight.
 approval_error=""
 routine_lock_held=false
+admitted_routine_commit=""
 if ! approval_error="$(python3 -I "$AUTHORIZER" --commit "$preflight_main" 2>&1)"; then
   approved_commit="$(python3 -I "$AUTHORIZER" --approved-commit)" ||
     fail "production HOLD approval could not be revalidated"
@@ -1620,7 +1729,7 @@ if ! approval_error="$(python3 -I "$AUTHORIZER" --commit "$preflight_main" 2>&1)
     fail "production HOLD rejected its own approved commit"
   fi
   if ! python3 -I "$AUTHORIZER" --routine-enabled; then
-    echo "production_reconcile=awaiting_approval approved=$approved_commit remote=$preflight_main no_deploy_effects=true"
+    echo "production_reconcile=awaiting_approval reason=routine_not_enabled approved=$approved_commit remote=$preflight_main no_deploy_effects=true"
     exit "$EXIT_APPROVAL_PENDING"
   fi
   # Routine admission is only available on an initialized production instance.
@@ -1636,9 +1745,10 @@ if ! approval_error="$(python3 -I "$AUTHORIZER" --commit "$preflight_main" 2>&1)
   fi
   if ! python3 -I "$AUTHORIZER" --admit-routine "$preflight_main" \
     --source-repository "$SOURCE_CHECKOUT" --production-lock-file "$PRODUCTION_LOCK_FILE"; then
-    echo "production_reconcile=awaiting_approval approved=$approved_commit remote=$preflight_main no_deploy_effects=true"
+    echo "production_reconcile=awaiting_approval reason=routine_admission_rejected approved=$approved_commit remote=$preflight_main no_deploy_effects=true"
     exit "$EXIT_APPROVAL_PENDING"
   fi
+  admitted_routine_commit="$preflight_main"
 fi
 # Admission must bind the OCI digest from immutable source bytes before
 # shared state directories, tracking refs, timers, locks or Docker effects.
@@ -1849,6 +1959,21 @@ if "$LIVE_VERIFIER" \
   fi
 fi
 
+# An already-admitted target may have failed on a previous invocation.
+# Refresh exact CI and recovery before trying to change the live release again.
+# The healthy no-op path above never spends additional GitHub API calls.
+approved_commit="$(python3 -I "$AUTHORIZER" --approved-commit)" ||
+  fail "production HOLD approval could not be revalidated before mutation"
+[[ "$approved_commit" =~ ^[0-9a-f]{40}$ ]] ||
+  fail "production HOLD approved commit projection is invalid"
+if [[ "$target_commit" != "$approved_commit" && "$target_commit" != "$admitted_routine_commit" ]]; then
+  if ! python3 -I "$AUTHORIZER" --admit-routine "$target_commit" \
+    --source-repository "$SOURCE_CHECKOUT" --production-lock-file "$PRODUCTION_LOCK_FILE"; then
+    write_state "deferred" "$target_commit" "routine admission refresh rejected before mutation"
+    echo "production_reconcile=awaiting_approval reason=routine_refresh_rejected approved=$approved_commit remote=$target_commit no_deploy_effects=true"
+    exit "$EXIT_APPROVAL_PENDING"
+  fi
+fi
 python3 -I "$AUTHORIZER" --commit "$target_commit" \
   --image-digest "${expected_schauwerk_image_ref##*@}" ||
   fail "production HOLD was withdrawn before build-cache or release mutation"
@@ -1946,12 +2071,7 @@ PY_BASEMAP_IDENTITY
   fail "frontend basemap build identity mismatch"
 fi
 
-artifact="$ARTIFACT_ROOT/web-$target_commit.tar.gz"
-mv "$temporary_artifact" "$artifact"
-temporary_artifact=""
-chmod 0600 "$artifact"
-artifact_sha="$(sha256sum "$artifact" | awk '{print $1}')"
-[[ "$artifact_sha" =~ ^[0-9a-f]{64}$ ]] || fail "frontend artifact hash is invalid"
+publish_web_artifact
 write_state "artifact_validated" "$target_commit" "frontend artifact ready"
 
 current_main="$(fetch_main)"
