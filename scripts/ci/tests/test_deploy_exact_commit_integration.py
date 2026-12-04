@@ -1689,6 +1689,62 @@ class DeployExactCommitIntegrationTests(unittest.TestCase):
         self.assertEqual(len(deploy_calls), 2)
         self.assertTrue((self.root / "deploy-complete").exists())
 
+    def test_reconciler_settles_successful_interrupted_helper_without_redeploy(self) -> None:
+        wrapper = self.bin / "interrupted-after-success"
+        wrapper.write_text(
+            '#!/usr/bin/env bash\nset -euo pipefail\n'
+            '"$TEST_DEPLOY_SCRIPT" "$@"\nexit 42\n', encoding="utf-8"
+        )
+        wrapper.chmod(0o755)
+        result = self.reconcile_stale_public_commit(
+            deploy_helper=wrapper, extra_env={"TEST_DEPLOY_SCRIPT": str(self.test_deploy_script)}
+        )
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("deploy helper failed with exit code 42", result.stderr)
+        pending_path = self.state / "reconcile-receipts" / f"{self.commit}.json"
+        helper_path = self.state / "receipts" / f"{self.commit}.json"
+
+        def read(path):
+            return run(self.privileged(["cat", str(path)])).stdout
+
+        pending = read(pending_path)
+        helper = read(helper_path)
+        self.assertEqual(json.loads(pending)["result"], "deployment_failed")
+        self.assertEqual(json.loads(helper)["result"], "verified")
+        self.assertEqual(json.loads(pending)["deploy_invocation_id"],
+                         json.loads(helper)["deploy_invocation_id"])
+        calls = read(self.root / "weltgewebe-up.log")
+        self.install_root_json(helper_path, {**json.loads(helper), "deploy_invocation_id": "f" * 64})
+        retry = self.reconcile_stale_public_commit(deploy_helper=self.bin / "forbidden-deploy")
+        self.assertNotEqual(retry.returncode, 0)
+        self.assertEqual(read(pending_path), pending)
+        self.install_root_json(helper_path, json.loads(helper))
+        digest = json.loads(pending)["web_artifact_sha256"]
+        artifact = self.state / "artifacts" / f"web-{self.commit}-{digest}.tar.gz"
+        held = artifact.with_suffix(".held")
+        run(self.privileged(["mv", str(artifact), str(held)]))
+        self.install_root_text(artifact, "corrupt")
+        retry = self.reconcile_stale_public_commit(deploy_helper=self.bin / "forbidden-deploy")
+        self.assertNotEqual(retry.returncode, 0)
+        self.assertEqual(read(pending_path), pending)
+        run(self.privileged(["mv", "-f", str(held), str(artifact)]))
+        retry = self.reconcile_stale_public_commit(
+            deploy_helper=self.bin / "forbidden-deploy",
+            extra_env={"TEST_PUBLIC_VERIFICATION_SCHEMA": "99"},
+        )
+        self.assertNotEqual(retry.returncode, 0)
+        self.assertEqual(read(pending_path), pending)
+        retry = self.reconcile_stale_public_commit(deploy_helper=self.bin / "forbidden-deploy")
+        self.restore_test_ownership()
+        self.assertEqual(retry.returncode, 0, retry.stdout + retry.stderr)
+        self.assertIn("production_reconcile=settled_verified", retry.stdout)
+        self.assertEqual((self.root / "weltgewebe-up.log").read_text(), calls)
+        self.assertEqual(json.loads(helper_path.read_text()), json.loads(helper))
+        verified = json.loads(pending_path.read_text())
+        self.assertEqual(verified["result"], "verified")
+        self.assertEqual(verified["web_artifact_sha256"], digest)
+        self.assertEqual(json.loads((self.state / "reconcile-receipts/last-verified.json").read_text()), verified)
+
     def test_reconciler_rejects_unbound_tempfail_without_supersession(self) -> None:
         result = self.reconcile_stale_public_commit(
             deploy_helper=self.bin / "tempfail-deploy"

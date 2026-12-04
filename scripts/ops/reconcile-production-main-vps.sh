@@ -586,7 +586,6 @@ if payload["result"] in {"deploying", "deployment_failed"}:
             or not re.fullmatch(r"[0-9a-f]{64}", sys.argv[7])):
         raise SystemExit("unsettled deployment state lacks exact invocation identity")
     payload["deploy_invocation_id"] = sys.argv[7]
-write_secure_json(path, payload)
 # The per-commit receipt is mutable progress, including on a later no-op.
 # Preserve the last fully verified deployment separately. An observation
 # of matching version strings is not a verified deployment.
@@ -597,6 +596,7 @@ if payload["result"] == "verified":
             or not re.fullmatch(r"[0-9a-f]{64}", payload["web_artifact_sha256"] or "")):
         raise SystemExit("verified deployment state lacks exact source/artifact identity")
     write_secure_json(path.with_name("last-verified.json"), payload)
+write_secure_json(path, payload)
 PY
   state_result="$result"
 }
@@ -606,10 +606,15 @@ PY
 # observation/build of the same target. Settlement/rollback must resolve it.
 require_settled_target() {
   local commit="$1"
-  run_ops_python "$RECEIPT_ROOT/$commit.json" "$commit" << 'PY_UNSETTLED_DEPLOY'
+  run_ops_python "$RECEIPT_ROOT/$commit.json" "$commit" "${2:-refuse}" \
+    "${DEPLOY_RECEIPT_ROOT:-}" "${ARTIFACT_ROOT:-}" << 'PY_UNSETTLED_DEPLOY'
+import hashlib
 import os
 import re
+import stat
 import sys
+from datetime import datetime
+from pathlib import Path
 sys.path.insert(0, os.environ["WELTGEWEBE_OPS_SCRIPT_DIR"])
 from weltgewebe_secure_receipt_io import read_secure_json
 
@@ -627,7 +632,54 @@ if receipt is not None:
                 or not isinstance(receipt.get("deploy_invocation_id"), str)
                 or not re.fullmatch(r"[0-9a-f]{64}", receipt["deploy_invocation_id"])):
             raise SystemExit("unsettled deployment receipt identity is invalid")
-        raise SystemExit("exact target has an unsettled deployment; recovery or settlement required")
+        blocked = "exact target has an unsettled deployment; recovery or settlement required"
+        if sys.argv[3] != "settle":
+            raise SystemExit(blocked)
+        commit = sys.argv[2]
+        digest = receipt["web_artifact_sha256"]
+        invocation = receipt["deploy_invocation_id"]
+        # Require the original helper's terminal success, not version labels.
+        helper = read_secure_json(Path(sys.argv[4]) / f"{commit}.json", missing_ok=True)
+        expected = {
+            "schema_version": 5, "environment": "production",
+            "commit": commit, "web_artifact_sha256": digest,
+            "api_commit": commit, "frontend_commit": commit,
+            "observed_main_after_deploy": commit,
+            "lock_domain": "weltgewebe-production-deployment-v1",
+            "lock_owner_entrypoint": "reconciler", "lock_handoff": "inherited",
+            "result": "verified", "deploy_invocation_id": invocation,
+        }
+        time_keys = ("started_at", "migration_completed_at", "completed_at")
+        if (helper is None or set(helper) != set(expected) | set(time_keys)
+                or any(helper.get(k) != v for k, v in expected.items())):
+            raise SystemExit(blocked)
+        try:
+            times = [datetime.fromisoformat(helper[k].replace("Z", "+00:00"))
+                     for k in time_keys]
+            if any(t.utcoffset() is None for t in times) or not times[0] <= times[1] <= times[2]:
+                raise ValueError("invalid timestamps")
+        except (ValueError, TypeError, AttributeError, OverflowError):
+            raise SystemExit(blocked)
+        archive = Path(sys.argv[5]) / f"web-{commit}-{digest}.tar.gz"
+        def identity(s):
+            return (s.st_dev, s.st_ino, s.st_size, s.st_mode, s.st_uid,
+                    s.st_nlink, s.st_mtime_ns, s.st_ctime_ns)
+        try:
+            fd = os.open(archive, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(fd, "rb") as stream:
+                before = os.fstat(stream.fileno())
+                if (not stat.S_ISREG(before.st_mode) or before.st_uid != 0
+                        or before.st_nlink != 1 or before.st_mode & 0o022):
+                    raise ValueError("unsafe archive metadata")
+                actual = hashlib.file_digest(stream, "sha256").hexdigest()
+                after = os.fstat(stream.fileno())
+                current = archive.lstat()
+                if (actual != digest or identity(before) != identity(after)
+                        or identity(current) != identity(before)):
+                    raise ValueError("archive identity changed")
+        except (OSError, ValueError):
+            raise SystemExit(blocked)
+        print(digest, invocation)
 PY_UNSETTLED_DEPLOY
 }
 
@@ -1222,6 +1274,7 @@ cleanup() {
     rm -f -- "$source_archive"
   fi
   if ((rc != 0)) && [[ -n "$target_commit" ]] &&
+    [[ "$state_result" != "settlement_pending" ]] &&
     ! is_terminal_success_state "$state_result"; then
     if [[ "$state_result" == "deploying" ]]; then
       write_state "deployment_failed" "" "deployment invocation unresolved; reconciler exit code $rc" || true
@@ -1820,14 +1873,23 @@ available_kib="$(df -Pk "$ARTIFACT_ROOT" | awk 'NR==2 {print $4}')"
 
 target_commit="$(fetch_main)"
 [[ "$target_commit" =~ ^[0-9a-f]{40}$ ]] || fail "origin/main did not resolve to a full commit"
-if ! require_settled_target "$target_commit"; then
+if ! settlement_identity="$(require_settled_target "$target_commit" settle)"; then
   # The EXIT trap must not replace the very evidence that stopped the retry.
   target_commit=""
   fail "previous deployment is not settled; no new deployment attempt"
 fi
+if [[ -n "$settlement_identity" ]]; then
+  # Preserve original intent until every readback passes.
+  state_result="settlement_pending"
+  read -r artifact_sha deploy_invocation_id <<< "$settlement_identity"
+  [[ "$artifact_sha" =~ ^[0-9a-f]{64}$ && "$deploy_invocation_id" =~ ^[0-9a-f]{64}$ ]] ||
+    fail "settlement identity projection is invalid"
+fi
 python3 -I "$AUTHORIZER" --commit "$target_commit" ||
   fail "origin/main does not equal the authorized production release"
-write_state "observed" "$target_commit" "reconcile started"
+if [[ "$state_result" != "settlement_pending" ]]; then
+  write_state "observed" "$target_commit" "reconcile started"
+fi
 
 # Schaubild is a separately versioned native runtime served by this edge.
 # A same-commit no-op therefore needs the exact reviewed OCI digest from this
@@ -1980,11 +2042,25 @@ if "$LIVE_VERIFIER" \
   fi
   observed_main="$(fetch_main)"
   if [[ "$observed_main" != "$target_commit" ]]; then
+    [[ "$state_result" != "settlement_pending" ]] ||
+      fail "unsettled deployment: main advanced during readback"
     write_state "superseded_after_observe" "$observed_main" "main advanced after public readback"
     echo "production_reconcile=superseded observed=$target_commit current=$observed_main"
     exit 0
   fi
   if [[ "$basemap_identity_matches" == "1" && "$schauwerk_identity_matches" == "1" ]]; then
+    if [[ "$state_result" == "settlement_pending" ]]; then
+      python3 -I "$AUTHORIZER" --commit "$target_commit" \
+        --image-digest "${expected_schauwerk_image_ref##*@}" ||
+        fail "production HOLD was withdrawn during settlement"
+      [[ "$(require_settled_target "$target_commit" settle)" == "$settlement_identity" ]] ||
+        fail "settlement evidence changed during readback"
+      repair_observed_deployment_state "$initial_receipt"
+      write_state "verified" "$target_commit" "original helper invocation and fresh public readback verified"
+      ln -sfn "reconcile-receipts/$target_commit.json" "$STATE_ROOT/reconcile-current.json"
+      echo "production_reconcile=settled_verified commit=$target_commit artifact_sha256=$artifact_sha"
+      exit 0
+    fi
     repair_observed_deployment_state "$initial_receipt"
     write_state "consistent_observed_unattested" "$target_commit" \
       "public identity, artifact declaration, Germany basemap delivery, and reviewed Schauwerk release matched; provenance remains unattested"
@@ -1994,6 +2070,8 @@ if "$LIVE_VERIFIER" \
     echo "production_reconcile=noop commit=$target_commit state=consistent_observed_unattested basemap_variant=germany schauwerk_release=verified"
     exit 0
   fi
+  [[ "$state_result" != "settlement_pending" ]] ||
+    fail "unsettled deployment: public basemap or Schaubild verification failed"
   if [[ "$schauwerk_identity_matches" != "1" ]]; then
     write_state "schauwerk_release_identity_drift" "$target_commit" \
       "public commit matched but the public Schaubild runtime did not match the reviewed OCI digest; redeploy required"
@@ -2004,6 +2082,9 @@ if "$LIVE_VERIFIER" \
     echo "production_reconcile=repair_required commit=$target_commit reason=basemap_identity_drift"
   fi
 fi
+
+[[ "$state_result" != "settlement_pending" ]] ||
+  fail "unsettled deployment: public release verification failed"
 
 # An already-admitted target may have failed on a previous invocation.
 # Refresh exact CI and recovery before trying to change the live release again.
