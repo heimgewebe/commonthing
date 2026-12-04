@@ -2050,12 +2050,15 @@ def evaluate_evidence(
             if previous_current is None or ordering(record) >= ordering(previous_current):
                 current_latest[key] = record
 
-    # A reused positive must never overrule a current-base negative, even
-    # when the older-base attestation is edited later. A later negative on
-    # a verified reusable base still blocks an earlier current-base PASS.
+    # A reused positive must never overrule a current-base negative or a
+    # PASS with unresolved findings, even when the older-base attestation
+    # is edited later. A later negative on a verified reusable base still
+    # blocks an earlier current-base PASS.
     if merge_group_proof is not None:
         for key, record in current_latest.items():
-            if record["verdict"] != "PASS" and latest[key]["verdict"] == "PASS":
+            if (
+                record["verdict"] != "PASS" or record.get("findings_resolved") is not True
+            ) and latest[key]["verdict"] == "PASS":
                 latest[key] = record
 
     blocking = [record for record in latest.values() if record["verdict"] != "PASS"]

@@ -2109,6 +2109,21 @@ class MergeGroupEvidenceTests(unittest.TestCase):
         )
         self.assertFalse(self._evaluate_group([current_fail, prior_pass], self._proof())["pass"])
 
+    def test_current_unresolved_findings_cannot_be_overwritten_by_reused_pass(self) -> None:
+        record = _record(self.bundle, reviewer="reviewer", axis="correctness", risk="R1")
+        current_unresolved = _comment({**record, "findings_resolved": False}, comment_id=1)
+        prior_pass = _comment({**record, "base_sha": self.prior}, comment_id=2)
+        for comments in ([current_unresolved, prior_pass], [prior_pass, current_unresolved]):
+            with self.subTest(order=[comment["id"] for comment in comments]):
+                result = self._evaluate_group(comments, self._proof())
+                self.assertFalse(result["pass"], result)
+                self.assertEqual(result["accepted_review_count"], 0)
+        self.assertFalse(self._evaluate_group([current_unresolved], None)["pass"])
+        current_resolved = _comment(record, comment_id=3)
+        self.assertTrue(self._evaluate_group(
+            [current_unresolved, prior_pass, current_resolved], self._proof()
+        )["pass"])
+
     def test_later_negative_on_verified_prior_base_still_blocks(self) -> None:
         current_pass = _comment(
             _record(self.bundle, reviewer="reviewer", axis="correctness", risk="R1"),
