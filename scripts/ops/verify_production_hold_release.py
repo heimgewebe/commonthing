@@ -721,11 +721,15 @@ def _select_schaubild_publish_run(payload: dict, source_commit: str) -> dict:
         and all(isinstance(run.get(key), dict)
                 and run[key].get("full_name") == _SCHAUWERK_REPO
                 for key in ("repository", "head_repository"))
-        and all(type(run.get(key)) is int and run[key] > 0
-                for key in ("id", "run_number", "run_attempt"))
     ]
     if not exact:
         raise HoldReleaseError("exact Schaubild producer publish missing")
+    # Never discard a matching run with an invalid identity and silently
+    # select an older successful run: its ordering cannot be established.
+    if any(not all(type(run.get(key)) is int and run[key] > 0
+                   for key in ("id", "run_number", "run_attempt"))
+           for run in exact):
+        raise HoldReleaseError("exact Schaubild producer publish identity invalid")
     order = max((run["run_number"], run["run_attempt"]) for run in exact)
     newest = [run for run in exact if (run["run_number"], run["run_attempt"]) == order]
     if len(newest) != 1:

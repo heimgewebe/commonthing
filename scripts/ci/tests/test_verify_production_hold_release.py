@@ -881,6 +881,13 @@ class SchaubildProducerEvidenceTests(unittest.TestCase):
         newer = {**run, "run_attempt": 3, "status": "in_progress", "conclusion": None}
         with self.assertRaises(verifier.HoldReleaseError):
             verifier._select_schaubild_publish_run({"workflow_runs": [run, newer]}, COMMIT)
+        for identity in ({"run_attempt": None}, {"run_number": True}, {"id": 0}):
+            with self.subTest(identity=identity):
+                malformed_newer = {**run, "id": 14, "run_number": 15,
+                                   "status": "in_progress", "conclusion": None, **identity}
+                with self.assertRaisesRegex(verifier.HoldReleaseError, "identity invalid"):
+                    verifier._select_schaubild_publish_run(
+                        {"workflow_runs": [run, malformed_newer]}, COMMIT)
         for job_change in ({"conclusion": "skipped"}, {"run_attempt": 1}, {"head_sha": "d" * 40}):
             with self.subTest(job_change=job_change):
                 bad_jobs = {"total_count": 2, "jobs": [
