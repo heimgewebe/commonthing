@@ -304,3 +304,20 @@ https://magic.commonthing.net {
 		respond "Manabrew unavailable" 503
 	}
 }
+
+# Forgejo owns its private repositories and login. The commonThing edge
+# terminates TLS and forwards only to a dedicated local socket.
+https://forgejo.commonthing.net {
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "no-referrer"
+	}
+	reverse_proxy unix//run/forgejo-frontdoor/http.sock {
+		header_up -Forwarded
+		header_up X-Forwarded-For {remote_host}
+	}
+	handle_errors {
+		respond "Forgejo unavailable" 503
+	}
+}
