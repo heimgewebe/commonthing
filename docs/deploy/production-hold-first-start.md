@@ -373,6 +373,17 @@ sowie ein neuer unveränderlicher Renderer-Lock sind nicht pauschal
 ausgeschlossen. Ein neuer OCI-Digest benötigt trotzdem seine unabhängige
 Registry- und Release-Evidenz.
 
+Der lesende Nachweis `verify_standing_schaubild_release` bindet den exakten
+Consumer-Git-Lock an den jüngsten erfolgreichen expliziten Producer-Lauf
+für dessen Quellcommit, die beiden Jobs build-smoke und publish sowie die
+tatsächlich gelesenen GHCR-Bytes. Commit-Tag, Digest, Plattformmanifest und
+Config werden anhand SHA-256 und Descriptorgröße geprüft; die Config muss
+linux/amd64 und die exakten Source-/Revision-Labels enthalten. Die
+Producer-Attempt-Identität wird danach erneut gelesen. Kein Registry-Push,
+Image-Pull in den Container-Daemon oder neuer Credential-Pfad; keine
+Releaseentscheidung. Der Nachweis erweitert die bisherige Routinefreigabe
+noch nicht.
+
 Die Baseline muss durch den späteren Aufrufer aus der letzten tatsächlich
 gesund verifizierten Auslieferung stammen, niemals nur aus dem letzten
 Zulassungsreceipt. Die Projektion ist kein Dateipfad-Allowlist-Beweis für

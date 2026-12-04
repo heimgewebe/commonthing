@@ -759,6 +759,153 @@ class HoldReleaseVerificationTests(unittest.TestCase):
 
 
 
+class SchaubildProducerEvidenceTests(unittest.TestCase):
+    def fixture(self):
+        def encode(value):
+            return json.dumps(value, separators=(",", ":")).encode()
+
+        config = encode({
+            "architecture": "amd64", "os": "linux",
+            "config": {"Labels": {
+                "org.opencontainers.image.source": "https://github.com/heimgewebe/schauwerk",
+                "org.opencontainers.image.revision": COMMIT,
+            }},
+        })
+        def descriptor(raw, media):
+            return {"digest": verifier._oci_digest(raw), "size": len(raw), "mediaType": media}
+
+        image = encode({"schemaVersion": 2, "mediaType": verifier._OCI_MANIFEST_TYPES[0],
+                        "config": descriptor(config, verifier._OCI_CONFIG_TYPES[0]), "layers": []})
+        selected = {**descriptor(image, verifier._OCI_MANIFEST_TYPES[0]),
+                    "platform": {"os": "linux", "architecture": "amd64"}}
+        index = encode({"schemaVersion": 2, "mediaType": verifier._OCI_INDEX_TYPES[0],
+                        "manifests": [selected, {**selected, "platform": {
+                            "os": "unknown", "architecture": "unknown"}}]})
+        digest = verifier._oci_digest(index)
+        run = {"head_sha": COMMIT, "head_branch": "main", "event": "workflow_dispatch",
+               "path": ".github/workflows/native-schaubild-image.yml",
+               "repository": {"full_name": "heimgewebe/schauwerk"},
+               "head_repository": {"full_name": "heimgewebe/schauwerk"},
+               "id": 13, "run_number": 14, "run_attempt": 2,
+               "status": "completed", "conclusion": "success"}
+        jobs = {"total_count": 2, "jobs": [
+            {"name": name, "id": ident, "run_id": 13, "run_attempt": 2,
+             "head_sha": COMMIT, "status": "completed", "conclusion": "success"}
+            for ident, name in [(21, "build-smoke"), (22, "publish")]
+        ]}
+        paths = {
+            "runs": encode({"workflow_runs": [run]}), "jobs": encode(jobs),
+            "token": encode({"token": "public-fixture"}),
+            "/manifests/" + COMMIT: index, "/manifests/" + digest: index,
+            "/manifests/" + selected["digest"]: image,
+            "/blobs/" + verifier._oci_digest(config): config,
+        }
+        def read(url, **kwargs):
+            if "/actions/workflows/" in url:
+                return paths["runs"]
+            if "/jobs?" in url:
+                return paths["jobs"]
+            if "/token?" in url:
+                return paths["token"]
+            for key, raw in paths.items():
+                if key.startswith("/") and url.endswith(key):
+                    self.assertEqual(kwargs.get("registry_token"), "public-fixture")
+                    return raw
+            raise AssertionError(url)
+        return paths, read, digest, selected["digest"], run, jobs
+
+    def test_exact_index_manifest_config_and_producer_attempt(self):
+        paths, read, digest, selected, _, _ = self.fixture()
+        with mock.patch.object(verifier, "read_locked_image_identity", return_value={
+            "source_commit": COMMIT, "image_digest": digest,
+        }), mock.patch.object(verifier, "_read_public_release_bytes", side_effect=read):
+            proof = verifier.verify_standing_schaubild_release(Path("/fixture"), "b" * 40)
+        self.assertEqual(proof["image_digest"], digest)
+        self.assertEqual(proof["manifest_digest"], selected)
+        self.assertEqual(proof["producer_run_attempt"], 2)
+        self.assertEqual(proof["publish_job_id"], 22)
+        self.assertIs(proof["release_authorized"], False)
+
+    def test_registry_rejects_tag_drift_corrupt_manifest_and_config(self):
+        for kind in ("tag", "root", "manifest", "config"):
+            with self.subTest(kind=kind):
+                paths, read, digest, selected, _, _ = self.fixture()
+                key = {"tag": "/manifests/" + COMMIT, "root": "/manifests/" + digest,
+                       "manifest": "/manifests/" + selected,
+                       "config": next(key for key in paths if key.startswith("/blobs/"))}[kind]
+                paths[key] += b" "
+                with mock.patch.object(verifier, "_read_public_release_bytes", side_effect=read):
+                    with self.assertRaises(verifier.HoldReleaseError):
+                        verifier._verify_schaubild_registry(COMMIT, digest)
+
+    def test_registry_rejects_ambiguous_platform_and_wrong_labels_even_if_hashes_match(self):
+        paths, read, digest, selected, _, _ = self.fixture()
+        index = json.loads(paths["/manifests/" + digest])
+        index["manifests"].append(index["manifests"][0])
+        raw = json.dumps(index).encode()
+        changed = verifier._oci_digest(raw)
+        paths["/manifests/" + COMMIT] = raw
+        paths["/manifests/" + changed] = raw
+        with mock.patch.object(verifier, "_read_public_release_bytes", side_effect=read):
+            with self.assertRaisesRegex(verifier.HoldReleaseError, "missing or ambiguous"):
+                verifier._verify_schaubild_registry(COMMIT, changed)
+        paths, read, digest, selected, _, _ = self.fixture()
+        # A completely self-consistent manifest for another source is still not
+        # the source revision named by this consumer lock.
+        config_key = next(key for key in paths if key.startswith("/blobs/"))
+        config = json.loads(paths[config_key])
+        config["config"]["Labels"]["org.opencontainers.image.revision"] = "c" * 40
+        raw_config = json.dumps(config).encode()
+        config_digest = verifier._oci_digest(raw_config)
+        paths["/blobs/" + config_digest] = raw_config
+        image = json.loads(paths["/manifests/" + selected])
+        image["config"].update(digest=config_digest, size=len(raw_config))
+        raw_image = json.dumps(image).encode()
+        changed = verifier._oci_digest(raw_image)
+        paths["/manifests/" + changed] = raw_image
+        paths["/manifests/" + COMMIT] = raw_image
+        with mock.patch.object(verifier, "_read_public_release_bytes", side_effect=read):
+            with self.assertRaisesRegex(verifier.HoldReleaseError, "source labels"):
+                verifier._verify_schaubild_registry(COMMIT, changed)
+
+    def test_publish_requires_exact_latest_explicit_run_and_both_jobs(self):
+        _, _, _, _, run, jobs = self.fixture()
+        for change in ({"event": "push"}, {"head_branch": "topic"},
+                       {"path": ".github/workflows/ci.yml"}, {"conclusion": "failure"},
+                       {"run_attempt": True}):
+            with self.subTest(change=change):
+                with self.assertRaises(verifier.HoldReleaseError):
+                    verifier._select_schaubild_publish_run({"workflow_runs": [{**run, **change}]}, COMMIT)
+        newer = {**run, "run_attempt": 3, "status": "in_progress", "conclusion": None}
+        with self.assertRaises(verifier.HoldReleaseError):
+            verifier._select_schaubild_publish_run({"workflow_runs": [run, newer]}, COMMIT)
+        for job_change in ({"conclusion": "skipped"}, {"run_attempt": 1}, {"head_sha": "d" * 40}):
+            with self.subTest(job_change=job_change):
+                bad_jobs = {"total_count": 2, "jobs": [
+                    jobs["jobs"][0], {**jobs["jobs"][1], **job_change},
+                ]}
+                with self.assertRaises(verifier.HoldReleaseError):
+                    verifier._verify_schaubild_publish_jobs(bad_jobs, COMMIT, 13, 2)
+
+    def test_publish_rerun_during_registry_verification_is_rejected(self):
+        paths, read, digest, _, run, _ = self.fixture()
+        reads = 0
+
+        def raced(url, **kwargs):
+            nonlocal reads
+            if "/actions/workflows/" in url:
+                reads += 1
+                if reads == 2:
+                    return json.dumps({"workflow_runs": [{**run, "run_attempt": 3}]}).encode()
+            return read(url, **kwargs)
+
+        with mock.patch.object(verifier, "read_locked_image_identity", return_value={
+            "source_commit": COMMIT, "image_digest": digest,
+        }), mock.patch.object(verifier, "_read_public_release_bytes", side_effect=raced):
+            with self.assertRaisesRegex(verifier.HoldReleaseError, "attempt changed"):
+                verifier.verify_standing_schaubild_release(Path("/fixture"), "b" * 40)
+
+
 class ExternalRecoveryEvidenceTests(unittest.TestCase):
     """The evidence contract does not itself grant deployment authority."""
 
