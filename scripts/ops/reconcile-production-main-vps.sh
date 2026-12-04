@@ -556,7 +556,7 @@ write_state() {
   local detail="${3:-}"
   [[ -n "$target_commit" ]] || return 0
   local receipt="$RECEIPT_ROOT/$target_commit.json"
-  run_ops_python "$receipt" "$target_commit" "$result" "$artifact_sha" "$observed_main" "$detail" << 'PY'
+  run_ops_python "$receipt" "$target_commit" "$result" "$artifact_sha" "$observed_main" "$detail" "${deploy_invocation_id:-}" << 'PY'
 import json
 import os
 import secrets
@@ -579,6 +579,13 @@ payload = {
     "lock_owner_entrypoint": "reconciler",
     "recorded_at": datetime.now(timezone.utc).isoformat(),
 }
+if payload["result"] in {"deploying", "deployment_failed"}:
+    import re
+    if (not re.fullmatch(r"[0-9a-f]{40}", payload["target_commit"])
+            or not re.fullmatch(r"[0-9a-f]{64}", payload["web_artifact_sha256"] or "")
+            or not re.fullmatch(r"[0-9a-f]{64}", sys.argv[7])):
+        raise SystemExit("unsettled deployment state lacks exact invocation identity")
+    payload["deploy_invocation_id"] = sys.argv[7]
 write_secure_json(path, payload)
 # The per-commit receipt is mutable progress, including on a later no-op.
 # Preserve the last fully verified deployment separately. An observation
@@ -592,6 +599,36 @@ if payload["result"] == "verified":
     write_secure_json(path.with_name("last-verified.json"), payload)
 PY
   state_result="$result"
+}
+
+# A process may die after the helper has begun to change production, including
+# before its own receipt is written. Never overwrite this evidence with a new
+# observation/build of the same target. Settlement/rollback must resolve it.
+require_settled_target() {
+  local commit="$1"
+  run_ops_python "$RECEIPT_ROOT/$commit.json" "$commit" << 'PY_UNSETTLED_DEPLOY'
+import os
+import re
+import sys
+sys.path.insert(0, os.environ["WELTGEWEBE_OPS_SCRIPT_DIR"])
+from weltgewebe_secure_receipt_io import read_secure_json
+
+receipt = read_secure_json(sys.argv[1], missing_ok=True)
+if receipt is not None:
+    if (type(receipt.get("schema_version")) is not int
+            or receipt["schema_version"] != 3
+            or receipt.get("target_commit") != sys.argv[2]
+            or receipt.get("lock_domain") != "weltgewebe-production-deployment-v1"
+            or receipt.get("lock_owner_entrypoint") != "reconciler"):
+        raise SystemExit("previous reconcile receipt identity is invalid")
+    if receipt.get("result") in {"deploying", "deployment_failed"}:
+        if (not isinstance(receipt.get("web_artifact_sha256"), str)
+                or not re.fullmatch(r"[0-9a-f]{64}", receipt["web_artifact_sha256"])
+                or not isinstance(receipt.get("deploy_invocation_id"), str)
+                or not re.fullmatch(r"[0-9a-f]{64}", receipt["deploy_invocation_id"])):
+            raise SystemExit("unsettled deployment receipt identity is invalid")
+        raise SystemExit("exact target has an unsettled deployment; recovery or settlement required")
+PY_UNSETTLED_DEPLOY
 }
 
 read_deploy_terminal_result() {
@@ -1186,7 +1223,11 @@ cleanup() {
   fi
   if ((rc != 0)) && [[ -n "$target_commit" ]] &&
     ! is_terminal_success_state "$state_result"; then
-    write_state "failed" "" "reconciler exit code $rc" || true
+    if [[ "$state_result" == "deploying" ]]; then
+      write_state "deployment_failed" "" "deployment invocation unresolved; reconciler exit code $rc" || true
+    else
+      write_state "failed" "" "reconciler exit code $rc" || true
+    fi
   fi
   exit "$rc"
 }
@@ -1779,6 +1820,11 @@ available_kib="$(df -Pk "$ARTIFACT_ROOT" | awk 'NR==2 {print $4}')"
 
 target_commit="$(fetch_main)"
 [[ "$target_commit" =~ ^[0-9a-f]{40}$ ]] || fail "origin/main did not resolve to a full commit"
+if ! require_settled_target "$target_commit"; then
+  # The EXIT trap must not replace the very evidence that stopped the retry.
+  target_commit=""
+  fail "previous deployment is not settled; no new deployment attempt"
+fi
 python3 -I "$AUTHORIZER" --commit "$target_commit" ||
   fail "origin/main does not equal the authorized production release"
 write_state "observed" "$target_commit" "reconcile started"
@@ -2085,11 +2131,13 @@ fi
 deploy_invocation_id="$(new_deploy_invocation_id)"
 [[ "$deploy_invocation_id" =~ ^[0-9a-f]{64}$ ]] ||
   fail "deploy invocation identity generation failed"
-set +e
 python3 -I "$AUTHORIZER" --commit "$target_commit" \
   --image-digest "${expected_schauwerk_image_ref##*@}" ||
   fail "production HOLD was withdrawn before deploy and migrations"
-
+# Persist intent before the first potentially mutating helper invocation.
+# An interrupted process must leave the exact source/artifact/invocation.
+write_state "deploying" "$target_commit" "deployment helper invocation starting"
+set +e
 WELTGEWEBE_PRODUCTION_LOCK_FD="$PRODUCTION_LOCK_FD" \
   WELTGEWEBE_PRODUCTION_LOCK_DOMAIN="$PRODUCTION_LOCK_DOMAIN" \
   WELTGEWEBE_PRODUCTION_LOCK_OWNER_ENTRYPOINT="reconciler" \

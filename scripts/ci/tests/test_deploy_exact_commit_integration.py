@@ -1693,7 +1693,17 @@ class DeployExactCommitIntegrationTests(unittest.TestCase):
         result = self.reconcile_stale_public_commit(
             deploy_helper=self.bin / "tempfail-deploy"
         )
+        # Exercise the actual second scheduler invocation. The ordinary
+        # helper must never be reached and the failure receipt must survive.
+        receipt_path = self.state / "reconcile-receipts" / f"{self.commit}.json"
+        before = run(self.privileged(["cat", str(receipt_path)])).stdout
+        retry = self.reconcile_stale_public_commit()
+        after = run(self.privileged(["cat", str(receipt_path)])).stdout
         self.restore_test_ownership()
+        self.assertNotEqual(retry.returncode, 0)
+        self.assertIn("previous deployment is not settled", retry.stderr)
+        self.assertEqual(before, after)
+        self.assertFalse((self.root / "weltgewebe-up.log").exists())
         self.assertNotEqual(result.returncode, 0)
         self.assertIn(
             "unexplained temporary failure under inherited production lock",
@@ -1702,7 +1712,9 @@ class DeployExactCommitIntegrationTests(unittest.TestCase):
         receipt = json.loads(
             (self.state / "reconcile-receipts" / f"{self.commit}.json").read_text()
         )
-        self.assertEqual(receipt["result"], "failed")
+        self.assertEqual(receipt["result"], "deployment_failed")
+        self.assertRegex(receipt["deploy_invocation_id"], r"^[0-9a-f]{64}$")
+        self.assertRegex(receipt["web_artifact_sha256"], r"^[0-9a-f]{64}$")
         self.assertFalse((self.state / "receipts" / f"{self.commit}.json").exists())
 
     def test_deploy_helper_rejects_each_invalid_inherited_handoff_branch(self) -> None:
@@ -1781,6 +1793,7 @@ class DeployExactCommitIntegrationTests(unittest.TestCase):
         )
         for exit_code, result_value in cases:
             with self.subTest(exit_code=exit_code, result=result_value):
+                self.remove_deploy_test_receipts()
                 result = self.reconcile_stale_public_commit(
                     deploy_helper=self.bin / "terminal-receipt-deploy",
                     extra_env={
@@ -1890,6 +1903,8 @@ class DeployExactCommitIntegrationTests(unittest.TestCase):
         self.assertRegex(receipt["deploy_invocation_id"], r"^[0-9a-f]{64}$")
 
     def remove_deploy_test_receipts(self) -> None:
+        # Independent negative scenarios share a temporary fixture. Reset
+        # only their synthetic receipts, never a production retry marker.
         receipt_root = self.state / "receipts"
         run(
             self.privileged(
@@ -1900,6 +1915,7 @@ class DeployExactCommitIntegrationTests(unittest.TestCase):
                     str(receipt_root / f"{self.commit}.json.alias"),
                     str(receipt_root / "last-contention.json"),
                     str(receipt_root / "last-contention.json.alias"),
+                    str(self.state / "reconcile-receipts" / f"{self.commit}.json"),
                 ]
             )
         )
