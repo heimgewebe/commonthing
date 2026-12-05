@@ -655,6 +655,29 @@ git -C "$SOURCE_CHECKOUT" cat-file -e "$COMMIT^{commit}"
 # must refresh its evidence under the same production lock before effects.
 # The inherited path is already refreshed by the lock-holding reconciler.
 if [[ "$lock_handoff" == direct ]]; then
+  # The independent archive-based recovery entrypoint remains available,
+  # but must not overwrite an unresolved or suppressed reconciler attempt.
+  # Only the reconciler can settle its own recorded runtime mutation.
+  run_ops_python "$STATE_ROOT/reconcile-receipts" "$COMMIT" << 'PY_DIRECT_PENDING' || fail "direct recovery must first settle the reconciler attempt"
+import os
+import re
+import sys
+from pathlib import Path
+sys.path.insert(0, os.environ["WELTGEWEBE_OPS_SCRIPT_DIR"])
+from weltgewebe_secure_receipt_io import read_secure_json, validate_secure_directory
+directory = Path(sys.argv[1])
+if not directory.exists() and not directory.is_symlink():
+    raise SystemExit(0)
+validate_secure_directory(directory)
+for path in sorted(directory.iterdir()):
+    if not re.fullmatch(r"[0-9a-f]{40}\.json", path.name):
+        continue
+    record = read_secure_json(path)
+    if record.get("result") in {"deploying", "deployment_failed"} or (
+        record.get("result") == "rolled_back" and path.stem == sys.argv[2]
+    ):
+        raise SystemExit("direct recovery would overwrite unsettled or suppressed deployment evidence")
+PY_DIRECT_PENDING
   approved_commit="$(python3 -I "$AUTHORIZER" --approved-commit)" ||
     fail "production HOLD approval could not be revalidated"
   [[ "$approved_commit" =~ ^[0-9a-f]{40}$ ]] ||

@@ -2079,6 +2079,29 @@ class DeployExactCommitIntegrationTests(unittest.TestCase):
         self.assertFalse((self.state / "reconcile-receipts" / f"{self.commit}.json").exists())
         self.assertFalse((self.root / "weltgewebe-up.log").exists())
 
+    def test_direct_recovery_respects_pending_and_rolled_back_reconciler_attempts(self) -> None:
+        failure = self.reconcile_stale_public_commit(
+            deploy_helper=self.bin / "tempfail-deploy")
+        self.assertNotEqual(failure.returncode, 0)
+        pending = self.state / "reconcile-receipts" / f"{self.commit}.json"
+
+        def read(path):
+            return run(self.privileged(["cat", str(path)])).stdout
+
+        original = json.loads(read(pending))
+        self.assertEqual(original["result"], "deployment_failed")
+        for state in ("deploying", "deployment_failed", "rolled_back"):
+            with self.subTest(state=state):
+                self.install_root_json(pending, {**original, "result": state})
+                before = read(pending)
+                result = self.deploy(advance=False)
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn("direct recovery must first settle", result.stderr)
+                self.assertEqual(read(pending), before)
+                self.assertFalse((self.root / "weltgewebe-up.log").exists())
+                self.assertFalse((self.state / "receipts" / f"{self.commit}.json").exists())
+        self.restore_test_ownership()
+
     def test_reconciler_rejects_unbound_tempfail_without_supersession(self) -> None:
         result = self.reconcile_stale_public_commit(
             deploy_helper=self.bin / "tempfail-deploy"
