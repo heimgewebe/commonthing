@@ -162,6 +162,27 @@ independent digest-qualified image-identity evidence. The plan records
 The existing plan hash, lock-preimage CAS and fresh workflow-run readback
 remain unchanged.
 
+
+The optional `plan-public` command now collects the public workflow and OCI
+evidence directly instead of requiring an operator to assemble three JSON
+files. It uses the fixed producer workflow endpoint, the exact commit tag and
+a separate credential-free digest-qualified Skopeo read on linux/amd64. It
+rereads the accepted workflow before emitting the existing hash-bound plan.
+It does not change the runtime lock. Choose a new plan output file.
+
+```bash
+nix shell github:NixOS/nixpkgs/1f607aa79b6356ed45d3cd3c8079c196e79efa2c#skopeo \
+  --command python3 scripts/preflight/schauwerk_editor_promotion.py plan-public \
+  --lock infra/schauwerk-editor/release-lock.json --output /tmp/schaubild-plan.json
+```
+
+With the normal consumer mutation authority, `apply-public` takes the existing
+`--lock`, `--plan` and explicit `--expected-plan-sha256` arguments, retrieves
+fresh workflow evidence and calls the unchanged CAS apply. These commands do
+not grant PR, merge or production-release authority. Offline evidence-file
+modes remain available. The caller needs `gh` and `skopeo` for planning, and
+`gh` for apply.
+
 The promotion plan binds the lock preimage SHA-256 and has its own plan digest.
 Apply requires a fresh workflow-runs evidence snapshot and revalidates that the
 latest accepted producer release still has exactly the plan's source commit and
