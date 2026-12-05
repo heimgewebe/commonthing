@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+from dataclasses import replace
 import hashlib
 import json
+import os
+import shutil
 import re
 import subprocess
 import tempfile
@@ -13,6 +16,15 @@ import yaml
 
 from scripts.quality.review_governance import (
     Bundle,
+    MergeGroupProof,
+    _verify_queue_delta,
+    _queue_tree_snapshot,
+    _queue_tree_paths_overlap,
+    _verify_queue_squash_tree,
+    _queue_reusable_bases,
+    _observe_merge_group,
+    _queue_reuse_candidates,
+    resolve_review_targets,
     DiffStats,
     GARN_FONT_BYTES,
     GARN_FONT_GIT_BLOB,
@@ -1593,6 +1605,22 @@ class EvidenceTests(unittest.TestCase):
         self.assertFalse(result["pass"])
         self.assertGreaterEqual(result["malformed_evidence_count"], 2)
 
+    def test_invalid_base_sha_is_diagnostic_in_both_review_formats(self) -> None:
+        bundle = _bundle(paths=("config/example.json",))
+        valid = _comment(_record(bundle, reviewer="Reviewer A", axis="correctness", risk="R1"))
+        for invalid in ([], {}, 17, None, "not-a-sha"):
+            for bad in (
+                _comment({**_record(bundle, reviewer="Reviewer B", axis="correctness", risk="R1"),
+                          "base_sha": invalid}, comment_id=2),
+                _forwarded_comment(replace(bundle, base_sha=invalid),
+                                   reviewer="Reviewer B", axis="correctness", comment_id=2),
+            ):
+                with self.subTest(invalid=invalid, body=bad["body"]):
+                    result = _evaluate(bundle=bundle, risk_class="R1", comments=[valid, bad])
+                    self.assertTrue(result["pass"], result["reasons"])
+                    self.assertEqual(result["malformed_evidence_count"], 1)
+                    self.assertFalse(_evaluate(bundle=bundle, risk_class="R1", comments=[bad])["pass"])
+
     def test_evidence_json_may_contain_html_comment_terminator_text(self) -> None:
         bundle = _bundle(paths=("config/example.json",))
         result = _evaluate(
@@ -1764,6 +1792,589 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(result["unauthorized_evidence_count"], 1)
 
 
+
+class MergeGroupEvidenceTests(unittest.TestCase):
+    repository = "heimgewebe/commonthing"
+    run_id = 1234
+    group = "f" * 40
+    prior = "1" * 40
+
+    def setUp(self) -> None:
+        self.diff = b"diff --git a/docs/example.md b/docs/example.md\n"
+        self.bundle = replace(
+            _bundle(), diff_sha256=hashlib.sha256(self.diff).hexdigest()
+        )
+        self.base = self.bundle.base_sha
+        self.head = self.bundle.head_sha
+        self.branch = f"gh-readonly-queue/main/pr-42-{self.base}"
+        repo = {"full_name": self.repository}
+        self.run = {
+            "id": self.run_id,
+            "event": "merge_group",
+            "path": ".github/workflows/ci.yml",
+            "status": "completed",
+            "conclusion": "success",
+            "repository": repo,
+            "head_repository": repo,
+            "head_sha": self.group,
+            "head_branch": self.branch,
+        }
+        self.pr = {
+            "number": 42, "state": "open", "draft": False,
+            "base": {"sha": self.base, "ref": "main", "repo": repo},
+            "head": {"sha": self.head, "repo": repo},
+            "changed_files": 1,
+        }
+        self.commit = {
+            "sha": self.group,
+            "parents": [{"sha": self.base}, {"sha": self.head}],
+        }
+        self.ref = {
+            "ref": "refs/heads/" + self.branch,
+            "object": {"type": "commit", "sha": self.group},
+        }
+        self.files = [
+            {"filename": "docs/example.md", "status": "modified", "sha": "2" * 40}
+        ]
+        self.comparison = self._compare(self.base, self.group, self.files)
+
+    @staticmethod
+    def _compare(base: str, head: str, files: list[dict]) -> dict:
+        return {
+            "status": "ahead",
+            "base_commit": {"sha": base},
+            "merge_base_commit": {"sha": base},
+            "total_commits": 1,
+            "commits": [{"sha": head}],
+            "files": files,
+        }
+
+    def _verify(self, **overrides) -> None:
+        inputs = {
+            "run": self.run, "repository": self.repository,
+            "run_id": self.run_id, "expected_group_sha": self.group,
+            "bundle": self.bundle, "pr": self.pr, "commit": self.commit,
+            "ref": self.ref, "pr_files": self.files,
+            "comparison": self.comparison, "group_diff": self.diff,
+        }
+        inputs.update(overrides)
+        _verify_queue_delta(**inputs)
+
+    def test_exact_single_pr_merge_delta(self) -> None:
+        self._verify()
+
+    def test_wrong_run_repository_event_workflow_head_or_state(self) -> None:
+        for changes in (
+            {"id": 999}, {"event": "pull_request"},
+            {"path": ".github/workflows/other.yml"}, {"status": "in_progress"},
+            {"conclusion": "failure"}, {"head_sha": "0" * 40},
+            {"head_repository": {"full_name": "other/repo"}},
+            {"head_branch": "main"}, {"head_branch": self.branch + "/extra"},
+            {"head_branch": self.branch.replace("pr-42-", "pr-43-")},
+        ):
+            with self.subTest(changes=changes), self.assertRaises(GovernanceError):
+                self._verify(run={**self.run, **changes})
+
+    def test_wrong_pr_or_multiple_parents_or_obsolete_ref(self) -> None:
+        for overrides in (
+            {"pr": {**self.pr, "state": "closed"}},
+            {"pr": {**self.pr, "draft": True}},
+            {"pr": {**self.pr, "base": {**self.pr["base"], "sha": self.prior}}},
+            {"pr": {**self.pr, "head": {**self.pr["head"], "sha": self.prior}}},
+            {"commit": {**self.commit, "parents": self.commit["parents"] + [{"sha": self.prior}]}},
+            {"commit": {**self.commit, "parents": list(reversed(self.commit["parents"]))}},
+            {"ref": {**self.ref, "object": {"type": "commit", "sha": self.prior}}},
+        ):
+            with self.subTest(overrides=overrides), self.assertRaises(GovernanceError):
+                self._verify(**overrides)
+
+    def test_initial_queue_contract_rejects_stacked_and_unproved_squash_groups(self) -> None:
+        with mock.patch("scripts.quality.review_governance._queue_api", return_value={}):
+            for parents in (
+                [{"sha": self.prior}, {"sha": self.head}],
+                [{"sha": self.base}],
+            ):
+                with self.subTest(parents=parents), self.assertRaises(GovernanceError):
+                    self._verify(commit={**self.commit, "parents": parents})
+
+    def _tree_fixtures(self, *, overlap=False):
+        # Actual Git object IDs, including directory order, file modes,
+        # symlinks, and an unrelated base change; no live provider effects.
+        with tempfile.TemporaryDirectory() as directory:
+            repo = Path(directory)
+            _git(repo, "init", "-q")
+            _git(repo, "config", "user.email", "queue-test@example.invalid")
+            _git(repo, "config", "user.name", "Queue test")
+            (repo / "docs").mkdir()
+            (repo / "docs/example.md").write_text("before\n")
+            (repo / "other").write_text("old\n")
+            (repo / "link").symlink_to("other")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-qm", "ancestor")
+            ancestor = _git(repo, "rev-parse", "HEAD")
+            (repo / "docs/example.md").write_text("reviewed\n")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-qm", "PR")
+            head = _git(repo, "rev-parse", "HEAD")
+            _git(repo, "checkout", "--detach", ancestor)
+            (repo / "other").write_text("base only\n")
+            if overlap:
+                (repo / "docs/example.md").write_text("conflicting base\n")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-qm", "new base")
+            base = _git(repo, "rev-parse", "HEAD")
+            if overlap:
+                _git(repo, "commit", "--allow-empty", "-qm", "unproved group")
+            else:
+                _git(repo, "cherry-pick", head)
+            group = _git(repo, "rev-parse", "HEAD")
+            responses = {}
+            roots = {}
+            for sha in (ancestor, base, head, group):
+                root = _git(repo, "rev-parse", sha + "^{tree}")
+                roots[sha] = root
+                responses[f"git/commits/{sha}"] = {"sha": sha, "tree": {"sha": root}}
+                data = subprocess.check_output(
+                    ["git", "-C", str(repo), "ls-tree", "-r", "-t", "-z", sha]
+                )
+                entries = []
+                for item in data.split(b"\0"):
+                    if not item:
+                        continue
+                    identity, path = item.split(b"\t", 1)
+                    mode, kind, blob = identity.decode("ascii").split()
+                    entries.append({"mode": mode, "type": kind, "sha": blob,
+                                    "path": path.decode("utf-8")})
+                responses[f"git/trees/{root}?recursive=1"] = {
+                    "sha": root, "truncated": False, "tree": entries,
+                }
+            responses[f"compare/{base}...{head}"] = {
+                "status": "diverged", "base_commit": {"sha": base},
+                "merge_base_commit": {"sha": ancestor},
+            }
+            return base, head, group, roots, responses
+
+    def test_squash_tree_proof_accepts_actual_disjoint_git_trees(self) -> None:
+        base, head, group, roots, responses = self._tree_fixtures()
+        bundle = replace(self.bundle, base_sha=base, head_sha=head)
+        branch = f"gh-readonly-queue/main/pr-42-{base}"
+        run = {**self.run, "head_sha": group, "head_branch": branch}
+        pr = {**self.pr, "base": {**self.pr["base"], "sha": base},
+              "head": {**self.pr["head"], "sha": head}}
+        ref = {"ref": "refs/heads/" + branch, "object": {"type": "commit", "sha": group}}
+        files = [{**self.files[0], "sha": next(
+            e["sha"] for e in responses[f"git/trees/{roots[head]}?recursive=1"]["tree"]
+            if e["path"] == "docs/example.md"
+        )}]
+        commit = {"sha": group, "parents": [{"sha": base}],
+                  "commit": {"tree": {"sha": roots[group]}}}
+        with mock.patch("scripts.quality.review_governance._queue_api",
+                        side_effect=lambda repo, endpoint, **kw: responses[endpoint]):
+            self._verify(run=run, bundle=bundle, pr=pr, commit=commit, ref=ref,
+                         expected_group_sha=group, pr_files=files,
+                         comparison=self._compare(base, group, files))
+            # A different valid tree cannot be accepted as the combined tree.
+            with self.assertRaisesRegex(GovernanceError, "combined tree differs"):
+                self._verify(run=run, bundle=bundle, pr=pr,
+                             commit={**commit, "commit": {"tree": {"sha": roots[base]}}},
+                             ref=ref, expected_group_sha=group, pr_files=files,
+                             comparison=self._compare(base, group, files))
+
+    def test_squash_tree_rejects_real_overlapping_base_delta(self) -> None:
+        base, head, group, roots, responses = self._tree_fixtures(overlap=True)
+        commit = {"sha": group, "parents": [{"sha": base}],
+                  "commit": {"tree": {"sha": roots[group]}}}
+        with mock.patch("scripts.quality.review_governance._queue_api",
+                        side_effect=lambda repo, endpoint, **kw: responses[endpoint]):
+            with self.assertRaisesRegex(GovernanceError, "complete disjoint"):
+                _verify_queue_squash_tree(repository=self.repository, base=base,
+                                          head=head, group=group, group_commit=commit,
+                                          pr_files=self.files)
+
+    def test_squash_tree_rejects_unreviewed_paths_and_unbound_group(self) -> None:
+        base, head, group, roots, responses = self._tree_fixtures()
+        commit = {"sha": group, "parents": [{"sha": base}],
+                  "commit": {"tree": {"sha": roots[group]}}}
+        with mock.patch("scripts.quality.review_governance._queue_api",
+                        side_effect=lambda repo, endpoint, **kw: responses[endpoint]):
+            with self.assertRaisesRegex(GovernanceError, "complete disjoint"):
+                _verify_queue_squash_tree(
+                    repository=self.repository, base=base, head=head, group=group,
+                    group_commit=commit, pr_files=[{**self.files[0], "filename": "other"}],
+                )
+            with self.assertRaisesRegex(GovernanceError, "group tree identity"):
+                _verify_queue_squash_tree(
+                    repository=self.repository, base=base, head=head, group=group,
+                    group_commit={**commit, "sha": self.prior}, pr_files=self.files,
+                )
+
+    def test_recursive_tree_rejects_truncation_missing_or_modified_entries(self) -> None:
+        base, _, _, roots, responses = self._tree_fixtures()
+        root = roots[base]
+        snapshot = responses[f"git/trees/{root}?recursive=1"]
+        self.assertIn("link", _queue_tree_snapshot(snapshot, root=root))
+        for changed in (
+            {**snapshot, "truncated": True},
+            {**snapshot, "tree": snapshot["tree"][:-1]},
+            {**snapshot, "tree": snapshot["tree"] + snapshot["tree"][:1]},
+            {**snapshot, "tree": [
+                {**entry, "mode": "100755"} if entry["path"] == "other" else entry
+                for entry in snapshot["tree"]
+            ]},
+            {**snapshot, "tree": [
+                entry for entry in snapshot["tree"] if entry["path"] != "docs"
+            ]},
+        ):
+            with self.subTest(changed=changed), self.assertRaises(GovernanceError):
+                _queue_tree_snapshot(changed, root=root)
+
+    def test_tree_delta_rejects_prefix_and_exact_conflicts(self) -> None:
+        for left, right in (
+            ({"docs"}, {"docs/example.md"}),
+            ({"docs/example.md"}, {"docs"}),
+            ({"docs/example.md"}, {"docs/example.md"}),
+        ):
+            self.assertTrue(_queue_tree_paths_overlap(left, right))
+        self.assertFalse(_queue_tree_paths_overlap({"docs/example.md"}, {"docs/other.md"}))
+
+    def test_changed_group_delta_rejects_even_when_pr_head_unchanged(self) -> None:
+        for overrides in (
+            {"group_diff": self.diff + b"unexpected"},
+            {"comparison": {**self.comparison, "files": [{**self.files[0], "sha": "3" * 40}]}},
+            {"comparison": {**self.comparison, "files": self.files * 2}},
+            {"comparison": {**self.comparison, "total_commits": 2}},
+            {"comparison": {**self.comparison, "commits": [{"sha": self.prior}]}},
+            {"comparison": {**self.comparison, "merge_base_commit": {"sha": self.prior}}},
+        ):
+            with self.subTest(overrides=overrides), self.assertRaises(GovernanceError):
+                self._verify(**overrides)
+
+    def test_reuse_only_for_complete_ancestor_compare_without_overlap(self) -> None:
+        disjoint = [
+            {"filename": "docs/other.md", "status": "modified", "sha": "3" * 40}
+        ]
+        compare = self._compare(self.prior, self.base, disjoint)
+        self.assertEqual(
+            _queue_reusable_bases(bundle=self.bundle, prior_comparisons={self.prior: compare}),
+            frozenset({self.prior}),
+        )
+        for invalid in (
+            {**compare, "status": "diverged"},
+            {**compare, "files": [None]},
+            {**compare, "files": [{**disjoint[0], "status": []}]},
+            {**compare, "total_commits": 2},
+            {**compare, "files": self.files},
+            {**compare, "files": [{**disjoint[0], "status": "renamed", "previous_filename": "docs/example.md"}]},
+            {**compare, "files": [{"filename": f"docs/{i}.md", "status": "modified", "sha": "3" * 40} for i in range(300)]},
+        ):
+            with self.subTest(invalid=invalid):
+                self.assertEqual(
+                    _queue_reusable_bases(bundle=self.bundle, prior_comparisons={self.prior: invalid}),
+                    frozenset(),
+                )
+
+    def _proof(self, **changes) -> MergeGroupProof:
+        proof = MergeGroupProof(
+            run_id=self.run_id, group_sha=self.group, base_sha=self.base,
+            pr_number=42, head_sha=self.head, diff_sha256=self.bundle.diff_sha256,
+            reusable_bases=frozenset({self.prior}),
+        )
+        return replace(proof, **changes)
+
+    def _evaluate_group(self, comments: list[dict], proof: MergeGroupProof | None) -> dict:
+        return evaluate_evidence(
+            bundle=self.bundle, risk_class="R1", comments=comments,
+            allowed_attesters=ALLOWED_ATTESTERS, merge_group_proof=proof,
+        )
+
+    def test_prior_attestation_reuse_requires_verified_group_proof(self) -> None:
+        record = _record(self.bundle, reviewer="reviewer", axis="correctness", risk="R1")
+        comment = _comment({**record, "base_sha": self.prior})
+        self.assertFalse(self._evaluate_group([comment], None)["pass"])
+        self.assertFalse(self._evaluate_group([comment], self._proof(reusable_bases=frozenset()))["pass"])
+        result = self._evaluate_group([comment], self._proof())
+        self.assertTrue(result["pass"], result["reasons"])
+        self.assertEqual(result["accepted_reviews"][0]["reviewed_base_sha"], self.prior)
+        self.assertEqual(result["merge_group"]["group_sha"], self.group)
+        self.assertEqual(result["binding"]["base_sha"], self.base)
+        with self.assertRaises(GovernanceError):
+            self._evaluate_group([comment], self._proof(head_sha=self.prior))
+
+    def test_current_blocked_review_cannot_be_overwritten_by_reused_pass(self) -> None:
+        record = _record(self.bundle, reviewer="reviewer", axis="correctness", risk="R1")
+        prior_pass = _comment({**record, "base_sha": self.prior}, comment_id=2)
+        current_fail = _comment(
+            _record(self.bundle, reviewer="reviewer", axis="correctness", risk="R1", verdict="BLOCKED"),
+            comment_id=1,
+        )
+        self.assertFalse(self._evaluate_group([current_fail, prior_pass], self._proof())["pass"])
+
+    def test_current_unresolved_findings_cannot_be_overwritten_by_reused_pass(self) -> None:
+        record = _record(self.bundle, reviewer="reviewer", axis="correctness", risk="R1")
+        current_unresolved = _comment({**record, "findings_resolved": False}, comment_id=1)
+        prior_pass = _comment({**record, "base_sha": self.prior}, comment_id=2)
+        for comments in ([current_unresolved, prior_pass], [prior_pass, current_unresolved]):
+            with self.subTest(order=[comment["id"] for comment in comments]):
+                result = self._evaluate_group(comments, self._proof())
+                self.assertFalse(result["pass"], result)
+                self.assertEqual(result["accepted_review_count"], 0)
+        self.assertFalse(self._evaluate_group([current_unresolved], None)["pass"])
+        current_resolved = _comment(record, comment_id=3)
+        self.assertTrue(self._evaluate_group(
+            [current_unresolved, prior_pass, current_resolved], self._proof()
+        )["pass"])
+
+    def test_later_negative_on_verified_prior_base_still_blocks(self) -> None:
+        current_pass = _comment(
+            _record(self.bundle, reviewer="reviewer", axis="correctness", risk="R1"),
+            comment_id=1,
+        )
+        prior_fail = _comment({
+            **_record(self.bundle, reviewer="reviewer", axis="correctness", risk="R1", verdict="BLOCKED"),
+            "base_sha": self.prior,
+        }, comment_id=2)
+        for comments in ([current_pass, prior_fail], [prior_fail, current_pass]):
+            self.assertFalse(self._evaluate_group(comments, self._proof())["pass"])
+
+    def test_newer_current_pass_resolves_older_prior_negative(self) -> None:
+        prior_fail = _comment({
+            **_record(self.bundle, reviewer="reviewer", axis="correctness", risk="R1", verdict="BLOCKED"),
+            "base_sha": self.prior,
+        }, comment_id=1)
+        current_pass = _comment(
+            _record(self.bundle, reviewer="reviewer", axis="correctness", risk="R1"),
+            comment_id=2,
+        )
+        self.assertTrue(self._evaluate_group([prior_fail, current_pass], self._proof())["pass"])
+
+    def test_unknown_prior_comparison_disables_all_reuse(self) -> None:
+        valid = self._compare(self.prior, self.base, [
+            {"filename": "docs/other.md", "status": "modified", "sha": "3" * 40},
+        ])
+        unknown = self._compare("4" * 40, self.base, [])
+        unknown["total_commits"] = 2
+        self.assertEqual(_queue_reusable_bases(
+            bundle=self.bundle, prior_comparisons={self.prior: valid, "4" * 40: unknown},
+        ), frozenset())
+
+    def test_forwarded_prior_review_reuses_only_exact_head_and_diff(self) -> None:
+        comment = _forwarded_comment(
+            replace(self.bundle, base_sha=self.prior), reviewer="reviewer", axis="correctness",
+        )
+        self.assertFalse(self._evaluate_group([comment], None)["pass"])
+        self.assertTrue(self._evaluate_group([comment], self._proof())["pass"])
+
+    def test_live_ref_drift_after_comparison_is_rejected(self) -> None:
+        # All API observations are materialized fixtures, never a production PASS.
+        calls = {
+            f"actions/runs/{self.run_id}": self.run,
+            "pulls/42": self.pr,
+            f"commits/{self.group}": self.commit,
+            f"compare/{self.base}...{self.group}": self.comparison,
+        }
+        reads = 0
+
+        def api(repo, endpoint, *, raw_diff=False):
+            nonlocal reads
+            self.assertEqual(repo, self.repository)
+            if raw_diff:
+                return self.diff
+            if endpoint == f"git/ref/heads/{self.branch}":
+                reads += 1
+                return self.ref if reads == 1 else {**self.ref, "object": {"type": "commit", "sha": self.prior}}
+            return calls[endpoint]
+
+        with mock.patch("scripts.quality.review_governance._queue_api", side_effect=api):
+            with self.assertRaisesRegex(GovernanceError, "live queue ref changed"):
+                _observe_merge_group(
+                    repository=self.repository, run_id=self.run_id,
+                    expected_group_sha=self.group, bundle=self.bundle,
+                    pr_files=self.files, comments=[], allowed_attesters=ALLOWED_ATTESTERS,
+                )
+
+
+    def test_optional_prior_lookup_failure_preserves_fresh_reviews(self) -> None:
+        record = _record(self.bundle, reviewer="reviewer", axis="correctness", risk="R1")
+        older = _comment({**record, "base_sha": self.prior}, comment_id=1)
+        current = _comment(record, comment_id=2)
+        calls = {
+            f"actions/runs/{self.run_id}": self.run,
+            "pulls/42": self.pr,
+            f"commits/{self.group}": self.commit,
+            f"git/ref/heads/{self.branch}": self.ref,
+            f"compare/{self.base}...{self.group}": self.comparison,
+        }
+
+        def api(repo, endpoint, *, raw_diff=False):
+            self.assertEqual(repo, self.repository)
+            if raw_diff:
+                return self.diff
+            if endpoint == f"compare/{self.prior}...{self.base}":
+                raise OSError("historical comparison unavailable")
+            return calls[endpoint]
+
+        with mock.patch("scripts.quality.review_governance._queue_api", side_effect=api) as lookup:
+            proof = _observe_merge_group(
+                repository=self.repository, run_id=self.run_id,
+                expected_group_sha=self.group, bundle=self.bundle,
+                pr_files=self.files, comments=[older, current], allowed_attesters=ALLOWED_ATTESTERS,
+            )
+        self.assertEqual(proof.reusable_bases, frozenset())
+        self.assertIn(f"compare/{self.prior}...{self.base}", [call.args[1] for call in lookup.call_args_list])
+        self.assertTrue(self._evaluate_group([older, current], proof)["pass"])
+        self.assertFalse(self._evaluate_group([older], proof)["pass"])
+        self.assertEqual(lookup.call_args_list[-1].args[1], "pulls/42")
+        self.assertEqual(lookup.call_args_list[-2].args[1], f"git/ref/heads/{self.branch}")
+
+    def test_many_prior_bases_preserve_exact_current_review_without_reuse(self) -> None:
+        record = _record(self.bundle, reviewer="reviewer", axis="correctness", risk="R1")
+        prior_comments = [
+            _comment({**record, "base_sha": f"{i:040x}"}, comment_id=i)
+            for i in range(1, 10)
+        ]
+        current = _comment(record, comment_id=10)
+        comments = [*prior_comments, current]
+        self.assertEqual(_queue_reuse_candidates(self.bundle, comments, ALLOWED_ATTESTERS), set())
+        result = self._evaluate_group(comments, self._proof(reusable_bases=frozenset()))
+        self.assertTrue(result["pass"], result["reasons"])
+        self.assertEqual(result["accepted_reviews"][0]["reviewed_base_sha"], self.base)
+        self.assertFalse(self._evaluate_group(
+            prior_comments, self._proof(reusable_bases=frozenset()),
+        )["pass"])
+
+    def _resolve(self, event_name="issue_comment", *, refs=None, runs=None):
+        endpoints = {
+            "git/matching-refs/heads/gh-readonly-queue/main/pr-42-":
+                [self.ref] if refs is None else refs,
+            f"actions/workflows/ci.yml/runs?event=merge_group&head_sha={self.group}&per_page=20":
+                {"total_count": 1, "workflow_runs": [self.run]} if runs is None else runs,
+            f"actions/runs/{self.run_id}": self.run,
+            f"git/ref/heads/{self.branch}": self.ref,
+        }
+        event = {
+            "repository": {"full_name": self.repository},
+            "issue": {"number": 42, "pull_request": {}},
+            "pull_request": {"number": 42},
+            "workflow_run": {"id": self.run_id, "head_sha": self.group},
+        }
+        with mock.patch(
+            "scripts.quality.review_governance._queue_api",
+            side_effect=lambda repo, endpoint, **kwargs: endpoints[endpoint],
+        ):
+            return resolve_review_targets(
+                repository=self.repository, event_name=event_name, event=event,
+                dispatch_pr_number="42",
+            )
+
+    def test_review_mutations_recheck_live_group_and_original_head(self) -> None:
+        for event_name in (
+            "issue_comment", "pull_request_review", "pull_request_target", "workflow_dispatch",
+        ):
+            with self.subTest(event_name=event_name):
+                targets = self._resolve(event_name)
+                self.assertEqual(targets, [
+                    {"key": "pr-42", "pr_number": 42, "group_run_id": "", "group_sha": ""},
+                    {"key": f"group-{self.group}", "pr_number": 42,
+                     "group_run_id": str(self.run_id), "group_sha": self.group},
+                ])
+        self.assertEqual(self._resolve("workflow_run"), [targets[1]])
+
+    def test_review_recheck_without_live_or_successful_group_only_targets_head(self) -> None:
+        for options in (
+            {"refs": []},
+            {"runs": {"total_count": 0, "workflow_runs": []}},
+            {"runs": {"total_count": 1, "workflow_runs": [{**self.run, "conclusion": "failure"}]}},
+            {"runs": {"total_count": 1, "workflow_runs": [{**self.run, "status": "in_progress", "conclusion": None}]}},
+        ):
+            with self.subTest(options=options):
+                self.assertEqual(self._resolve(**options), [
+                    {"key": "pr-42", "pr_number": 42, "group_run_id": "", "group_sha": ""},
+                ])
+
+    def test_discovery_failure_preserves_pr_and_blocks_known_groups(self) -> None:
+        pr = {"key": "pr-42", "pr_number": 42, "group_run_id": "",
+              "group_sha": "", "discovery_failed": "true"}
+        group = {"key": f"group-{self.group}", "pr_number": 42,
+                 "group_run_id": "", "group_sha": self.group, "discovery_failed": "true"}
+        foreign = {**self.ref, "ref": self.ref["ref"].replace("pr-42-", "pr-43-")}
+        for options, expected in (
+            ({"refs": [foreign]}, [pr]),
+            ({"refs": [self.ref, self.ref]}, [pr, group]),
+            ({"runs": {"total_count": 2, "workflow_runs": [self.run]}}, [pr, group]),
+            ({"runs": {"total_count": 1, "workflow_runs": [
+                {**self.run, "event": "pull_request"}]}}, [pr, group]),
+            ({"runs": {"total_count": 1, "workflow_runs": [
+                {**self.run, "head_sha": self.prior}]}}, [pr, group]),
+            ({"runs": {"total_count": 1, "workflow_runs": [
+                {**self.run, "repository": {"full_name": "other/repo"}}]}}, [pr, group]),
+        ):
+            with self.subTest(options=options):
+                self.assertEqual(self._resolve(**options), expected)
+
+    def test_discovery_api_errors_do_not_erase_status_targets(self) -> None:
+        event = {"repository": {"full_name": self.repository},
+                 "issue": {"number": 42, "pull_request": {}}}
+        pr = {"key": "pr-42", "pr_number": 42, "group_run_id": "",
+              "group_sha": "", "discovery_failed": "true"}
+        group = {"key": f"group-{self.group}", "pr_number": 42,
+                 "group_run_id": "", "group_sha": self.group, "discovery_failed": "true"}
+        for error in (subprocess.CalledProcessError(1, ["gh", "api"]),
+                      subprocess.TimeoutExpired(["gh", "api"], 45)):
+            for observations, expected in (([error], [pr]), ([[self.ref], error], [pr, group])):
+                with self.subTest(error=type(error).__name__, observations=len(observations)):
+                    with mock.patch(
+                        "scripts.quality.review_governance._queue_api", side_effect=observations
+                    ):
+                        self.assertEqual(resolve_review_targets(
+                            repository=self.repository, event_name="issue_comment", event=event,
+                        ), expected)
+
+    def test_workflow_run_api_failure_retains_only_authenticated_negative_group(self) -> None:
+        event = {"repository": {"full_name": self.repository},
+                 "workflow_run": self.run}
+        expected = [{
+            "key": f"group-{self.group}", "pr_number": 42, "group_run_id": "",
+            "group_sha": self.group, "discovery_failed": "true",
+        }]
+        for error in (subprocess.CalledProcessError(1, ["gh", "api"]),
+                      subprocess.TimeoutExpired(["gh", "api"], 45)):
+            for observations in ([error], [self.run, error]):
+                with self.subTest(error=type(error).__name__, reads=len(observations)):
+                    with mock.patch("scripts.quality.review_governance._queue_api",
+                                    side_effect=observations):
+                        self.assertEqual(resolve_review_targets(
+                            repository=self.repository, event_name="workflow_run", event=event,
+                        ), expected)
+        for override in (
+            {"head_sha": []}, {"head_branch": "main"}, {"event": "pull_request"},
+            {"head_repository": {"full_name": "foreign/repo"}}, {"path": "other.yml"},
+        ):
+            with self.subTest(override=override), mock.patch(
+                "scripts.quality.review_governance._queue_api",
+                side_effect=OSError("unavailable"),
+            ):
+                with self.assertRaises(GovernanceError):
+                    resolve_review_targets(
+                        repository=self.repository, event_name="workflow_run",
+                        event={**event, "workflow_run": {**self.run, **override}},
+                    )
+
+    def test_late_negative_review_recheck_produces_group_failure_receipt(self) -> None:
+        targets = self._resolve("issue_comment")
+        record = _record(self.bundle, reviewer="reviewer", axis="correctness", risk="R1")
+        initial = self._evaluate_group([_comment(record)], self._proof())
+        self.assertTrue(initial["pass"])
+        negative = _comment(_record(
+            self.bundle, reviewer="reviewer", axis="correctness", risk="R1",
+            verdict="BLOCKED",
+        ), comment_id=2)
+        refreshed = self._evaluate_group([_comment(record), negative], self._proof())
+        self.assertFalse(refreshed["pass"])
+        self.assertEqual(refreshed["merge_group"]["group_sha"], targets[1]["group_sha"])
+
+
+
+
 class WorkflowContractTests(unittest.TestCase):
     def setUp(self) -> None:
         self.repo_root = Path(__file__).resolve().parents[3]
@@ -1829,6 +2440,232 @@ class WorkflowContractTests(unittest.TestCase):
             self.workflow,
         )
 
+    def test_queue_review_uses_trusted_workflow_run_and_exact_final_receipt(self) -> None:
+        self.assertEqual(self.workflow_data["on"]["workflow_run"], {
+            "workflows": ["CI"], "types": ["completed"],
+            "branches": ["gh-readonly-queue/main/pr-*"],
+        })
+        self.assertNotIn("merge_group", self.workflow_data["on"])
+        self.assertEqual(self.workflow_data["permissions"]["actions"], "read")
+        self.assertIn("github.event.workflow_run.event == 'merge_group'", self.workflow_data["jobs"]["resolve-targets"]["if"])
+        self.assertIn("github.event.workflow_run.conclusion == 'success'", self.workflow_data["jobs"]["resolve-targets"]["if"])
+        self.assertIn("github.event.workflow_run.head_repository.full_name == github.repository", self.workflow_data["jobs"]["resolve-targets"]["if"])
+        resolver = self.workflow_data["jobs"]["resolve-targets"]
+        self.assertEqual(resolver["permissions"], {"actions": "read", "contents": "read"})
+        self.assertEqual(self.review_job["needs"], "resolve-targets")
+        self.assertEqual(self.review_job["strategy"]["matrix"],
+                         "${{ fromJSON(needs.resolve-targets.outputs.matrix) }}")
+        self.assertIs(self.review_job["strategy"]["fail-fast"], False)
+        self.assertIn("resolve-review-targets", self.workflow)
+        self.assertIn("TARGET_GROUP_SHA: ${{ matrix.group_sha }}", self.workflow)
+        self.assertIn("TARGET_GROUP_RUN_ID: ${{ matrix.group_run_id }}", self.workflow)
+        self.assertIn("DISCOVERY_FAILED: ${{ matrix.discovery_failed }}", self.workflow)
+        self.assertIn('echo "discovery_failed=${DISCOVERY_FAILED}"', self.workflow)
+        self.assertIn('write_internal_failure "active merge group discovery incomplete"', self.workflow)
+        self.assertIn("steps.evaluate.outputs.discovery_failed != 'true'", self.workflow)
+        publisher = next(step for step in self.review_job["steps"]
+                         if step.get("name") == "Publish exact-head gate status")
+        self.assertIn("steps.evaluate.outputs.status_sha != ''", publisher["if"])
+        self.assertIn('-n "${HEAD_SHA}"', publisher["run"])
+
+
+        self.assertEqual(self.workflow.count("--merge-group-run-id"), 2)
+        self.assertEqual(self.workflow.count("--pr-files-file"), 2)
+        self.assertIn('status_sha="${group_sha:-${head_sha}}"', self.workflow)
+        self.assertIn('.merge_group.group_sha == $group', self.workflow)
+        self.assertIn('.binding.head_sha == $head', self.workflow)
+        self.assertIn('REFRESH_OUTCOME: ${{ steps.refresh.outcome }}', self.workflow)
+        self.assertIn('"${REFRESH_OUTCOME}" == "success"', self.workflow)
+        for step_id in ("refresh", "publish"):
+            step = next(step for step in self.review_job["steps"]
+                        if (step.get("id") == "refresh" if step_id == "refresh"
+                            else step.get("name") == "Publish exact-head gate status"))
+            self.assertIn("!cancelled()", step["if"])
+
+
+
+    def test_legacy_trusted_main_resolves_only_ordinary_pr_after_empty_group_listing(self) -> None:
+        if not shutil.which("jq") or not shutil.which("timeout"):
+            self.skipTest("jq and timeout required for actual resolver script")
+        resolver = next(step for step in self.workflow_data["jobs"]["resolve-targets"]["steps"]
+                        if step.get("id") == "targets")
+        cases = (
+            ("pull_request_review", "[]", 0, "legacy", True, "false"),
+            ("pull_request_review", "[{}]", 0, "legacy", True, "true"),
+            ("pull_request_review", "invalid", 0, "legacy", True, "true"),
+            ("pull_request_review", "", 1, "legacy", True, "true"),
+            ("pull_request_review", "[]", 0, "legacy", False, None),
+            ("workflow_run", "[]", 0, "legacy", True, None),
+            ("pull_request_review", "[]", 0, "new-failure", True, None),
+        )
+        for event_name, refs, api_rc, cli, own_repo, expected in cases:
+            with self.subTest(event=event_name, refs=refs, rc=api_rc, cli=cli, own_repo=own_repo):
+                with tempfile.TemporaryDirectory() as temporary:
+                    root = Path(temporary)
+                    python = root / "python3"
+                    python.write_text(
+                        '#!/bin/sh\n'
+                        'if [ "$2" = "--help" ]; then\n'
+                        '  if [ "$CLI" = "new-failure" ]; then echo resolve-review-targets;\n'
+                        '  else echo "bundle-materialized,evaluate-materialized"; fi\n'
+                        '  exit 0\n'
+                        'fi\nexit 2\n'
+                    )
+                    python.chmod(0o700)
+                    gh = root / "gh"
+                    gh.write_text(
+                        '#!/bin/sh\nprintf "%s\\n" "$@" > "$CAPTURE"\n'
+                        'printf "%s" "$REFS"\nexit "$API_RC"\n'
+                    )
+                    gh.chmod(0o700)
+                    repo = "heimgewebe/commonthing"
+                    event = {
+                        "repository": {"full_name": repo},
+                        "pull_request": {
+                            "number": 42,
+                            "head": {"repo": {"full_name": repo if own_repo else "foreign/repo"}},
+                            "base": {"ref": "main", "repo": {"full_name": repo}},
+                        },
+                    }
+                    event_path = root / "event.json"
+                    event_path.write_text(json.dumps(event))
+                    output = root / "output"
+                    capture = root / "capture"
+                    env = {
+                        **os.environ,
+                        "PATH": str(root) + os.pathsep + os.environ["PATH"],
+                        "EVENT_NAME": event_name,
+                        "EVENT_PATH": str(event_path),
+                        "REPOSITORY": repo,
+                        "DISPATCH_PR_NUMBER": "",
+                        "GH_API_VERSION": "2022-11-28",
+                        "GITHUB_OUTPUT": str(output),
+                        "REFS": refs, "API_RC": str(api_rc), "CLI": cli,
+                        "CAPTURE": str(capture),
+                    }
+                    result = subprocess.run(["bash", "-c", resolver["run"]], env=env,
+                                            capture_output=True, text=True)
+                    if expected is None:
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertFalse(output.exists() and output.read_text())
+                        self.assertFalse(capture.exists())
+                    else:
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        self.assertEqual(json.loads(output.read_text().split("=", 1)[1]), {
+                            "include": [{
+                                "key": "pr-42", "pr_number": 42,
+                                "group_run_id": "", "group_sha": "",
+                                "discovery_failed": expected,
+                            }],
+                        })
+                        self.assertIn("repos/heimgewebe/commonthing/git/matching-refs/heads/"
+                                      "gh-readonly-queue/main/pr-42-", capture.read_text())
+
+    def test_known_group_discovery_failure_publishes_without_pr_api(self) -> None:
+        if not shutil.which("jq"):
+            self.skipTest("jq required to exercise the actual publication scripts")
+        evaluate = next(step for step in self.review_job["steps"]
+                        if step.get("id") == "evaluate")
+        publish = next(step for step in self.review_job["steps"]
+                       if step.get("name") == "Publish exact-head gate status")
+        group = "f" * 40
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            gh = root / "gh"
+            gh.write_text("#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$CAPTURE\"\n")
+            gh.chmod(0o700)
+            capture = root / "args"
+            env = {
+                **os.environ,
+                "PATH": str(root) + os.pathsep + os.environ["PATH"],
+                "CAPTURE": str(capture),
+                "RUNNER_TEMP": str(root),
+                "GITHUB_OUTPUT": str(root / "outputs"),
+                "REPOSITORY": "heimgewebe/commonthing",
+                "PR_NUMBER": "42",
+                "TARGET_GROUP_RUN_ID": "",
+                "TARGET_GROUP_SHA": group,
+                "DISCOVERY_FAILED": "true",
+                "GH_API_VERSION": "2022-11-28",
+                "REVIEW_EVIDENCE_CONTEXT": "Review evidence gate",
+                "GITHUB_SERVER_URL": "https://github.com",
+                "GITHUB_RUN_ID": "1234",
+            }
+            result = subprocess.run(["bash", "-c", evaluate["run"]], env=env,
+                                    capture_output=True, text=True)
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertFalse(capture.exists(), "failure-only group must not need a PR API read")
+            outputs = dict(line.split("=", 1) for line in
+                           (root / "outputs").read_text().splitlines())
+            self.assertEqual(outputs["status_sha"], group)
+            self.assertNotIn("head_sha", outputs)
+            self.assertEqual(outputs["discovery_failed"], "true")
+            env.update(HEAD_SHA="", GROUP_SHA=outputs["group_sha"],
+                       STATUS_SHA=outputs["status_sha"], REFRESH_OUTCOME="skipped",
+                       OUTPUT_DIR=outputs["output_dir"])
+            subprocess.run(["bash", "-c", publish["run"]], env=env,
+                           check=True, capture_output=True, text=True)
+            args = capture.read_text().splitlines()
+            self.assertIn(f"repos/heimgewebe/commonthing/statuses/{group}", args)
+            self.assertIn("state=failure", args)
+
+    def test_publisher_targets_only_freshly_verified_exact_commit(self) -> None:
+        if not shutil.which("jq"):
+            self.skipTest("jq required to exercise the actual publication script")
+        step = next(
+            step for step in self.review_job["steps"]
+            if step.get("name") == "Publish exact-head gate status"
+        )
+        head = "b" * 40
+        group = "f" * 40
+        for group_sha, status_sha, receipt, refresh, expected in (
+            ("", head, {"pass": True, "binding": {"head_sha": head}}, "success", "success"),
+            (group, group, {"pass": True, "binding": {"head_sha": head}, "merge_group": {"group_sha": group}}, "success", "success"),
+            (group, group, {"pass": True, "binding": {"head_sha": head}}, "success", "failure"),
+            (group, group, {"pass": True, "binding": {"head_sha": head}, "merge_group": {"group_sha": group}}, "failure", "failure"),
+            (group, group, {"pass": True, "binding": {"head_sha": head}, "merge_group": {"group_sha": "0" * 40}}, "success", "failure"),
+            ("", head, {"pass": False, "binding": {"head_sha": head}}, "success", "failure"),
+            (group, group, {"pass": False, "binding": {"head_sha": head},
+                            "merge_group": {"group_sha": group}}, "failure", "failure"),
+            ("", head, {"pass": False, "reasons": ["active merge group discovery incomplete"]},
+             "skipped", "failure"),
+            (group, group, {"pass": False, "reasons": ["active merge group discovery incomplete"]},
+             "skipped", "failure"),
+        ):
+            with self.subTest(group=group_sha, refresh=refresh, expected=expected, receipt=receipt):
+                with tempfile.TemporaryDirectory() as temporary:
+                    root = Path(temporary)
+                    (root / "evaluation.json").write_text(json.dumps(receipt))
+                    gh = root / "gh"
+                    gh.write_text("#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$CAPTURE\"\n")
+                    gh.chmod(0o700)
+                    capture = root / "args"
+                    env = {
+                        **os.environ,
+                        "PATH": str(root) + os.pathsep + os.environ["PATH"],
+                        "CAPTURE": str(capture),
+                        "REPOSITORY": "heimgewebe/commonthing",
+                        "HEAD_SHA": head,
+                        "STATUS_SHA": status_sha,
+                        "GROUP_SHA": group_sha,
+                        "REFRESH_OUTCOME": refresh,
+                        "OUTPUT_DIR": str(root),
+                        "GH_API_VERSION": "2022-11-28",
+                        "REVIEW_EVIDENCE_CONTEXT": "Review evidence gate",
+                        "GITHUB_SERVER_URL": "https://github.com",
+                        "GITHUB_RUN_ID": "1234",
+                    }
+                    subprocess.run(
+                        ["bash", "-c", step["run"]], env=env,
+                        check=True, capture_output=True, text=True,
+                    )
+                    args = capture.read_text().splitlines()
+                    self.assertIn(f"repos/heimgewebe/commonthing/statuses/{status_sha}", args)
+                    self.assertIn(f"state={expected}", args)
+                    self.assertIn("context=Review evidence gate", args)
+                    if group_sha:
+                        self.assertNotIn(f"repos/heimgewebe/commonthing/statuses/{head}", args)
+
     def test_all_actions_are_pinned_to_full_commit_sha(self) -> None:
         action_lines = [
             line.strip()
@@ -1856,10 +2693,10 @@ class WorkflowContractTests(unittest.TestCase):
         concurrency = self.review_job["concurrency"]
         self.assertEqual(
             concurrency["group"],
-            "review-evidence-${{ github.event.pull_request.number || github.event.issue.number || inputs.pr_number }}",
+            "review-evidence-${{ matrix.key }}",
         )
         self.assertIs(concurrency["cancel-in-progress"], True)
-        eligibility = self.review_job["if"]
+        eligibility = self.workflow_data["jobs"]["resolve-targets"]["if"]
         self.assertIn("github.event.action == 'edited'", eligibility)
         self.assertIn("github.event_name != 'pull_request_target'", eligibility)
         self.assertIn("github.event_name != 'pull_request_review'", eligibility)
@@ -1874,14 +2711,14 @@ class WorkflowContractTests(unittest.TestCase):
             for step in self.review_job["steps"]
             if step.get("name") == "Publish exact-head gate status"
         )
-        self.assertIn("statuses/${head_sha}", evaluate_step["run"])
+        self.assertIn("statuses/${status_sha}", evaluate_step["run"])
         self.assertIn("-f state=pending", evaluate_step["run"])
         self.assertIn('-f context="${REVIEW_EVIDENCE_CONTEXT}"', evaluate_step["run"])
         self.assertEqual(
             publish_step["env"]["HEAD_SHA"],
             "${{ steps.evaluate.outputs.head_sha }}",
         )
-        self.assertIn("statuses/${HEAD_SHA}", publish_step["run"])
+        self.assertIn("statuses/${STATUS_SHA}", publish_step["run"])
         self.assertIn('-f state="${state}"', publish_step["run"])
         self.assertIn("state=success", publish_step["run"])
         self.assertIn("state=failure", publish_step["run"])
