@@ -1396,8 +1396,16 @@ class DeployExactCommitIntegrationTests(unittest.TestCase):
         self.assertFalse((self.root / "deploy-complete").exists())
 
     def test_routine_ui_successor_uses_existing_reconciler_without_rewriting_hold(self) -> None:
+        self.exercise_routine_successor(renderer_change=False)
+
+    def test_routine_renderer_successor_uses_existing_reconciler_without_rewriting_hold(self) -> None:
+        self.exercise_routine_successor(renderer_change=True)
+
+    def exercise_routine_successor(self, *, renderer_change: bool) -> None:
         baseline = self.commit
         root_grant = {**self.hold_data, "routine_web_releases": True}
+        if renderer_change:
+            root_grant["routine_schaubild_releases"] = True
         self.install_root_json(self.hold_file, root_grant)
         self.install_root_text(self.state / "production-deployment.lock", "")
         checker = run(self.privileged(["cat", str(self.test_hold_checker)])).stdout
@@ -1408,13 +1416,30 @@ class DeployExactCommitIntegrationTests(unittest.TestCase):
             "    return {'bundle_sha256': 'a' * 64, 'local_recovery': "
             "{'backup_manifest_sha256': 'b' * 64, 'restore_proof_sha256': 'c' * 64}}\n"
             "def verify_required_main_ci(commit):\n"
-            "    return {'ci_run_id': 123, 'ci_run_attempt': 2, 'required_gate_job_id': 456}\n\n"
+            "    return {'ci_run_id': 123, 'ci_run_attempt': 2, 'required_gate_job_id': 456}\n"
+            "def verify_standing_schaubild_release(repository, target, **kwargs):\n"
+            "    lock = read_locked_image_identity(repository, target, **kwargs)\n"
+            "    return {'consumer_commit': target, 'source_commit': lock['source_commit'], "
+            "'image_digest': lock['image_digest'], 'manifest_digest': 'sha256:' + '1'*64, "
+            "'config_digest': 'sha256:' + '2'*64, 'platform': 'linux/amd64', "
+            "'producer_run_id': 321, 'producer_run_attempt': 1, 'build_smoke_job_id': 654, "
+            "'publish_job_id': 987, 'release_authorized': False}\n\n"
         ) + insertion)
         self.install_root_text(self.test_hold_checker, checker)
         run(self.privileged(["chmod", "0755", str(self.test_hold_checker)]))
         web = self.seed / "apps/web/src"
         web.mkdir(parents=True)
         (web / "routine.ts").write_text("export const routine = true;\n")
+        if renderer_change:
+            lock = self.seed / "infra/schauwerk-editor/release-lock.json"
+            record = json.loads(lock.read_text())
+            record.update(source_commit="f" * 40, image_digest="sha256:" + "e" * 64)
+            lock.write_text(json.dumps(record))
+            docker = self.bin / "docker"
+            source = docker.read_text()
+            self.assertIn("d" * 64, source)
+            self.assertIn("c" * 40, source)
+            docker.write_text(source.replace("d" * 64, "e" * 64).replace("c" * 40, "f" * 40))
         run(["git", "add", "."], cwd=self.seed)
         run(["git", "commit", "-m", "routine successor"], cwd=self.seed)
         run(["git", "push", "origin", "main"], cwd=self.seed)
@@ -1428,6 +1453,11 @@ class DeployExactCommitIntegrationTests(unittest.TestCase):
         self.assertEqual(json.loads(run(self.privileged(["cat", str(self.hold_file)])).stdout), root_grant)
         receipt = json.loads(run(self.privileged(["cat", str(self.hold_file.parent / "production-routine-release.json")])).stdout)
         self.assertEqual(receipt["commit"], self.commit)
+        self.assertEqual(receipt["schema_version"], 3 if renderer_change else 2)
+        if renderer_change:
+            self.assertEqual(receipt["schaubild_image_digest"], "sha256:" + "e" * 64)
+            self.assertEqual(receipt["schaubild_release_evidence"]["consumer_commit"], self.commit)
+            self.assertEqual(receipt["schaubild_release_evidence"]["producer_run_id"], 321)
         self.assertEqual(receipt["ci_run_id"], 123)
         self.assertEqual(receipt["ci_run_attempt"], 2)
         self.assertEqual(receipt["required_gate_job_id"], 456)

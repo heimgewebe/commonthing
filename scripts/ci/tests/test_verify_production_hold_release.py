@@ -404,6 +404,74 @@ class HoldReleaseVerificationTests(unittest.TestCase):
         with self.assertRaises(verifier.HoldReleaseError):
             self.effective(target)
 
+    def test_renderer_routine_requires_explicit_grant_and_exact_producer_evidence(self) -> None:
+        repo, base = self.fixture_repo()
+        lock = repo / verifier.LOCK_SOURCE_PATH
+        record = json.loads(lock.read_text())
+        record.update(source_commit="d" * 40, image_digest="sha256:" + "e" * 64)
+        lock.write_text(json.dumps(record))
+        target = self.commit(repo)
+        proof = {
+            "consumer_commit": target, "source_commit": record["source_commit"],
+            "image_digest": record["image_digest"], "manifest_digest": "sha256:" + "1" * 64,
+            "config_digest": "sha256:" + "2" * 64, "platform": "linux/amd64",
+            "producer_run_id": 321, "producer_run_attempt": 1,
+            "build_smoke_job_id": 654, "publish_job_id": 987,
+            "release_authorized": False,
+        }
+        receipt_file = self.parent / verifier.ROUTINE_FILE
+        with mock.patch.object(verifier, "verify_standing_schaubild_release",
+                               return_value=proof) as producer:
+            with self.assertRaises(verifier.HoldReleaseError):
+                self.admit(repo, target)
+            producer.assert_not_called()
+            self.assertFalse(receipt_file.exists())
+            self.data["routine_schaubild_releases"] = True
+            self.write()
+            grant = self.file.read_bytes()
+            for invalid in (
+                {**proof, "image_digest": IMAGE},
+                {**proof, "consumer_commit": base},
+                {**proof, "release_authorized": True},
+                {**proof, "producer_run_attempt": 0},
+            ):
+                producer.return_value = invalid
+                with self.assertRaises(verifier.HoldReleaseError):
+                    self.admit(repo, target)
+                self.assertFalse(receipt_file.exists())
+            producer.side_effect = verifier.HoldReleaseError("producer failed")
+            with self.assertRaises(verifier.HoldReleaseError):
+                self.admit(repo, target)
+            self.assertFalse(receipt_file.exists())
+            producer.side_effect = None
+            producer.return_value = proof
+            receipt = self.admit(repo, target)
+            producer.assert_called_with(repo, target, expected_uid=self.uid)
+            self.assertEqual(receipt["schema_version"], 3)
+            self.assertEqual(receipt["schaubild_release_evidence"], proof)
+            self.assertEqual(self.file.read_bytes(), grant)
+            self.assertEqual(self.effective(target, record["image_digest"])["commit"], target)
+            with self.assertRaises(verifier.HoldReleaseError):
+                self.effective(target, IMAGE)
+            self.assertEqual(self.effective(base, IMAGE)["commit"], base)
+            second = self.change(repo, "apps/web/src/next.ts")
+            producer.return_value = {**proof, "consumer_commit": second}
+            self.admit(repo, second)
+            self.assertEqual(self.file.read_bytes(), grant)
+            self.assertEqual(self.effective(second, record["image_digest"])["commit"], second)
+            with self.assertRaises(verifier.HoldReleaseError):
+                self.effective(target)
+            previous = receipt_file.read_bytes()
+            backend = self.change(repo, "apps/api/src/domain.rs")
+            with self.assertRaises(verifier.HoldReleaseError):
+                self.admit(repo, backend)
+            self.assertEqual(receipt_file.read_bytes(), previous)
+            self.data["routine_schaubild_releases"] = False
+            self.write()
+            with self.assertRaises(verifier.HoldReleaseError):
+                self.effective(second)
+            self.assertEqual(self.effective(base)["commit"], base)
+
     def test_legacy_receipt_is_not_current_admission_but_preserves_ancestry(self) -> None:
         repo, base = self.fixture_repo()
         first = self.change(repo, "apps/web/src/one.ts")

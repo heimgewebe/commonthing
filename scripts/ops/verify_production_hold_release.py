@@ -43,13 +43,14 @@ RECEIPTS = REQUIRED_RECEIPTS + OPTIONAL_RECEIPTS
 FIELDS = frozenset({
     "schema_version", "kind", "environment", "decision", "commit",
     "schaubild_image_digest", "authorized_by", "approved_at",
-    "routine_web_releases", *RECEIPTS,
+    "routine_web_releases", "routine_schaubild_releases", *RECEIPTS,
 })
-REQUIRED_FIELDS = FIELDS - frozenset((*OPTIONAL_RECEIPTS, "routine_web_releases"))
+REQUIRED_FIELDS = FIELDS - frozenset((*OPTIONAL_RECEIPTS, "routine_web_releases", "routine_schaubild_releases"))
 HOLD_ROOT = Path("/etc")
 ROUTINE_FILE = "production-routine-release.json"
 LEGACY_ROUTINE_KIND = "weltgewebe.production-routine-release.v1"
 ROUTINE_KIND = "weltgewebe.production-routine-release.v2"
+RENDERER_ROUTINE_KIND = "weltgewebe.production-routine-release.v3"
 LEGACY_ROUTINE_FIELDS = frozenset({
     "kind", "schema_version", "grant_sha256", "commit",
     "schaubild_image_digest", "ci_run_id", "admitted_at",
@@ -150,8 +151,11 @@ def read_authorization(
             or data["kind"] != KIND or data["environment"] != "production"
             or data["decision"] != "release"):
         raise HoldReleaseError("production HOLD is not explicitly released")
-    if "routine_web_releases" in data and type(data["routine_web_releases"]) is not bool:
-        raise HoldReleaseError("routine web release opt-in must be boolean")
+    for opt_in in ("routine_web_releases", "routine_schaubild_releases"):
+        if opt_in in data and type(data[opt_in]) is not bool:
+            raise HoldReleaseError(f"{opt_in} opt-in must be boolean")
+    if data.get("routine_schaubild_releases") is True and data.get("routine_web_releases") is not True:
+        raise HoldReleaseError("Schaubild routine opt-in requires the routine web grant")
     commit = data["commit"]
     if not isinstance(commit, str) or not SHA40.fullmatch(commit):
         raise HoldReleaseError("approved commit is invalid")
@@ -324,6 +328,23 @@ def _grant_sha256(grant: dict[str, object]) -> str:
     ).encode("utf-8")).hexdigest()
 
 
+def _valid_renderer_evidence(proof: object, commit: object, digest: object) -> bool:
+    if not isinstance(proof, dict) or set(proof) != {
+        "consumer_commit", "source_commit", "image_digest", "manifest_digest",
+        "config_digest", "platform", "producer_run_id", "producer_run_attempt",
+        "build_smoke_job_id", "publish_job_id", "release_authorized",
+    }:
+        return False
+    return (proof["consumer_commit"] == commit and proof["image_digest"] == digest
+            and isinstance(proof["source_commit"], str) and SHA40.fullmatch(proof["source_commit"]) is not None
+            and all(isinstance(proof[k], str) and DIGEST.fullmatch(proof[k])
+                    for k in ("manifest_digest", "config_digest"))
+            and proof["platform"] == "linux/amd64"
+            and proof["release_authorized"] is False
+            and all(type(proof[k]) is int and proof[k] > 0
+                    for k in ("producer_run_id", "producer_run_attempt", "build_smoke_job_id", "publish_job_id")))
+
+
 def _routine_receipt(root: Path, grant: dict[str, object],
                      expected_uid: int) -> dict[str, object] | None:
     receipt = _read_protected_json(root, ROUTINE_FILE, expected_uid, missing_ok=True)
@@ -333,10 +354,16 @@ def _routine_receipt(root: Path, grant: dict[str, object],
               and type(receipt["schema_version"]) is int
               and receipt["schema_version"] == 1
               and receipt["kind"] == LEGACY_ROUTINE_KIND)
-    current = (set(receipt) == ROUTINE_FIELDS
-               and type(receipt["schema_version"]) is int
-               and receipt["schema_version"] == 2
-               and receipt["kind"] == ROUTINE_KIND
+    renderer = (set(receipt) == ROUTINE_FIELDS | {"schaubild_release_evidence"}
+                and type(receipt["schema_version"]) is int
+                and receipt["schema_version"] == 3
+                and receipt["kind"] == RENDERER_ROUTINE_KIND
+                and _valid_renderer_evidence(receipt["schaubild_release_evidence"],
+                                             receipt["commit"], receipt["schaubild_image_digest"]))
+    current = (((set(receipt) == ROUTINE_FIELDS
+                 and type(receipt["schema_version"]) is int
+                 and receipt["schema_version"] == 2
+                 and receipt["kind"] == ROUTINE_KIND) or renderer)
                and all(type(receipt[key]) is int and receipt[key] > 0
                        for key in ("ci_run_attempt", "required_gate_job_id"))
                and all(isinstance(receipt[key], str) and SHA256.fullmatch(receipt[key])
@@ -358,7 +385,9 @@ def _routine_receipt(root: Path, grant: dict[str, object],
     except ValueError as exc:
         raise HoldReleaseError("routine admission timestamp invalid") from exc
     if (receipt["grant_sha256"] != _grant_sha256(grant)
-            or receipt["schaubild_image_digest"] != grant["schaubild_image_digest"]):
+            or (renderer and (grant.get("routine_schaubild_releases") is not True
+                              or receipt["schaubild_image_digest"] == grant["schaubild_image_digest"]))
+            or (not renderer and receipt["schaubild_image_digest"] != grant["schaubild_image_digest"])):
         return None  # changing the operator decision invalidates every previous admission
     return receipt
 
@@ -368,18 +397,23 @@ def read_effective_authorization(
     expected_commit: str | None = None, expected_image: str | None = None,
 ) -> dict[str, object]:
     """Exact manual approval or exact derived approval under a live root grant."""
-    grant = read_authorization(root, expected_uid=expected_uid, expected_image=expected_image)
+    grant = read_authorization(root, expected_uid=expected_uid)
     if expected_commit is None or expected_commit == grant["commit"]:
+        if expected_image is not None and expected_image != grant["schaubild_image_digest"]:
+            raise HoldReleaseError("Schaubild OCI digest differs from approved release")
         return grant
     if not SHA40.fullmatch(expected_commit) or grant.get("routine_web_releases") is not True:
         raise HoldReleaseError("requested commit differs from approved release")
     receipt = _routine_receipt(root, grant, expected_uid)
     if (receipt is None or receipt["commit"] != expected_commit
-            or receipt["schema_version"] != 2):
+            or receipt["schema_version"] not in (2, 3)):
         # V1 is historical ancestry evidence only; it cannot bypass the
         # new independent recovery and exact CI-attempt admission contract.
         raise HoldReleaseError("requested commit has no exact current routine admission")
-    return {**grant, "commit": expected_commit}
+    if expected_image is not None and expected_image != receipt["schaubild_image_digest"]:
+        raise HoldReleaseError("Schaubild OCI digest differs from approved release")
+    return {**grant, "commit": expected_commit,
+            "schaubild_image_digest": receipt["schaubild_image_digest"]}
 
 
 def _routine_git(repository: Path, *args: str) -> bytes:
@@ -400,14 +434,19 @@ def _routine_git(repository: Path, *args: str) -> bytes:
 
 
 def verify_routine_source(repository: Path, grant: dict[str, object], target: str,
-                          *, expected_uid: int = 0) -> None:
+                          *, expected_uid: int = 0) -> str:
     anchor = str(grant["commit"])
     if not SHA40.fullmatch(target) or target == anchor:
         raise HoldReleaseError("routine target must be a new full commit")
-    for commit in (anchor, target):
-        if (read_locked_image_digest(repository, commit, expected_uid=expected_uid)
-                != grant["schaubild_image_digest"]):
-            raise HoldReleaseError("routine release changes the approved Schaubild identity")
+    anchor_lock = read_locked_image_identity(repository, anchor, expected_uid=expected_uid)
+    target_lock = read_locked_image_identity(repository, target, expected_uid=expected_uid)
+    if anchor_lock["image_digest"] != grant["schaubild_image_digest"]:
+        raise HoldReleaseError("routine anchor differs from approved Schaubild identity")
+    changed_renderer = target_lock["image_digest"] != anchor_lock["image_digest"]
+    if changed_renderer and grant.get("routine_schaubild_releases") is not True:
+        raise HoldReleaseError("routine release changes the approved Schaubild identity")
+    if not changed_renderer and target_lock != anchor_lock:
+        raise HoldReleaseError("routine release changes Schaubild source without a new image")
     _routine_git(repository, "merge-base", "--is-ancestor", anchor, target)
     raw = _routine_git(repository, "diff", "--raw", "-z", "--no-renames",
                        "--no-ext-diff", "--no-textconv", anchor, target, "--")
@@ -427,8 +466,10 @@ def verify_routine_source(repository: Path, grant: dict[str, object], target: st
                             b"apps/web/src/lib/components/TopBar.svelte")):
             raise HoldReleaseError("routine release changes authentication-sensitive code")
         if not (path.startswith((b"apps/web/src/", b"apps/web/tests/"))
-                or path == b"policies/performance.v1.json"):
+                or path == b"policies/performance.v1.json"
+                or (changed_renderer and path == LOCK_SOURCE_PATH.encode())):
             raise HoldReleaseError("routine release changes a non-UI path; exact approval required")
+    return target_lock["image_digest"]
 
 
 
@@ -1463,7 +1504,7 @@ def admit_routine_release(
     grant = read_authorization(root, expected_uid=expected_uid)
     if grant.get("routine_web_releases") is not True:
         raise HoldReleaseError("routine releases not explicitly authorized")
-    verify_routine_source(repository, grant, target, expected_uid=expected_uid)
+    target_image = verify_routine_source(repository, grant, target, expected_uid=expected_uid)
     previous = _routine_receipt(root, grant, expected_uid)
     if previous is not None:
         _routine_git(repository, "merge-base", "--is-ancestor", str(previous["commit"]), target)
@@ -1471,12 +1512,18 @@ def admit_routine_release(
     ci = verify_required_main_ci(target)
     receipt = {
         "kind": ROUTINE_KIND, "schema_version": 2, "grant_sha256": _grant_sha256(grant),
-        "commit": target, "schaubild_image_digest": grant["schaubild_image_digest"],
+        "commit": target, "schaubild_image_digest": target_image,
         **ci, "admitted_at": datetime.now(timezone.utc).isoformat(),
         "recovery_bundle_sha256": recovery["bundle_sha256"],
         "local_backup_manifest_sha256": recovery["local_recovery"]["backup_manifest_sha256"],
         "local_restore_proof_sha256": recovery["local_recovery"]["restore_proof_sha256"],
     }
+    if target_image != grant["schaubild_image_digest"]:
+        proof = verify_standing_schaubild_release(repository, target, expected_uid=expected_uid)
+        if not _valid_renderer_evidence(proof, target, target_image):
+            raise HoldReleaseError("routine Schaubild release evidence differs from target")
+        receipt.update(kind=RENDERER_ROUTINE_KIND, schema_version=3,
+                       schaubild_release_evidence=proof)
     directory = root / "weltgewebe"
     descriptor, temp = tempfile.mkstemp(prefix=".routine-release-", dir=directory)
     try:

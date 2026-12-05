@@ -100,6 +100,20 @@ Restore-Evidenz) und lokale Backup- und Restore-Belege (26 beziehungsweise
 GitHub-Störung, fehlende CI, Scope- oder Recovery-Abweichung lassen den alten
 Stand aktiv; besondere Releases benötigen weiterhin eine exakte Entscheidung.
 
+Für reguläre Schaubild-Folgereleases kann der Root-Operator zusätzlich
+`"routine_schaubild_releases": true` in derselben Freigabe setzen. Die bisherige
+UI-Freigabe allein erlaubt weiterhin keinen anderen OCI-Digest. Der neue
+Opt-in erlaubt innerhalb des bestehenden UI-Scopes zusätzlich die reguläre
+Änderung des unveränderlichen Renderer-Locks; Backend-, Migrations-, CI-,
+Runtime- und Autoritätsänderungen bleiben ausgeschlossen. Bei geändertem
+Digest muss der exakte Producer-Lauf samt Build-/Publish-Jobs und die
+Registry-Identität erfolgreich verifiziert sein. Das V3-Routine-Receipt
+bindet diese Evidenz und den tatsächlichen Ziel-Digest an denselben Root-Grant;
+der Grant selbst bleibt unverändert. V2 bleibt für den unveränderten
+Renderer gültig. Entzug oder Änderung des Grants invalidiert beide.
+Der Opt-in ist eine einmalige Operatorentscheidung, keine erneute Freigabe
+pro Renderer-Release; seine produktive Adoption steht aus.
+
 Die automatisch erzeugte, root-eigene Datei
 `/etc/weltgewebe/production-routine-release.json` bindet genau einen Zielcommit
 und den exakten CI-Lauf, Attempt und Gate-Job sowie die Hashes des adoptierten
@@ -384,7 +398,8 @@ Image-Pull in den Container-Daemon oder neuer Credential-Pfad; keine
 Releaseentscheidung. Der Nachweis umfasst keine Layer-Wiederherstellung
 und keine signierte Run-zu-Digest-Attestierung: Workflow-Erfolg und
 Registry-Identität sind getrennt beobachtete Fakten. Der Nachweis erweitert
-die bisherige Routinefreigabe noch nicht.
+die bestehende UI-Routinefreigabe nicht implizit; nur der ausdrückliche
+Schaubild-Opt-in nutzt diesen Nachweis bei der Zulassung.
 
 Die Baseline muss durch den späteren Aufrufer aus der letzten tatsächlich
 gesund verifizierten Auslieferung stammen, niemals nur aus dem letzten
