@@ -40,13 +40,15 @@ lock_handoff=""
 deploy_invocation_id="${WELTGEWEBE_DEPLOY_INVOCATION_ID:-}"
 receipt_started=false
 receipt_terminal=false
+recover_pending=false
+pending_recovery_record=""
 
 usage() {
   cat << 'EOF'
 Usage: deploy-exact-commit-vps.sh \
   --commit <40-char-sha> \
   --web-artifact <absolute-path> \
-  --web-sha256 <sha256>
+  --web-sha256 <sha256> [--recover-pending]
 EOF
 }
 
@@ -502,6 +504,10 @@ while [[ $# -gt 0 ]]; do
       WEB_SHA256="$2"
       shift 2
       ;;
+    --recover-pending)
+      recover_pending=true
+      shift
+      ;;
     -h | --help)
       usage
       exit 0
@@ -511,6 +517,9 @@ while [[ $# -gt 0 ]]; do
 done
 
 [[ "$EUID" -eq 0 ]] || fail "this helper must run as root"
+if [[ "$recover_pending" == true && -n "${WELTGEWEBE_PRODUCTION_LOCK_FD:-}" ]]; then
+  fail "pending recovery requires an explicit direct root invocation"
+fi
 [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]] || fail "commit must be a full lowercase SHA-1"
 [[ "$WEB_SHA256" =~ ^[0-9a-f]{64}$ ]] || fail "web artifact SHA-256 is invalid"
 [[ "$WEB_ARTIFACT" == /* ]] || fail "web artifact path must be absolute"
@@ -655,10 +664,13 @@ git -C "$SOURCE_CHECKOUT" cat-file -e "$COMMIT^{commit}"
 # must refresh its evidence under the same production lock before effects.
 # The inherited path is already refreshed by the lock-holding reconciler.
 if [[ "$lock_handoff" == direct ]]; then
-  # The independent archive-based recovery entrypoint remains available,
-  # but must not overwrite an unresolved or suppressed reconciler attempt.
-  # Only the reconciler can settle its own recorded runtime mutation.
-  run_ops_python "$STATE_ROOT/reconcile-receipts" "$COMMIT" << 'PY_DIRECT_PENDING' || fail "direct recovery must first settle the reconciler attempt"
+  # Ordinary direct recovery must not overwrite an unresolved invocation.
+  # An explicit exceptional recovery uses the same production lock and exact
+  # root grant, preserves the pending record until successful readback, and
+  # settles only that one invocation. No derived routine grant may do this.
+  pending_recovery_record="$(
+    run_ops_python "$STATE_ROOT/reconcile-receipts" "$COMMIT" "$recover_pending" << 'PY_DIRECT_PENDING'
+import json
 import os
 import re
 import sys
@@ -666,22 +678,41 @@ from pathlib import Path
 sys.path.insert(0, os.environ["WELTGEWEBE_OPS_SCRIPT_DIR"])
 from weltgewebe_secure_receipt_io import read_secure_json, validate_secure_directory
 directory = Path(sys.argv[1])
-if not directory.exists() and not directory.is_symlink():
-    raise SystemExit(0)
-validate_secure_directory(directory)
-for path in sorted(directory.iterdir()):
-    if not re.fullmatch(r"[0-9a-f]{40}\.json", path.name):
-        continue
-    record = read_secure_json(path)
-    if record.get("result") in {"deploying", "deployment_failed"} or (
-        record.get("result") == "rolled_back" and path.stem == sys.argv[2]
-    ):
-        raise SystemExit("direct recovery would overwrite unsettled or suppressed deployment evidence")
+pending = []
+if directory.exists() or directory.is_symlink():
+    validate_secure_directory(directory)
+    for path in sorted(directory.iterdir()):
+        if not re.fullmatch(r"[0-9a-f]{40}\.json", path.name):
+            continue
+        record = read_secure_json(path)
+        if record.get("result") == "rolled_back" and path.stem == sys.argv[2]:
+            raise SystemExit("direct recovery would retry a suppressed deployment")
+        if record.get("result") not in {"deploying", "deployment_failed"}:
+            continue
+        if (type(record.get("schema_version")) is not int
+                or record["schema_version"] != 3
+                or record.get("target_commit") != path.stem
+                or record.get("lock_domain") != "weltgewebe-production-deployment-v1"
+                or record.get("lock_owner_entrypoint") != "reconciler"
+                or not re.fullmatch(r"[0-9a-f]{64}", str(record.get("deploy_invocation_id", "")))
+                or not re.fullmatch(r"[0-9a-f]{64}", str(record.get("web_artifact_sha256", "")))):
+            raise SystemExit("pending deployment identity is invalid")
+        pending.append(record)
+if sys.argv[3] == "true":
+    if len(pending) != 1:
+        raise SystemExit("explicit recovery requires exactly one pending invocation")
+    print(json.dumps(pending[0], sort_keys=True, separators=(",", ":")))
+elif pending:
+    raise SystemExit("direct recovery would overwrite unsettled deployment evidence")
 PY_DIRECT_PENDING
+  )" || fail "direct recovery must first settle the reconciler attempt"
   approved_commit="$(python3 -I "$AUTHORIZER" --approved-commit)" ||
     fail "production HOLD approval could not be revalidated"
   [[ "$approved_commit" =~ ^[0-9a-f]{40}$ ]] ||
     fail "production HOLD approved commit projection is invalid"
+  if [[ "$recover_pending" == true && "$COMMIT" != "$approved_commit" ]]; then
+    fail "pending recovery requires an exact manual production approval"
+  fi
   if [[ "$COMMIT" != "$approved_commit" ]]; then
     python3 -I "$AUTHORIZER" --admit-routine "$COMMIT" \
       --source-repository "$SOURCE_CHECKOUT" --production-lock-file "$PRODUCTION_LOCK_FILE" ||
@@ -852,4 +883,57 @@ fi
 write_deploy_receipt "verified" "$completed_at" "$api_commit" "$frontend_commit" "$post_deploy_main"
 receipt_terminal=true
 ln -sfn "receipts/$COMMIT.json" "$STATE_ROOT/current.json"
+if [[ "$recover_pending" == true ]]; then
+  # The successful ordinary helper receipt and the still-live manual grant
+  # are required before changing the original pending state.
+  [[ "$(python3 -I "$AUTHORIZER" --approved-commit)" == "$COMMIT" ]] ||
+    fail "manual recovery approval changed"
+  python3 -I "$AUTHORIZER" --commit "$COMMIT" --image-digest "$image_digest" ||
+    fail "manual recovery approval was withdrawn"
+  run_ops_python "$STATE_ROOT" "$pending_recovery_record" "$COMMIT" "$WEB_SHA256" "$started_at" "$completed_at" << 'PY_SETTLE_DIRECT_RECOVERY' ||
+import hashlib
+import json
+import os
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+sys.path.insert(0, os.environ["WELTGEWEBE_OPS_SCRIPT_DIR"])
+from weltgewebe_secure_receipt_io import read_secure_json, write_secure_json
+root = Path(sys.argv[1])
+original = json.loads(sys.argv[2])
+commit, digest, started, completed = sys.argv[3:]
+path = root / "reconcile-receipts" / (original["target_commit"] + ".json")
+if read_secure_json(path) != original:
+    raise SystemExit("pending invocation changed during direct recovery")
+helper = read_secure_json(root / "receipts" / (commit + ".json"))
+expected = {
+    "schema_version": 5, "environment": "production",
+    "commit": commit, "web_artifact_sha256": digest,
+    "started_at": started, "completed_at": completed,
+    "api_commit": commit, "frontend_commit": commit,
+    "observed_main_after_deploy": commit,
+    "lock_domain": "weltgewebe-production-deployment-v1",
+    "lock_owner_entrypoint": "deploy-helper", "lock_handoff": "direct",
+    "result": "verified", "deploy_invocation_id": None,
+}
+if (set(helper) != set(expected) | {"migration_completed_at"}
+        or any(helper.get(k) != v for k, v in expected.items())):
+    raise SystemExit("direct recovery helper receipt differs")
+times = [datetime.fromisoformat(helper[k].replace("Z", "+00:00"))
+         for k in ("started_at", "migration_completed_at", "completed_at")]
+if any(t.utcoffset() is None for t in times) or not times[0] <= times[1] <= times[2]:
+    raise SystemExit("direct recovery receipt timestamps differ")
+payload = json.dumps(helper, sort_keys=True, separators=(",", ":")).encode()
+record = {**original, "result": "settled_by_direct_recovery", "direct_recovery": {
+    "prior_result": original["result"],
+    "commit": commit, "web_artifact_sha256": digest,
+    "helper_payload_sha256": hashlib.sha256(payload).hexdigest(),
+    "completed_at": completed,
+    "settled_at": datetime.now(timezone.utc).isoformat(),
+}}
+write_secure_json(path, record)
+PY_SETTLE_DIRECT_RECOVERY
+    fail "direct recovery succeeded but pending invocation settlement failed"
+  echo "production_deployment=settled_pending_by_direct_recovery commit=$COMMIT"
+fi
 echo "production_deployment=verified commit=$COMMIT receipt=$STATE_ROOT/receipts/$COMMIT.json"

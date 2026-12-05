@@ -1179,6 +1179,7 @@ class DeployExactCommitIntegrationTests(unittest.TestCase):
         break_remote_after_migration: bool = False,
         fail_full: bool = False,
         umask: str | None = None,
+        recover_pending: bool = False,
     ) -> subprocess.CompletedProcess[str]:
         deploy_env = self.base_environment()
         deploy_env["ADVANCE_REMOTE_ON_DEPLOY"] = "1" if advance else "0"
@@ -1200,6 +1201,8 @@ class DeployExactCommitIntegrationTests(unittest.TestCase):
             "--web-sha256",
             self.artifact_sha,
         ]
+        if recover_pending:
+            command.append("--recover-pending")
         if umask is not None:
             command = [
                 "bash",
@@ -1884,6 +1887,12 @@ class DeployExactCommitIntegrationTests(unittest.TestCase):
         self.assertEqual(json.loads((self.state / "reconcile-receipts/last-verified.json").read_text()), verified)
 
     def test_reconciler_binds_verified_legacy_rollback_baseline(self) -> None:
+        self.exercise_legacy_rollback_baseline(schema4=False)
+
+    def test_reconciler_binds_schema4_direct_rollback_baseline(self) -> None:
+        self.exercise_legacy_rollback_baseline(schema4=True)
+
+    def exercise_legacy_rollback_baseline(self, *, schema4: bool) -> None:
         baseline = self.commit
         initial = self.reconcile_stale_public_commit()
         self.assertEqual(initial.returncode, 0, initial.stdout + initial.stderr)
@@ -1893,6 +1902,12 @@ class DeployExactCommitIntegrationTests(unittest.TestCase):
             return run(self.privileged(["cat", str(path)])).stdout
 
         before = read(receipt_path)
+        if schema4:
+            legacy_receipt = json.loads(before)
+            legacy_receipt.update(schema_version=4, lock_owner_entrypoint="deploy-helper", lock_handoff="direct")
+            del legacy_receipt["deploy_invocation_id"]
+            self.install_root_json(receipt_path, legacy_receipt)
+            before = read(receipt_path)
         digest = json.loads(before)["web_artifact_sha256"]
         archive = self.state / "artifacts" / f"web-{baseline}-{digest}.tar.gz"
         legacy = self.state / "artifacts" / f"web-{baseline}.tar.gz"
@@ -1937,6 +1952,28 @@ class DeployExactCommitIntegrationTests(unittest.TestCase):
         self.restore_test_ownership()
         self.assertFalse((self.state / "reconcile-receipts/last-verified.json").exists())
         self.assertEqual(json.loads((self.state / "reconcile-receipts" / f"rollback-observed-{baseline}.json").read_text())["expected_commit"], baseline)
+
+    def test_reconciler_rolls_forward_from_unhealthy_previous_release(self) -> None:
+        baseline = self.commit
+        initial = self.reconcile_stale_public_commit()
+        self.assertEqual(initial.returncode, 0, initial.stdout + initial.stderr)
+        run(self.privileged(["rm", str(self.root / "deploy-complete")]))
+        web = self.seed / "apps/web/src"
+        web.mkdir(parents=True)
+        (web / "fix.ts").write_text("export const fixed = true;\n")
+        run(["git", "add", "."], cwd=self.seed)
+        run(["git", "commit", "-m", "repair degraded production"], cwd=self.seed)
+        run(["git", "push", "origin", "main"], cwd=self.seed)
+        self.commit = run(["git", "rev-parse", "HEAD"], cwd=self.seed).stdout.strip()
+        self.install_root_json(self.hold_file, {**self.hold_data, "commit": self.commit})
+        self.make_artifact()
+        result = self.reconcile_stale_public_commit()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("production_rollback_baseline=unavailable", result.stderr)
+        self.assertIn("production_reconcile=verified", result.stdout)
+        self.restore_test_ownership()
+        self.assertEqual(json.loads((self.state / "reconcile-receipts" / f"{self.commit}.json").read_text())["result"], "verified")
+        self.assertEqual(json.loads((self.state / "receipts" / f"{baseline}.json").read_text())["result"], "verified")
 
     def test_reconciler_restores_compatible_application_without_data_recreation(self) -> None:
         self.exercise_runtime_rollback(data_drift=False)
@@ -2282,6 +2319,60 @@ class DeployExactCommitIntegrationTests(unittest.TestCase):
                 self.assertEqual(read(pending), before)
                 self.assertFalse((self.root / "weltgewebe-up.log").exists())
                 self.assert_path_absent_as_root(self.state / "receipts" / f"{self.commit}.json")
+        self.restore_test_ownership()
+
+    def test_explicit_direct_recovery_settles_original_pending_after_success(self) -> None:
+        self.exercise_direct_pending_recovery(successor=False)
+
+    def test_explicit_direct_recovery_settles_predecessor_after_success(self) -> None:
+        self.exercise_direct_pending_recovery(successor=True)
+
+    def exercise_direct_pending_recovery(self, *, successor: bool) -> None:
+        import hashlib
+
+        failure = self.reconcile_stale_public_commit(
+            deploy_helper=self.bin / "tempfail-deploy")
+        self.assertNotEqual(failure.returncode, 0)
+        pending = self.state / "reconcile-receipts" / f"{self.commit}.json"
+        before = run(self.privileged(["cat", str(pending)])).stdout
+        original = json.loads(before)
+        self.assertEqual(original["result"], "deployment_failed")
+        if successor:
+            web = self.seed / "apps/web/src"
+            web.mkdir(parents=True)
+            (web / "recover.ts").write_text("export const recovered = true;\n")
+            run(["git", "add", "."], cwd=self.seed)
+            run(["git", "commit", "-m", "approved recovery successor"], cwd=self.seed)
+            run(["git", "push", "origin", "main"], cwd=self.seed)
+            self.commit = run(["git", "rev-parse", "HEAD"], cwd=self.seed).stdout.strip()
+            self.install_root_json(self.hold_file, {**self.hold_data, "commit": self.commit})
+            self.make_artifact()
+        refused = self.deploy(advance=False)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertEqual(run(self.privileged(["cat", str(pending)])).stdout, before)
+        failed = self.deploy(advance=False, fail_full=True, recover_pending=True)
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertEqual(run(self.privileged(["cat", str(pending)])).stdout, before)
+        recovered = self.deploy(advance=False, recover_pending=True)
+        self.assertEqual(recovered.returncode, 0, recovered.stdout + recovered.stderr)
+        self.assertIn("production_deployment=settled_pending_by_direct_recovery", recovered.stdout)
+        settled = json.loads(run(self.privileged(["cat", str(pending)])).stdout)
+        helper = json.loads(run(self.privileged(["cat", str(self.state / "receipts" / f"{self.commit}.json")])).stdout)
+        self.assertEqual(settled["result"], "settled_by_direct_recovery")
+        self.assertEqual(settled["deploy_invocation_id"], original["deploy_invocation_id"])
+        self.assertEqual(settled["web_artifact_sha256"], original["web_artifact_sha256"])
+        self.assertEqual(settled["direct_recovery"]["prior_result"], original["result"])
+        self.assertEqual(settled["direct_recovery"]["commit"], self.commit)
+        self.assertEqual(settled["direct_recovery"]["web_artifact_sha256"], self.artifact_sha)
+        self.assertEqual(settled["direct_recovery"]["helper_payload_sha256"],
+            hashlib.sha256(json.dumps(helper, sort_keys=True, separators=(",", ":")).encode()).hexdigest())
+        self.restore_test_ownership()
+
+    def test_explicit_direct_recovery_requires_pending_invocation(self) -> None:
+        result = self.deploy(advance=False, recover_pending=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("explicit recovery requires exactly one pending invocation", result.stderr)
+        self.assert_path_absent_as_root(self.root / "weltgewebe-up.log")
         self.restore_test_ownership()
 
     def test_reconciler_rejects_unbound_tempfail_without_supersession(self) -> None:

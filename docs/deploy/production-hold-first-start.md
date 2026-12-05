@@ -264,7 +264,28 @@ Aktivierung bleibt v1 unverändert wirksam.
   bleiben. Gleichbleibende Migrationen allein reichen nicht.
   Ausnahme-Releases behalten ihre verifizierten Webartefakte, aber erhalten
   ohne echten Kompatibilitätsnachweis keine automatische Rückfallzusage.
+  Alte verifizierte direkte Schema-4-Receipts werden für die Archivprüfung
+  im Speicher validiert, nicht umgeschrieben. Eine fehlgeschlagene öffentliche
+  Prüfung des alten Releases entzieht die automatische Rückfallzusage, sperrt
+  aber keinen ansonsten autorisierten korrigierenden Nachfolger. Unsichere
+  Quellen oder beschädigte geprüfte Archive bleiben Fehler.
   Die vollständige versionsübergreifende Backend-Prüfung bleibt ausstehend.
+
+  Bleibt ein früherer Deploy-Aufruf ohne automatisch auflösbaren Rückfall
+  offen, kann der bereits autorisierte Produktions-Root-Operator den
+  vorhandenen direkten Deploy-Helfer mit `--recover-pending` aufrufen.
+  Zuvor den tatsächlichen Runtime-/Datenzustand prüfen und erforderliche
+  unabhängige Recovery durchführen. Der bestehende Aufruf mit exaktem
+  aktuell freigegebenem Main, geprüftem Webarchiv und SHA-256 bleibt
+  unverändert; die Option wählt unter dem Produktionslock genau einen
+  offenen Aufruf. Eine abgeleitete Routinefreigabe genügt nicht. Bei
+  Fehler oder Main-Wechsel bleibt der bisherige offene Nachweis erhalten.
+  Erst nach erfolgreichem direktem Deploy-Readback und erneuter Prüfung
+  der Root-Freigabe wird derselbe Nachweis als
+  `settled_by_direct_recovery` mit der Identität des Recovery-Receipts
+  abgeschlossen. Kein automatischer DB-Restore, keine neue Freigabedatei,
+  keine Freigabe durch den Kandidaten selbst. Der vollständige öffentliche
+  Produktionsreadback bleibt anschließend erforderlich.
 - Bestehende State-/Receipt-Ausgabe und unabhängigen Produktionswatcher nutzen:
   konkrete blockierende Bedingung, Zielidentity und Reparaturauftrag statt
   neuer Scheduler-/Queue-Wahrheit. Bureau-Intake-Reparatur

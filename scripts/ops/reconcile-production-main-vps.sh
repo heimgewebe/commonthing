@@ -1282,8 +1282,10 @@ if verification_mode in {"rollback-baseline", "reuse-verified-archive"}:
         # bytes to reuse. Never treat observed version labels as proof.
         if existing is None or existing.get("result") != "verified":
             raise SystemExit(0)
-        if not is_current_verified_receipt(existing):
-            existing = migrate_schema4_verified_receipt(existing)
+    if not is_current_verified_receipt(existing):
+        # Validate legacy direct receipts in memory in both modes. Capture
+        # and reuse must not rewrite the historical receipt.
+        existing = migrate_schema4_verified_receipt(existing)
     if not is_current_verified_receipt(existing) or existing["result"] != "verified":
         raise SystemExit("retained archive lacks verified deployment receipt")
     import hashlib
@@ -1444,11 +1446,16 @@ PY_ROLLBACK_LOCK
   )" || return 1
   read -r image source <<< "$runtime_identity"
   proof="$RECEIPT_ROOT/rollback-observed-$base.json"
-  "$LIVE_VERIFIER" --expected-commit "$base" --frontend-url "$FRONTEND_URL" \
-    --api-url "$API_URL" --output "$proof" || return 1
-  verify_public_germany_basemap_delivery "$base" "$style_sha" "$dark_sha" \
-    "$expected_germany_artifact_size" "$expected_germany_range_sha" || return 1
-  verify_public_schauwerk_runtime "$image" "$source" || return 1
+  # A degraded previous release is not a verified rollback baseline.
+  # Do not make its health a prerequisite for an authorized roll-forward.
+  if ! "$LIVE_VERIFIER" --expected-commit "$base" --frontend-url "$FRONTEND_URL" \
+    --api-url "$API_URL" --output "$proof" ||
+    ! verify_public_germany_basemap_delivery "$base" "$style_sha" "$dark_sha" \
+      "$expected_germany_artifact_size" "$expected_germany_range_sha" ||
+    ! verify_public_schauwerk_runtime "$image" "$source"; then
+    echo "production_rollback_baseline=unavailable reason=previous_public_readback_failed" >&2
+    return 0
+  fi
   # The validation-only branch never rewrites either historical receipt.
   local baseline
   baseline="$(repair_observed_deployment_state "$proof" rollback-baseline "$base")" || return 1
@@ -1713,9 +1720,15 @@ try:
                    and snapshot_value[s]["config_hash"] == hashes[s]
                    for s in services)
 
-    current = snapshot(allow_missing=(mode == "restore"))
+    current = snapshot(allow_missing=True)
     if mode == "capture":
-        require(matches(current, current), "live rollback Compose configuration differs")
+        if not matches(current, current):
+            # Source/archive trust was already checked. A missing application
+            # container or configuration drift removes the runtime rollback
+            # promise, not the existing authorized roll-forward path.
+            print("production_rollback_baseline=web_only reason=live_runtime_drift", file=sys.stderr)
+            print(json.dumps(base, sort_keys=True))
+            raise SystemExit(0)
         for service in services:
             require(docker("image", "inspect", "--format", "{{.Id}}",
                            current[service]["reference"]) == current[service]["image"],
