@@ -108,6 +108,13 @@ services:
       - caddy_config:/config
       # Dedicated app socket, no additional Docker network or shared app data.
       - /var/lib/manabrew-frontdoor:/run/manabrew-frontdoor:ro
+      - type: bind
+        source: /var/lib/forgejo-course/frontdoor
+        target: /run/forgejo-frontdoor
+        read_only: true
+        bind:
+          # A cold Commonthing restore must not require Forgejo.
+          create_host_path: true
     environment:
       WELTGEWEBE_BUILD: ${WELTGEWEBE_BUILD:?WELTGEWEBE_BUILD must be set}
     # Caddy sits only on `ingress`, so `api` and `schaubild` resolve to their
