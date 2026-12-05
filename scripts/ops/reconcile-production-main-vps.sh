@@ -739,6 +739,49 @@ for path in sorted(directory.iterdir()):
 PY_OTHER_UNSETTLED
 }
 
+pending_runtime_rollback() {
+  run_ops_python "$RECEIPT_ROOT" << 'PY_PENDING_RUNTIME_ROLLBACK'
+import json
+import os
+import re
+import sys
+from pathlib import Path
+sys.path.insert(0, os.environ["WELTGEWEBE_OPS_SCRIPT_DIR"])
+from weltgewebe_secure_receipt_io import read_secure_json, validate_secure_directory
+directory = Path(sys.argv[1])
+if not directory.exists() and not directory.is_symlink():
+    raise SystemExit(0)
+validate_secure_directory(directory)
+pending = []
+for path in sorted(directory.iterdir()):
+    if not re.fullmatch(r"[0-9a-f]{40}\.json", path.name):
+        continue
+    record = read_secure_json(path)
+    if record.get("result") not in {"deploying", "deployment_failed"}:
+        continue
+    if (type(record.get("schema_version")) is not int
+            or record["schema_version"] != 3
+            or record.get("target_commit") != path.stem
+            or record.get("lock_domain") != "weltgewebe-production-deployment-v1"
+            or record.get("lock_owner_entrypoint") != "reconciler"
+            or not isinstance(record.get("web_artifact_sha256"), str)
+            or not re.fullmatch(r"[0-9a-f]{64}", record["web_artifact_sha256"])
+            or not isinstance(record.get("deploy_invocation_id"), str)
+            or not re.fullmatch(r"[0-9a-f]{64}", record["deploy_invocation_id"])):
+        raise SystemExit("unsettled predecessor receipt identity is invalid")
+    pending.append(record)
+if len(pending) > 1:
+    raise SystemExit("multiple unsettled deployments; cannot select a recovery target")
+if pending:
+    record = pending[0]
+    baseline = record.get("rollback_baseline")
+    if baseline is not None and not isinstance(baseline, dict):
+        raise SystemExit("unsettled rollback baseline is invalid")
+    if isinstance(baseline, dict) and "runtime" in baseline:
+        print(json.dumps(record, sort_keys=True, separators=(",", ":")))
+PY_PENDING_RUNTIME_ROLLBACK
+}
+
 read_deploy_terminal_result() {
   local commit="$1"
   local invocation_id="$2"
@@ -1656,6 +1699,142 @@ except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as
 PY_ROLLBACK_RUNTIME
 }
 
+load_target_readback_expectations() {
+# Schaubild is a separately versioned native runtime served by this edge.
+# A same-commit no-op therefore needs the exact reviewed OCI digest from this
+# repository commit plus live runtime/public-manifest readback.
+schauwerk_runtime_lock_json="$(
+  git -C "$SOURCE_CHECKOUT" show "$target_commit:infra/schauwerk-editor/release-lock.json"
+)" || fail "target commit is missing the Schaubild runtime lock"
+IFS=$'\t' read -r expected_schauwerk_image_ref expected_schauwerk_source_commit <<< "$(
+  SCHAUWERK_RUNTIME_LOCK_JSON="$schauwerk_runtime_lock_json" run_ops_python << 'PY_SCHAUWERK_RUNTIME_LOCK'
+import json
+import os
+import re
+
+try:
+    payload = json.loads(os.environ["SCHAUWERK_RUNTIME_LOCK_JSON"])
+except (KeyError, json.JSONDecodeError) as exc:
+    raise SystemExit(f"invalid Schaubild runtime lock JSON: {exc}")
+expected_keys = {
+    "schema_version",
+    "source_repository",
+    "source_commit",
+    "image_repository",
+    "image_digest",
+    "public_base_path",
+}
+if not isinstance(payload, dict) or set(payload) != expected_keys:
+    raise SystemExit("Schaubild runtime lock field matrix is invalid")
+if payload.get("schema_version") != "weltgewebe-schauwerk-runtime-lock.v1":
+    raise SystemExit("Schaubild runtime lock schema is invalid")
+if payload.get("source_repository") != "heimgewebe/schauwerk":
+    raise SystemExit("Schaubild runtime lock repository is invalid")
+if payload.get("image_repository") != "ghcr.io/heimgewebe/schauwerk-schaubild":
+    raise SystemExit("Schaubild runtime image repository is invalid")
+if payload.get("public_base_path") != "/schaubild":
+    raise SystemExit("Schaubild runtime public base path is invalid")
+source_commit = payload.get("source_commit")
+image_digest = payload.get("image_digest")
+if not isinstance(source_commit, str) or re.fullmatch(r"[0-9a-f]{40}", source_commit) is None:
+    raise SystemExit("Schaubild source commit is invalid")
+if not isinstance(image_digest, str) or re.fullmatch(r"sha256:[0-9a-f]{64}", image_digest) is None:
+    raise SystemExit("Schaubild image digest is invalid")
+print(
+    f"ghcr.io/heimgewebe/schauwerk-schaubild@{image_digest}\t{source_commit}"
+)
+PY_SCHAUWERK_RUNTIME_LOCK
+)" || fail "target Schaubild runtime lock is invalid"
+[[ "$expected_schauwerk_image_ref" =~ ^ghcr\.io/heimgewebe/schauwerk-schaubild@sha256:[0-9a-f]{64}$ ]] ||
+  fail "target Schaubild image reference is invalid"
+[[ "$expected_schauwerk_source_commit" =~ ^[0-9a-f]{40}$ ]] ||
+  fail "target Schaubild source commit is invalid"
+python3 -I "$AUTHORIZER" --commit "$target_commit" \
+  --image-digest "${expected_schauwerk_image_ref##*@}" ||
+  fail "target OCI digest is not authorized by the production HOLD release"
+
+# Nationwide Germany is the production sovereign contract. Bind the no-op
+# decision to the exact Germany style in this commit before public readback.
+for germany_style in map-style/style-germany.json map-style/style-germany-dark.json; do
+  git -C "$SOURCE_CHECKOUT" cat-file -e "$target_commit:$germany_style" ||
+    fail "target commit is missing required nationwide Germany style: $germany_style"
+done
+expected_germany_style_sha="$(
+  git -C "$SOURCE_CHECKOUT" show "$target_commit:map-style/style-germany.json" |
+    sha256sum | awk '{print $1}'
+)" || return 1
+[[ "$expected_germany_style_sha" =~ ^[0-9a-f]{64}$ ]] ||
+  fail "target nationwide Germany style hash is invalid"
+expected_germany_dark_style_sha="$(
+  git -C "$SOURCE_CHECKOUT" show "$target_commit:map-style/style-germany-dark.json" |
+    sha256sum | awk '{print $1}'
+)" || return 1
+[[ "$expected_germany_dark_style_sha" =~ ^[0-9a-f]{64}$ ]] ||
+  fail "target nationwide Germany dark style hash is invalid"
+
+# The public build label alone is insufficient: the local data aliases that
+# serve nationwide Germany must also be intact before any same-commit no-op.
+germany_basemap_root="$SOURCE_CHECKOUT/build/basemap"
+[[ -d "$germany_basemap_root" && ! -L "$germany_basemap_root" ]] ||
+  fail "nationwide Germany basemap artifact root is missing or unsafe"
+germany_basemap_real="$(realpath -e "$germany_basemap_root")" ||
+  fail "nationwide Germany basemap artifact root cannot be resolved"
+source_real="$(realpath -e "$SOURCE_CHECKOUT")" || fail "source checkout cannot be resolved"
+[[ "$germany_basemap_real" == "$source_real/build/basemap" ]] ||
+  fail "nationwide Germany basemap artifact root escaped the production checkout"
+[[ "$(stat --format=%u "$germany_basemap_real")" == "0" ]] ||
+  fail "nationwide Germany basemap artifact root is not root-owned"
+germany_basemap_mode="$(stat --format=%a "$germany_basemap_real")"
+(((8#$germany_basemap_mode & 022) == 0)) ||
+  fail "nationwide Germany basemap artifact root is group- or world-writable"
+germany_artifact_target=""
+for germany_alias in basemap-germany.pmtiles basemap-germany.meta.json; do
+  germany_path="$germany_basemap_real/$germany_alias"
+  [[ -e "$germany_path" || -L "$germany_path" ]] ||
+    fail "required nationwide Germany basemap alias is missing: $germany_alias"
+  germany_target="$(realpath -e "$germany_path")" ||
+    fail "required nationwide Germany basemap alias is broken: $germany_alias"
+  case "$germany_target" in
+    "$germany_basemap_real"/*) ;;
+    *) fail "nationwide Germany basemap alias escapes canonical data root: $germany_alias" ;;
+  esac
+  [[ -f "$germany_target" && -s "$germany_target" ]] ||
+    fail "nationwide Germany basemap alias is not a non-empty regular file: $germany_alias"
+  [[ "$(stat --format=%u "$germany_target")" == "0" ]] ||
+    fail "nationwide Germany basemap target is not root-owned: $germany_alias"
+  germany_target_mode="$(stat --format=%a "$germany_target")"
+  (((8#$germany_target_mode & 022) == 0)) ||
+    fail "nationwide Germany basemap target is group- or world-writable: $germany_alias"
+  if [[ "$germany_alias" == "basemap-germany.pmtiles" ]]; then
+    germany_artifact_target="$germany_target"
+  fi
+done
+[[ -n "$germany_artifact_target" ]] ||
+  fail "nationwide Germany PMTiles target was not selected"
+expected_germany_artifact_size="$(stat --format=%s "$germany_artifact_target")"
+[[ "$expected_germany_artifact_size" =~ ^[0-9]+$ ]] ||
+  fail "selected nationwide Germany PMTiles size is invalid"
+((expected_germany_artifact_size >= 127)) ||
+  fail "selected nationwide Germany PMTiles artifact is too small for the range proof"
+expected_germany_range_sha="$(
+  run_ops_python "$germany_artifact_target" << 'PY_SELECTED_GERMANY_RANGE'
+import hashlib
+import sys
+from pathlib import Path
+
+artifact_path = Path(sys.argv[1])
+with artifact_path.open("rb") as artifact:
+    payload = artifact.read(127)
+if len(payload) != 127:
+    raise SystemExit("selected Germany PMTiles artifact has fewer than 127 bytes")
+print(hashlib.sha256(payload).hexdigest())
+PY_SELECTED_GERMANY_RANGE
+)" || fail "could not hash the selected nationwide Germany PMTiles range"
+[[ "$expected_germany_range_sha" =~ ^[0-9a-f]{64}$ ]] ||
+  fail "selected nationwide Germany PMTiles range hash is invalid"
+
+}
+
 # Called only after the pending failure was durably recorded.
 attempt_application_rollback() {
   local base style_sha dark_sha runtime_identity image source proof
@@ -1700,6 +1879,53 @@ PY_ROLLBACK_VERIFY_LOCK
   ln -sfn "receipts/$base.json" "$STATE_ROOT/current.json" || return 1
   write_state rolled_back "$target_commit" "previous application runtime restored and publicly verified" || return 1
   echo "production_reconcile=rolled_back failed=$target_commit restored=$base"
+}
+
+# Resume a previous mutation before fetching or admitting a successor.
+# A successful original helper takes precedence over rollback.
+resume_pending_runtime_rollback() {
+  local record="$1" projection
+  state_result="settlement_pending"
+  projection="$(run_ops_python "$record" << 'PY_RESUME_ROLLBACK'
+import json
+import sys
+record = json.loads(sys.argv[1])
+print(record["target_commit"])
+print(record["web_artifact_sha256"])
+print(record["deploy_invocation_id"])
+print(json.dumps(record["rollback_baseline"], separators=(",", ":"), sort_keys=True))
+PY_RESUME_ROLLBACK
+)" || return 1
+  {
+    read -r target_commit
+    read -r artifact_sha
+    read -r deploy_invocation_id
+    read -r rollback_baseline
+  } <<< "$projection"
+  python3 -I "$AUTHORIZER" --commit "$target_commit" \
+    --source-repository "$SOURCE_CHECKOUT" || return 1
+  load_target_readback_expectations || return 1
+  attempt_application_rollback || return 1
+  if [[ "$state_result" == "rolled_back" ]]; then
+    echo "production_reconcile=recovered_interrupted_rollback"
+    return 0
+  fi
+  local settled observed proof
+  settled="$(require_settled_target "$target_commit" settle)" || return 1
+  [[ "$settled" == "$artifact_sha $deploy_invocation_id" ]] || return 1
+  proof="$RECEIPT_ROOT/rollback-check-$target_commit.json"
+  observed="$(fetch_main)" || return 1
+  python3 -I "$AUTHORIZER" --commit "$target_commit" \
+    --image-digest "${expected_schauwerk_image_ref##*@}" || return 1
+  repair_observed_deployment_state "$proof" || return 1
+  if [[ "$observed" == "$target_commit" ]]; then
+    write_state verified "$target_commit" "original helper invocation and fresh public readback verified" || return 1
+  else
+    [[ "$observed" =~ ^[0-9a-f]{40}$ ]] || return 1
+    write_state superseded_after_verify "$observed" "original helper invocation verified after main advanced" || return 1
+  fi
+  ln -sfn "reconcile-receipts/$target_commit.json" "$STATE_ROOT/reconcile-current.json" || return 1
+  echo "production_reconcile=settled_verified commit=$target_commit artifact_sha256=$artifact_sha"
 }
 
 is_terminal_success_state() {
@@ -2256,6 +2482,24 @@ unsafe_git_path="$(find "$git_common_dir" -xdev \( ! -user root -o -perm /022 \)
 [[ -z "$(find "$git_common_dir/objects" -xdev -type l -print -quit)" ]] ||
   fail "Git object store contains a symlink outside the trust boundary"
 
+# Existing pending runtime evidence is not a request for a new release.
+# The unlocked scan is only a hint; authoritative selection is lock-held.
+if [[ -d "$RECEIPT_ROOT" || -L "$RECEIPT_ROOT" ]]; then
+  pending_runtime="$(pending_runtime_rollback)" || fail "pending deployment evidence is unsafe"
+  if [[ -n "$pending_runtime" ]]; then
+    [[ -f "$PRODUCTION_LOCK_FILE" && ! -L "$PRODUCTION_LOCK_FILE" ]] ||
+      fail "pending rollback lacks existing production lock"
+    acquire_production_lock
+    pending_runtime="$(pending_runtime_rollback)" || fail "pending deployment evidence is unsafe"
+    if [[ -n "$pending_runtime" ]]; then
+      resume_pending_runtime_rollback "$pending_runtime" ||
+        fail "previous deployment is not settled; recovery remains pending"
+      exit 0
+    fi
+    exec 9>&-
+  fi
+fi
+
 # Read-only remote identity check BEFORE creating state directories or locks.
 # The later, lock-held fetch must agree and still match this root decision.
 preflight_main="$(git -C "$SOURCE_CHECKOUT" ls-remote --exit-code origin refs/heads/main | awk 'NR==1 {print $1}')" ||
@@ -2357,138 +2601,7 @@ if [[ "$state_result" != "settlement_pending" ]]; then
   write_state "observed" "$target_commit" "reconcile started"
 fi
 
-# Schaubild is a separately versioned native runtime served by this edge.
-# A same-commit no-op therefore needs the exact reviewed OCI digest from this
-# repository commit plus live runtime/public-manifest readback.
-schauwerk_runtime_lock_json="$(
-  git -C "$SOURCE_CHECKOUT" show "$target_commit:infra/schauwerk-editor/release-lock.json"
-)" || fail "target commit is missing the Schaubild runtime lock"
-IFS=$'\t' read -r expected_schauwerk_image_ref expected_schauwerk_source_commit <<< "$(
-  SCHAUWERK_RUNTIME_LOCK_JSON="$schauwerk_runtime_lock_json" run_ops_python << 'PY_SCHAUWERK_RUNTIME_LOCK'
-import json
-import os
-import re
-
-try:
-    payload = json.loads(os.environ["SCHAUWERK_RUNTIME_LOCK_JSON"])
-except (KeyError, json.JSONDecodeError) as exc:
-    raise SystemExit(f"invalid Schaubild runtime lock JSON: {exc}")
-expected_keys = {
-    "schema_version",
-    "source_repository",
-    "source_commit",
-    "image_repository",
-    "image_digest",
-    "public_base_path",
-}
-if not isinstance(payload, dict) or set(payload) != expected_keys:
-    raise SystemExit("Schaubild runtime lock field matrix is invalid")
-if payload.get("schema_version") != "weltgewebe-schauwerk-runtime-lock.v1":
-    raise SystemExit("Schaubild runtime lock schema is invalid")
-if payload.get("source_repository") != "heimgewebe/schauwerk":
-    raise SystemExit("Schaubild runtime lock repository is invalid")
-if payload.get("image_repository") != "ghcr.io/heimgewebe/schauwerk-schaubild":
-    raise SystemExit("Schaubild runtime image repository is invalid")
-if payload.get("public_base_path") != "/schaubild":
-    raise SystemExit("Schaubild runtime public base path is invalid")
-source_commit = payload.get("source_commit")
-image_digest = payload.get("image_digest")
-if not isinstance(source_commit, str) or re.fullmatch(r"[0-9a-f]{40}", source_commit) is None:
-    raise SystemExit("Schaubild source commit is invalid")
-if not isinstance(image_digest, str) or re.fullmatch(r"sha256:[0-9a-f]{64}", image_digest) is None:
-    raise SystemExit("Schaubild image digest is invalid")
-print(
-    f"ghcr.io/heimgewebe/schauwerk-schaubild@{image_digest}\t{source_commit}"
-)
-PY_SCHAUWERK_RUNTIME_LOCK
-)" || fail "target Schaubild runtime lock is invalid"
-[[ "$expected_schauwerk_image_ref" =~ ^ghcr\.io/heimgewebe/schauwerk-schaubild@sha256:[0-9a-f]{64}$ ]] ||
-  fail "target Schaubild image reference is invalid"
-[[ "$expected_schauwerk_source_commit" =~ ^[0-9a-f]{40}$ ]] ||
-  fail "target Schaubild source commit is invalid"
-python3 -I "$AUTHORIZER" --commit "$target_commit" \
-  --image-digest "${expected_schauwerk_image_ref##*@}" ||
-  fail "target OCI digest is not authorized by the production HOLD release"
-
-# Nationwide Germany is the production sovereign contract. Bind the no-op
-# decision to the exact Germany style in this commit before public readback.
-for germany_style in map-style/style-germany.json map-style/style-germany-dark.json; do
-  git -C "$SOURCE_CHECKOUT" cat-file -e "$target_commit:$germany_style" ||
-    fail "target commit is missing required nationwide Germany style: $germany_style"
-done
-expected_germany_style_sha="$(
-  git -C "$SOURCE_CHECKOUT" show "$target_commit:map-style/style-germany.json" |
-    sha256sum | awk '{print $1}'
-)"
-[[ "$expected_germany_style_sha" =~ ^[0-9a-f]{64}$ ]] ||
-  fail "target nationwide Germany style hash is invalid"
-expected_germany_dark_style_sha="$(
-  git -C "$SOURCE_CHECKOUT" show "$target_commit:map-style/style-germany-dark.json" |
-    sha256sum | awk '{print $1}'
-)"
-[[ "$expected_germany_dark_style_sha" =~ ^[0-9a-f]{64}$ ]] ||
-  fail "target nationwide Germany dark style hash is invalid"
-
-# The public build label alone is insufficient: the local data aliases that
-# serve nationwide Germany must also be intact before any same-commit no-op.
-germany_basemap_root="$SOURCE_CHECKOUT/build/basemap"
-[[ -d "$germany_basemap_root" && ! -L "$germany_basemap_root" ]] ||
-  fail "nationwide Germany basemap artifact root is missing or unsafe"
-germany_basemap_real="$(realpath -e "$germany_basemap_root")" ||
-  fail "nationwide Germany basemap artifact root cannot be resolved"
-source_real="$(realpath -e "$SOURCE_CHECKOUT")" || fail "source checkout cannot be resolved"
-[[ "$germany_basemap_real" == "$source_real/build/basemap" ]] ||
-  fail "nationwide Germany basemap artifact root escaped the production checkout"
-[[ "$(stat --format=%u "$germany_basemap_real")" == "0" ]] ||
-  fail "nationwide Germany basemap artifact root is not root-owned"
-germany_basemap_mode="$(stat --format=%a "$germany_basemap_real")"
-(((8#$germany_basemap_mode & 022) == 0)) ||
-  fail "nationwide Germany basemap artifact root is group- or world-writable"
-germany_artifact_target=""
-for germany_alias in basemap-germany.pmtiles basemap-germany.meta.json; do
-  germany_path="$germany_basemap_real/$germany_alias"
-  [[ -e "$germany_path" || -L "$germany_path" ]] ||
-    fail "required nationwide Germany basemap alias is missing: $germany_alias"
-  germany_target="$(realpath -e "$germany_path")" ||
-    fail "required nationwide Germany basemap alias is broken: $germany_alias"
-  case "$germany_target" in
-    "$germany_basemap_real"/*) ;;
-    *) fail "nationwide Germany basemap alias escapes canonical data root: $germany_alias" ;;
-  esac
-  [[ -f "$germany_target" && -s "$germany_target" ]] ||
-    fail "nationwide Germany basemap alias is not a non-empty regular file: $germany_alias"
-  [[ "$(stat --format=%u "$germany_target")" == "0" ]] ||
-    fail "nationwide Germany basemap target is not root-owned: $germany_alias"
-  germany_target_mode="$(stat --format=%a "$germany_target")"
-  (((8#$germany_target_mode & 022) == 0)) ||
-    fail "nationwide Germany basemap target is group- or world-writable: $germany_alias"
-  if [[ "$germany_alias" == "basemap-germany.pmtiles" ]]; then
-    germany_artifact_target="$germany_target"
-  fi
-done
-[[ -n "$germany_artifact_target" ]] ||
-  fail "nationwide Germany PMTiles target was not selected"
-expected_germany_artifact_size="$(stat --format=%s "$germany_artifact_target")"
-[[ "$expected_germany_artifact_size" =~ ^[0-9]+$ ]] ||
-  fail "selected nationwide Germany PMTiles size is invalid"
-((expected_germany_artifact_size >= 127)) ||
-  fail "selected nationwide Germany PMTiles artifact is too small for the range proof"
-expected_germany_range_sha="$(
-  run_ops_python "$germany_artifact_target" << 'PY_SELECTED_GERMANY_RANGE'
-import hashlib
-import sys
-from pathlib import Path
-
-artifact_path = Path(sys.argv[1])
-with artifact_path.open("rb") as artifact:
-    payload = artifact.read(127)
-if len(payload) != 127:
-    raise SystemExit("selected Germany PMTiles artifact has fewer than 127 bytes")
-print(hashlib.sha256(payload).hexdigest())
-PY_SELECTED_GERMANY_RANGE
-)" || fail "could not hash the selected nationwide Germany PMTiles range"
-[[ "$expected_germany_range_sha" =~ ^[0-9a-f]{64}$ ]] ||
-  fail "selected nationwide Germany PMTiles range hash is invalid"
+load_target_readback_expectations
 
 initial_receipt="$RECEIPT_ROOT/observed-$target_commit.json"
 if "$LIVE_VERIFIER" \

@@ -1806,7 +1806,13 @@ class DeployExactCommitIntegrationTests(unittest.TestCase):
     def test_reconciler_refuses_rollback_after_database_container_change(self) -> None:
         self.exercise_runtime_rollback(data_drift=True)
 
-    def exercise_runtime_rollback(self, *, data_drift: bool) -> None:
+    def test_reconciler_resumes_interrupted_rollback_before_recreate(self) -> None:
+        self.exercise_runtime_rollback(data_drift=False, interruption="before")
+
+    def test_reconciler_resumes_interrupted_rollback_after_recreate(self) -> None:
+        self.exercise_runtime_rollback(data_drift=False, interruption="after")
+
+    def exercise_runtime_rollback(self, *, data_drift: bool, interruption: str = "") -> None:
         import hashlib
         import sys
 
@@ -1861,7 +1867,7 @@ class DeployExactCommitIntegrationTests(unittest.TestCase):
         simulation.write_text(json.dumps({
             "base": baseline, "old": before, "current": before,
             "refs": {v["reference"]: v["image"] for v in before.values()},
-            "calls": [], "data_drift": data_drift,
+            "calls": [], "data_drift": data_drift, "interruption": interruption,
         }))
         docker = self.bin / "docker"
         docker.rename(self.bin / "docker-original")
@@ -1923,14 +1929,20 @@ class DeployExactCommitIntegrationTests(unittest.TestCase):
                 assert Path.cwd().name == state["base"]
                 assert os.environ["WELTGEWEBE_API_STARTUP_MIGRATIONS"] == "verify-applied"
                 assert all(state["refs"][state["old"][s]["reference"]] == state["old"][s]["image"] for s in apps)
+                if state["interruption"] == "before":
+                    state["interruption"] = ""
+                    save()
+                    sys.exit(42)
                 namespace = digest("restored-api")
                 for service in apps:
                     state["current"][service] = {**state["old"][service],
                         "container": digest("restored-" + service),
                         "config_hash": hashes(namespace)[service]}
                 state["calls"].append(actual)
+                interrupted = state["interruption"] == "after"
+                state["interruption"] = ""
                 save()
-                sys.exit(0)
+                sys.exit(42 if interrupted else 0)
             original = Path(__file__).with_name("docker-original")
             os.execvp("bash", ["bash", str(original), *args])
         """))
@@ -1982,6 +1994,34 @@ class DeployExactCommitIntegrationTests(unittest.TestCase):
         self.assertIn("rollback_baseline", record, result.stdout + result.stderr)
         self.assertEqual(record["rollback_baseline"]["runtime"], before)
         self.assertEqual(runtime["current"]["nats"], before["nats"])
+        if interruption:
+            self.assertEqual(record["result"], "deployment_failed", result.stdout + result.stderr)
+            self.assertEqual(len(runtime["calls"]), int(interruption == "after"))
+            failed = self.commit
+            # The next scheduler cycle must recover the previous attempt,
+            # even if a newer main is now available without authorization.
+            (web / "next.ts").write_text("export const next = false;\n")
+            run(["git", "add", "."], cwd=self.seed)
+            run(["git", "commit", "-m", "newer main during recovery"], cwd=self.seed)
+            run(["git", "push", "origin", "main"], cwd=self.seed)
+            self.commit = run(["git", "rev-parse", "HEAD"], cwd=self.seed).stdout.strip()
+            grant = run(self.privileged(["cat", str(self.hold_file)])).stdout
+            retry = self.reconcile_stale_public_commit(
+                deploy_helper=self.bin / "forbidden-deploy", extra_env=extra)
+            self.assertEqual(retry.returncode, 0, retry.stdout + retry.stderr)
+            self.assertIn("production_reconcile=recovered_interrupted_rollback", retry.stdout)
+            self.assertEqual(run(self.privileged(["cat", str(self.hold_file)])).stdout, grant)
+            self.assertEqual(json.loads(grant)["commit"], failed)
+            record = json.loads(run(self.privileged(["cat", str(pending)])).stdout)
+            runtime = json.loads(run(self.privileged(["cat", str(simulation)])).stdout)
+            self.assertEqual(record["result"], "rolled_back")
+            self.assertEqual(record["rollback_baseline"]["runtime"], before)
+            self.assertEqual(runtime["current"]["db"], before["db"])
+            self.assertEqual(runtime["current"]["nats"], before["nats"])
+            self.assertEqual(len(runtime["calls"]), 1)
+            self.assertFalse((self.state / "reconcile-receipts" / f"{self.commit}.json").exists())
+            self.restore_test_ownership()
+            return
         if data_drift:
             self.assertEqual(record["result"], "deployment_failed", result.stdout + result.stderr)
             self.assertIn("database or message-bus container changed", result.stderr)
