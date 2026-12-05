@@ -214,7 +214,7 @@ class ProductionReconcilerContractTests(unittest.TestCase):
         self.assertIn("WELTGEWEBE_FRONTEND_BASEMAP_DARK_STYLE_URL", script)
         self.assertIn("WELTGEWEBE_FRONTEND_BASEMAP_PMTILES_URL", script)
         self.assertIn("verify_public_germany_basemap_delivery", script)
-        self.assertEqual(script.count("verify_public_germany_basemap_delivery"), 3)
+        self.assertIn('verify_public_germany_basemap_delivery "$base" "$style_sha" "$dark_sha"', script)
         self.assertIn(
             "<< 'PY_PUBLIC_BASEMAP_IDENTITY' || return 1", script
         )
@@ -235,7 +235,13 @@ class ProductionReconcilerContractTests(unittest.TestCase):
         self.assertIn("weltgewebe-schauwerk-runtime-lock.v1", script)
         self.assertIn("ghcr.io/heimgewebe/schauwerk-schaubild", script)
         self.assertIn("verify_public_schauwerk_runtime", script)
-        self.assertEqual(script.count("verify_public_schauwerk_runtime"), 3)
+        rollback = script[script.index("attempt_application_rollback() {"):
+                          script.index("\n}\n\nis_terminal_success_state()", script.index("attempt_application_rollback() {"))]
+        self.assertIn("rollback_compose_runtime restore", rollback)
+        self.assertIn('verify_public_schauwerk_runtime "$image" "$source"', rollback)
+        self.assertIn('verify_public_germany_basemap_delivery "$base" "$style_sha" "$dark_sha"', rollback)
+        self.assertIn("write_state rolled_back", rollback)
+        self.assertIn('verify_public_schauwerk_runtime "$image" "$source"', script)
         self.assertIn("org.opencontainers.image.revision", script)
         self.assertIn("org.opencontainers.image.source", script)
         self.assertIn('"$expected_schauwerk_source_commit"', script)
@@ -899,6 +905,119 @@ cmp "$RECEIPT_ROOT/last-verified.json" "$1/before.json"
             self.assertTrue((root / "releases" / ("e" * 40)).is_dir())
             self.assertTrue((root / "artifacts" / f'web-{"e" * 40}.tar.gz').is_file())
 
+    def test_unsettled_deployment_preserves_exact_failure_and_blocks_repeat(self) -> None:
+        script = self.read("scripts/ops/reconcile-production-main-vps.sh")
+        writer = script[script.index("write_state() {"):
+                        script.index("\nread_deploy_terminal_result() {")]
+        cleanup = script[script.index("is_terminal_success_state() {"):
+                         script.index("\n# A commit is not a byte identity")]
+        for state in ("build-failure", "deployment-failure", "interrupted", "verified"):
+            with self.subTest(state=state), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                self.make_retention_fixture(root)
+                receipt_root = root / "state/reconcile-receipts"
+                command = f"""set -Eeuo pipefail
+RECEIPT_ROOT="$1/state/reconcile-receipts"
+{self.fixture_receipt_python()}
+{writer}
+{cleanup}
+target_commit={'d' * 40}
+artifact_sha={'2' * 64}
+deploy_invocation_id={'3' * 64}
+state_result=""
+temporary_artifact=""
+temporary_source=""
+source_archive=""
+write_state building "$target_commit" "build started"
+case "$2" in
+  build-failure) exit 7 ;;
+  deployment-failure)
+    write_state deploying "$target_commit" "helper starting"
+    exit 42 ;;
+  interrupted)
+    write_state deploying "$target_commit" "helper starting"
+    trap - EXIT
+    exit 9 ;;
+  verified)
+    write_state deploying "$target_commit" "helper starting"
+    write_state verified "$target_commit" "public readback passed" ;;
+esac
+"""
+                result = subprocess.run(
+                    ["bash", "-c", command, "attempt", str(root), state],
+                    cwd=ROOT, text=True, capture_output=True, check=False,
+                )
+                expected = {"build-failure": (7, "failed"),
+                            "deployment-failure": (42, "deployment_failed"),
+                            "interrupted": (9, "deploying"),
+                            "verified": (0, "verified")}[state]
+                self.assertEqual(result.returncode, expected[0], result.stderr)
+                path = receipt_root / f"{'d' * 40}.json"
+                before = path.read_bytes()
+                evidence = json.loads(before)
+                self.assertEqual(evidence["result"], expected[1])
+                retry = f"""set -Eeuo pipefail
+RECEIPT_ROOT="$1/state/reconcile-receipts"
+{self.fixture_receipt_python()}
+{writer}
+require_settled_target {'d' * 40}
+"""
+                retried = subprocess.run(
+                    ["bash", "-c", retry, "retry", str(root)],
+                    cwd=ROOT, text=True, capture_output=True, check=False,
+                )
+                if state in ("deployment-failure", "interrupted"):
+                    self.assertNotEqual(retried.returncode, 0)
+                    self.assertIn("unsettled deployment", retried.stderr)
+                    self.assertEqual(evidence["deploy_invocation_id"], "3" * 64)
+                    self.assertEqual(evidence["web_artifact_sha256"], "2" * 64)
+                else:
+                    self.assertEqual(retried.returncode, 0, retried.stderr)
+                self.assertEqual(path.read_bytes(), before)
+
+    def test_unsettled_deployment_rejects_unsafe_previous_receipt(self) -> None:
+        script = self.read("scripts/ops/reconcile-production-main-vps.sh")
+        guard = script[script.index("require_settled_target() {"):
+                       script.index("\nread_deploy_terminal_result() {")]
+        for invalid in ("wrong-commit", "wrong-invocation", "missing-artifact", "symlink", "writable"):
+            with self.subTest(invalid=invalid), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                self.make_retention_fixture(root)
+                receipt_root = root / "state/reconcile-receipts"
+                path = receipt_root / f"{'d' * 40}.json"
+                payload = {
+                    "schema_version": 3, "target_commit": "d" * 40,
+                    "lock_domain": "weltgewebe-production-deployment-v1",
+                    "lock_owner_entrypoint": "reconciler",
+                    "result": "deployment_failed",
+                    "deploy_invocation_id": "3" * 64,
+                    "web_artifact_sha256": "2" * 64,
+                }
+                if invalid == "wrong-commit":
+                    payload["target_commit"] = "a" * 40
+                elif invalid == "wrong-invocation":
+                    payload["deploy_invocation_id"] = "invalid"
+                elif invalid == "missing-artifact":
+                    del payload["web_artifact_sha256"]
+                destination = path.with_name("other.json") if invalid == "symlink" else path
+                destination.write_text(json.dumps(payload), encoding="utf-8")
+                destination.chmod(0o666 if invalid == "writable" else 0o600)
+                if invalid == "symlink":
+                    path.symlink_to(destination)
+                before = destination.read_bytes()
+                command = f"""set -Eeuo pipefail
+RECEIPT_ROOT="$1/state/reconcile-receipts"
+{self.fixture_receipt_python()}
+{guard}
+require_settled_target {'d' * 40}
+"""
+                result = subprocess.run(
+                    ["bash", "-c", command, "unsafe-receipt", str(root)],
+                    cwd=ROOT, text=True, capture_output=True, check=False,
+                )
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertEqual(destination.read_bytes(), before)
+
     def test_invalid_last_verified_receipt_inhibits_pruning(self) -> None:
         for invalid in ("wrong-result", "wrong-commit", "wrong-digest", "symlink", "unsafe-mode"):
             with self.subTest(invalid=invalid), tempfile.TemporaryDirectory() as temporary:
@@ -1210,7 +1329,7 @@ prune_releases
         self.assertIn("build provenance is unattested", script)
         self.assertIn('"schema_version": 6', script)
         self.assertIn('"attestation_verified": verification.get', script)
-        self.assertIn('ln -sfn "receipts/$target_commit.json"', script)
+        self.assertIn('ln -sfn "receipts/$receipt_commit.json"', script)
         self.assertIn('chmod 0600 "$temporary_artifact"', script)
         self.assertIn('mv -T --no-clobber -- "$temporary_artifact" "$artifact"', script)
         self.assertIn('sync "$artifact" "$ARTIFACT_ROOT"', script)

@@ -489,6 +489,11 @@ class DeployExactCommitIntegrationTests(unittest.TestCase):
         run(self.privileged(["chown", f"root:{os.getgid()}", str(self.root)]))
         run(self.privileged(["chmod", "1770", str(self.root)]))
 
+    def assert_path_absent_as_root(self, path: Path) -> None:
+        # Keep the protected fixture permissions identical to production.
+        result = run(self.privileged(["test", "!", "-e", str(path)]), check=False)
+        self.assertEqual(result.returncode, 0, f"expected absent fixture path: {path}")
+
     def restore_test_ownership(self) -> None:
         if not self.root.exists():
             return
@@ -1174,6 +1179,7 @@ class DeployExactCommitIntegrationTests(unittest.TestCase):
         break_remote_after_migration: bool = False,
         fail_full: bool = False,
         umask: str | None = None,
+        recover_pending: bool = False,
     ) -> subprocess.CompletedProcess[str]:
         deploy_env = self.base_environment()
         deploy_env["ADVANCE_REMOTE_ON_DEPLOY"] = "1" if advance else "0"
@@ -1195,6 +1201,8 @@ class DeployExactCommitIntegrationTests(unittest.TestCase):
             "--web-sha256",
             self.artifact_sha,
         ]
+        if recover_pending:
+            command.append("--recover-pending")
         if umask is not None:
             command = [
                 "bash",
@@ -1396,8 +1404,16 @@ class DeployExactCommitIntegrationTests(unittest.TestCase):
         self.assertFalse((self.root / "deploy-complete").exists())
 
     def test_routine_ui_successor_uses_existing_reconciler_without_rewriting_hold(self) -> None:
+        self.exercise_routine_successor(renderer_change=False)
+
+    def test_routine_renderer_successor_uses_existing_reconciler_without_rewriting_hold(self) -> None:
+        self.exercise_routine_successor(renderer_change=True)
+
+    def exercise_routine_successor(self, *, renderer_change: bool) -> None:
         baseline = self.commit
         root_grant = {**self.hold_data, "routine_web_releases": True}
+        if renderer_change:
+            root_grant["routine_schaubild_releases"] = True
         self.install_root_json(self.hold_file, root_grant)
         self.install_root_text(self.state / "production-deployment.lock", "")
         checker = run(self.privileged(["cat", str(self.test_hold_checker)])).stdout
@@ -1408,13 +1424,30 @@ class DeployExactCommitIntegrationTests(unittest.TestCase):
             "    return {'bundle_sha256': 'a' * 64, 'local_recovery': "
             "{'backup_manifest_sha256': 'b' * 64, 'restore_proof_sha256': 'c' * 64}}\n"
             "def verify_required_main_ci(commit):\n"
-            "    return {'ci_run_id': 123, 'ci_run_attempt': 2, 'required_gate_job_id': 456}\n\n"
+            "    return {'ci_run_id': 123, 'ci_run_attempt': 2, 'required_gate_job_id': 456}\n"
+            "def verify_standing_schaubild_release(repository, target, **kwargs):\n"
+            "    lock = read_locked_image_identity(repository, target, **kwargs)\n"
+            "    return {'consumer_commit': target, 'source_commit': lock['source_commit'], "
+            "'image_digest': lock['image_digest'], 'manifest_digest': 'sha256:' + '1'*64, "
+            "'config_digest': 'sha256:' + '2'*64, 'platform': 'linux/amd64', "
+            "'producer_run_id': 321, 'producer_run_attempt': 1, 'build_smoke_job_id': 654, "
+            "'publish_job_id': 987, 'release_authorized': False}\n\n"
         ) + insertion)
         self.install_root_text(self.test_hold_checker, checker)
         run(self.privileged(["chmod", "0755", str(self.test_hold_checker)]))
         web = self.seed / "apps/web/src"
         web.mkdir(parents=True)
         (web / "routine.ts").write_text("export const routine = true;\n")
+        if renderer_change:
+            lock = self.seed / "infra/schauwerk-editor/release-lock.json"
+            record = json.loads(lock.read_text())
+            record.update(source_commit="f" * 40, image_digest="sha256:" + "e" * 64)
+            lock.write_text(json.dumps(record))
+            docker = self.bin / "docker"
+            source = docker.read_text()
+            self.assertIn("d" * 64, source)
+            self.assertIn("c" * 40, source)
+            docker.write_text(source.replace("d" * 64, "e" * 64).replace("c" * 40, "f" * 40))
         run(["git", "add", "."], cwd=self.seed)
         run(["git", "commit", "-m", "routine successor"], cwd=self.seed)
         run(["git", "push", "origin", "main"], cwd=self.seed)
@@ -1428,6 +1461,11 @@ class DeployExactCommitIntegrationTests(unittest.TestCase):
         self.assertEqual(json.loads(run(self.privileged(["cat", str(self.hold_file)])).stdout), root_grant)
         receipt = json.loads(run(self.privileged(["cat", str(self.hold_file.parent / "production-routine-release.json")])).stdout)
         self.assertEqual(receipt["commit"], self.commit)
+        self.assertEqual(receipt["schema_version"], 3 if renderer_change else 2)
+        if renderer_change:
+            self.assertEqual(receipt["schaubild_image_digest"], "sha256:" + "e" * 64)
+            self.assertEqual(receipt["schaubild_release_evidence"]["consumer_commit"], self.commit)
+            self.assertEqual(receipt["schaubild_release_evidence"]["producer_run_id"], 321)
         self.assertEqual(receipt["ci_run_id"], 123)
         self.assertEqual(receipt["ci_run_attempt"], 2)
         self.assertEqual(receipt["required_gate_job_id"], 456)
@@ -1491,6 +1529,76 @@ class DeployExactCommitIntegrationTests(unittest.TestCase):
         self.assertIn("reason=basemap_identity_drift", result.stdout)
         self.assertIn("production_reconcile=verified", result.stdout)
         self.assertNotIn("production_reconcile=noop", result.stdout)
+
+    def test_same_commit_repair_reuses_verified_archive(self) -> None:
+        self.exercise_verified_archive_repair(corrupt=False)
+
+    def test_same_commit_repair_refuses_corrupt_verified_archive(self) -> None:
+        self.exercise_verified_archive_repair(corrupt=True)
+
+    def test_same_commit_repair_rebuilds_missing_verified_archive(self) -> None:
+        self.exercise_verified_archive_repair(corrupt=False, missing=True)
+
+    def exercise_verified_archive_repair(self, *, corrupt: bool, missing: bool = False) -> None:
+        initial = self.reconcile_stale_public_commit()
+        self.assertEqual(initial.returncode, 0, initial.stdout + initial.stderr)
+        receipt_path = self.state / "receipts" / f"{self.commit}.json"
+
+        def read(path):
+            return run(self.privileged(["cat", str(path)])).stdout
+
+        before = read(receipt_path)
+        current_dir = Path(run(self.privileged(["readlink", "-f",
+            str(self.state / "current-release")])).stdout.strip())
+        previous_dir = current_dir.parent / ("f" * 40)
+        run(self.privileged(["mkdir", "-p", str(previous_dir)]))
+        marker = self.state / "previous-release"
+        run(self.privileged(["ln", "-sfn", str(previous_dir), str(marker)]))
+        digest = json.loads(before)["web_artifact_sha256"]
+        archive = self.state / "artifacts" / f"web-{self.commit}-{digest}.tar.gz"
+        legacy = self.state / "artifacts" / f"web-{self.commit}.tar.gz"
+        if missing:
+            run(self.privileged(["rm", str(archive)]))
+        else:
+            run(self.privileged(["mv", str(archive), str(legacy)]))
+        if corrupt:
+            self.install_root_text(legacy, "corrupt")
+        calls = read(self.root / "weltgewebe-up.log")
+        run(self.privileged(["rm", str(self.root / "deploy-complete")]))
+        # Disable the build adapter: only the verified historical archive
+        # can satisfy this repair.
+        docker = self.bin / "docker"
+        source = docker.read_text()
+        endpoint = 'cat "$TEST_WEB_ARTIFACT"'
+        self.assertEqual(source.count(endpoint), 1)
+        if not missing:
+            docker.write_text(source.replace(endpoint, 'exit 91', 1))
+        result = self.reconcile_stale_public_commit(
+            extra_env={"PUBLIC_COMMIT": self.commit,
+                       "TEST_PUBLIC_SCHAUWERK_MANIFEST_BROKEN": "1"})
+        if corrupt:
+            self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("verified web artifact cannot be reused", result.stderr)
+            self.assertEqual(read(receipt_path), before)
+            self.assertEqual(read(self.root / "weltgewebe-up.log"), calls)
+            self.assert_path_absent_as_root(archive)
+        elif missing:
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertNotIn("production_reconcile=reuse_verified_artifact", result.stdout)
+            self.assertIn("production_reconcile=verified", result.stdout)
+            self.assertEqual(json.loads(read(receipt_path))["result"], "verified")
+            self.restore_test_ownership()
+            self.assertTrue(archive.exists())
+        else:
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("production_reconcile=reuse_verified_artifact", result.stdout)
+            self.assertEqual(json.loads(read(receipt_path))["web_artifact_sha256"], digest)
+            self.assertIn("production_reconcile=verified", result.stdout)
+            self.restore_test_ownership()
+            self.assertEqual(archive.read_bytes(), legacy.read_bytes())
+        self.assertEqual(run(self.privileged(["readlink", str(marker)])).stdout.strip(),
+                         str(previous_dir))
+        self.restore_test_ownership()
 
     def test_reconciler_keeps_same_commit_germany_public_bundle_as_noop(self) -> None:
         result = self.reconcile_existing_public_commit(
@@ -1689,11 +1797,736 @@ class DeployExactCommitIntegrationTests(unittest.TestCase):
         self.assertEqual(len(deploy_calls), 2)
         self.assertTrue((self.root / "deploy-complete").exists())
 
+    def test_reconciler_settles_successful_helper_after_main_advance_without_baseline(self) -> None:
+        wrapper = self.bin / "interrupted-after-success"
+        wrapper.write_text(
+            '#!/usr/bin/env bash\nset -euo pipefail\n'
+            '"$TEST_DEPLOY_SCRIPT" "$@"\nexit 42\n', encoding="utf-8"
+        )
+        wrapper.chmod(0o755)
+        result = self.reconcile_stale_public_commit(
+            deploy_helper=wrapper, extra_env={"TEST_DEPLOY_SCRIPT": str(self.test_deploy_script)})
+        self.assertNotEqual(result.returncode, 0)
+        failed = self.commit
+        pending = self.state / "reconcile-receipts" / f"{failed}.json"
+
+        def read(path):
+            return run(self.privileged(["cat", str(path)])).stdout
+
+        original = json.loads(read(pending))
+        self.assertEqual(original["result"], "deployment_failed")
+        self.assertNotIn("rollback_baseline", original)
+        helper_path = self.state / "receipts" / f"{failed}.json"
+        helper = read(helper_path)
+        self.assertEqual(json.loads(helper)["result"], "verified")
+        self.assertEqual(json.loads(helper)["deploy_invocation_id"], original["deploy_invocation_id"])
+        calls = read(self.root / "weltgewebe-up.log")
+        grant = read(self.hold_file)
+        web = self.seed / "apps/web/src"
+        web.mkdir(parents=True)
+        (web / "next.ts").write_text("export const next = true;\n")
+        run(["git", "add", "."], cwd=self.seed)
+        run(["git", "commit", "-m", "successor after interrupted helper"], cwd=self.seed)
+        run(["git", "push", "origin", "main"], cwd=self.seed)
+        self.commit = run(["git", "rev-parse", "HEAD"], cwd=self.seed).stdout.strip()
+        retry = self.reconcile_stale_public_commit(
+            deploy_helper=self.bin / "forbidden-deploy",
+            extra_env={"PUBLIC_COMMIT": failed, "TEST_COMMIT": failed})
+        self.assertEqual(retry.returncode, 0, retry.stdout + retry.stderr)
+        self.assertIn("production_reconcile=settled_verified", retry.stdout)
+        settled = json.loads(read(pending))
+        self.assertEqual(settled["result"], "superseded_after_verify")
+        self.assertEqual(settled["observed_main"], self.commit)
+        self.assertEqual(settled["web_artifact_sha256"], original["web_artifact_sha256"])
+        self.assertEqual(read(helper_path), helper)
+        self.assertEqual(read(self.hold_file), grant)
+        self.assertEqual(read(self.root / "weltgewebe-up.log"), calls)
+        self.assert_path_absent_as_root(self.state / "reconcile-receipts" / f"{self.commit}.json")
+        self.restore_test_ownership()
+
+    def test_reconciler_settles_successful_interrupted_helper_without_redeploy(self) -> None:
+        wrapper = self.bin / "interrupted-after-success"
+        wrapper.write_text(
+            '#!/usr/bin/env bash\nset -euo pipefail\n'
+            '"$TEST_DEPLOY_SCRIPT" "$@"\nexit 42\n', encoding="utf-8"
+        )
+        wrapper.chmod(0o755)
+        result = self.reconcile_stale_public_commit(
+            deploy_helper=wrapper, extra_env={"TEST_DEPLOY_SCRIPT": str(self.test_deploy_script)}
+        )
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("deploy helper failed with exit code 42", result.stderr)
+        pending_path = self.state / "reconcile-receipts" / f"{self.commit}.json"
+        helper_path = self.state / "receipts" / f"{self.commit}.json"
+
+        def read(path):
+            return run(self.privileged(["cat", str(path)])).stdout
+
+        pending = read(pending_path)
+        helper = read(helper_path)
+        self.assertEqual(json.loads(pending)["result"], "deployment_failed")
+        self.assertEqual(json.loads(helper)["result"], "verified")
+        self.assertEqual(json.loads(pending)["deploy_invocation_id"],
+                         json.loads(helper)["deploy_invocation_id"])
+        calls = read(self.root / "weltgewebe-up.log")
+        self.install_root_json(helper_path, {**json.loads(helper), "deploy_invocation_id": "f" * 64})
+        retry = self.reconcile_stale_public_commit(deploy_helper=self.bin / "forbidden-deploy")
+        self.assertNotEqual(retry.returncode, 0)
+        self.assertEqual(read(pending_path), pending)
+        self.install_root_json(helper_path, json.loads(helper))
+        digest = json.loads(pending)["web_artifact_sha256"]
+        artifact = self.state / "artifacts" / f"web-{self.commit}-{digest}.tar.gz"
+        held = artifact.with_suffix(".held")
+        run(self.privileged(["mv", str(artifact), str(held)]))
+        self.install_root_text(artifact, "corrupt")
+        retry = self.reconcile_stale_public_commit(deploy_helper=self.bin / "forbidden-deploy")
+        self.assertNotEqual(retry.returncode, 0)
+        self.assertEqual(read(pending_path), pending)
+        run(self.privileged(["mv", "-f", str(held), str(artifact)]))
+        retry = self.reconcile_stale_public_commit(
+            deploy_helper=self.bin / "forbidden-deploy",
+            extra_env={"TEST_PUBLIC_VERIFICATION_SCHEMA": "99"},
+        )
+        self.assertNotEqual(retry.returncode, 0)
+        self.assertEqual(read(pending_path), pending)
+        retry = self.reconcile_stale_public_commit(deploy_helper=self.bin / "forbidden-deploy")
+        self.restore_test_ownership()
+        self.assertEqual(retry.returncode, 0, retry.stdout + retry.stderr)
+        self.assertIn("production_reconcile=settled_verified", retry.stdout)
+        self.assertEqual((self.root / "weltgewebe-up.log").read_text(), calls)
+        self.assertEqual(json.loads(helper_path.read_text()), json.loads(helper))
+        verified = json.loads(pending_path.read_text())
+        self.assertEqual(verified["result"], "verified")
+        self.assertEqual(verified["web_artifact_sha256"], digest)
+        self.assertEqual(json.loads((self.state / "reconcile-receipts/last-verified.json").read_text()), verified)
+
+    def test_reconciler_binds_verified_legacy_rollback_baseline(self) -> None:
+        self.exercise_legacy_rollback_baseline(schema4=False)
+
+    def test_reconciler_binds_schema4_direct_rollback_baseline(self) -> None:
+        self.exercise_legacy_rollback_baseline(schema4=True)
+
+    def exercise_legacy_rollback_baseline(self, *, schema4: bool) -> None:
+        baseline = self.commit
+        initial = self.reconcile_stale_public_commit()
+        self.assertEqual(initial.returncode, 0, initial.stdout + initial.stderr)
+        receipt_path = self.state / "receipts" / f"{baseline}.json"
+
+        def read(path):
+            return run(self.privileged(["cat", str(path)])).stdout
+
+        before = read(receipt_path)
+        if schema4:
+            legacy_receipt = json.loads(before)
+            legacy_receipt.update(schema_version=4, lock_owner_entrypoint="deploy-helper", lock_handoff="direct")
+            del legacy_receipt["deploy_invocation_id"]
+            self.install_root_json(receipt_path, legacy_receipt)
+            before = read(receipt_path)
+        digest = json.loads(before)["web_artifact_sha256"]
+        archive = self.state / "artifacts" / f"web-{baseline}-{digest}.tar.gz"
+        legacy = self.state / "artifacts" / f"web-{baseline}.tar.gz"
+        run(self.privileged(["mv", str(archive), str(legacy)]))
+        run(self.privileged(["rm", str(self.state / "reconcile-receipts/last-verified.json")]))
+        run(self.privileged(["rm", str(self.root / "deploy-complete")]))
+        web = self.seed / "apps/web/src"
+        web.mkdir(parents=True)
+        (web / "next.ts").write_text("export const next = true;\n")
+        run(["git", "add", "."], cwd=self.seed)
+        run(["git", "commit", "-m", "next release"], cwd=self.seed)
+        run(["git", "push", "origin", "main"], cwd=self.seed)
+        self.commit = run(["git", "rev-parse", "HEAD"], cwd=self.seed).stdout.strip()
+        self.install_root_json(self.hold_file, {**self.hold_data, "commit": self.commit})
+        self.make_artifact()
+        # A corrupt legacy archive cannot become a recovery candidate.
+        held = legacy.with_suffix(".held")
+        run(self.privileged(["mv", str(legacy), str(held)]))
+        self.install_root_text(legacy, "corrupt")
+        calls = read(self.root / "weltgewebe-up.log")
+        refused = self.reconcile_stale_public_commit(
+            deploy_helper=self.bin / "forbidden-deploy",
+            extra_env={"PUBLIC_COMMIT": baseline},
+        )
+        self.assertNotEqual(refused.returncode, 0, refused.stdout + refused.stderr)
+        self.assertIn("rollback baseline archive is invalid", refused.stderr)
+        self.assertIn("cannot establish an exact rollback baseline", refused.stderr)
+        self.assertEqual(read(self.root / "weltgewebe-up.log"), calls)
+        self.assertEqual(read(receipt_path), before)
+        run(self.privileged(["mv", "-f", str(held), str(legacy)]))
+        failure = self.reconcile_stale_public_commit(
+            deploy_helper=self.bin / "tempfail-deploy",
+            extra_env={"PUBLIC_COMMIT": baseline},
+        )
+        self.assertNotEqual(failure.returncode, 0, failure.stdout + failure.stderr)
+        self.assertIn("unexplained temporary failure", failure.stderr)
+        pending = json.loads(read(self.state / "reconcile-receipts" / f"{self.commit}.json"))
+        self.assertEqual(pending["rollback_baseline"], {
+            "commit": baseline, "web_artifact_sha256": digest, "archive": legacy.name,
+        })
+        self.assertEqual(read(receipt_path), before)
+        self.restore_test_ownership()
+        self.assertFalse((self.state / "reconcile-receipts/last-verified.json").exists())
+        self.assertEqual(json.loads((self.state / "reconcile-receipts" / f"rollback-observed-{baseline}.json").read_text())["expected_commit"], baseline)
+
+    def test_reconciler_rolls_forward_from_unhealthy_previous_release(self) -> None:
+        baseline = self.commit
+        initial = self.reconcile_stale_public_commit()
+        self.assertEqual(initial.returncode, 0, initial.stdout + initial.stderr)
+        run(self.privileged(["rm", str(self.root / "deploy-complete")]))
+        web = self.seed / "apps/web/src"
+        web.mkdir(parents=True)
+        (web / "fix.ts").write_text("export const fixed = true;\n")
+        run(["git", "add", "."], cwd=self.seed)
+        run(["git", "commit", "-m", "repair degraded production"], cwd=self.seed)
+        run(["git", "push", "origin", "main"], cwd=self.seed)
+        self.commit = run(["git", "rev-parse", "HEAD"], cwd=self.seed).stdout.strip()
+        self.install_root_json(self.hold_file, {**self.hold_data, "commit": self.commit})
+        self.make_artifact()
+        result = self.reconcile_stale_public_commit()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("production_rollback_baseline=unavailable", result.stderr)
+        self.assertIn("production_reconcile=verified", result.stdout)
+        self.restore_test_ownership()
+        self.assertEqual(json.loads((self.state / "reconcile-receipts" / f"{self.commit}.json").read_text())["result"], "verified")
+        self.assertEqual(json.loads((self.state / "receipts" / f"{baseline}.json").read_text())["result"], "verified")
+
+    def test_reconciler_rolls_forward_without_historical_helper_receipt(self) -> None:
+        self.exercise_missing_rollback_evidence(missing_receipt=True)
+
+    def test_reconciler_rolls_forward_without_historical_archive(self) -> None:
+        self.exercise_missing_rollback_evidence(missing_receipt=False)
+
+    def test_reconciler_rolls_forward_after_dirty_previous_release(self) -> None:
+        self.exercise_missing_rollback_evidence(previous_dirty=True)
+
+    def test_reconciler_rolls_forward_after_nonancestor_previous_release(self) -> None:
+        self.exercise_missing_rollback_evidence(nonancestor=True)
+
+    def exercise_missing_rollback_evidence(self, *, missing_receipt: bool = False,
+                                           previous_dirty: bool = False,
+                                           nonancestor: bool = False) -> None:
+        baseline = self.commit
+        initial = self.reconcile_stale_public_commit()
+        self.assertEqual(initial.returncode, 0, initial.stdout + initial.stderr)
+        receipt_path = self.state / "receipts" / f"{baseline}.json"
+        proof = json.loads(run(self.privileged(["cat", str(receipt_path)])).stdout)
+        archive = self.state / "artifacts" / f"web-{baseline}-{proof['web_artifact_sha256']}.tar.gz"
+        reason = "missing_verified_archive_evidence"
+        if previous_dirty:
+            release = Path(run(self.privileged(["readlink", "-f",
+                str(self.state / "current-release")])).stdout.strip())
+            self.install_root_text(release / "map-style/style-germany.json", "changed\n")
+            reason = "previous_release_dirty"
+        elif nonancestor:
+            reason = "previous_release_not_ancestor"
+        else:
+            run(self.privileged(["rm", str(receipt_path if missing_receipt else archive)]))
+        run(self.privileged(["rm", str(self.root / "deploy-complete")]))
+        web = self.seed / "apps/web/src"
+        web.mkdir(parents=True)
+        (web / "next.ts").write_text("export const next = true;\n")
+        run(["git", "add", "."], cwd=self.seed)
+        run(["git", "commit", "-m", "authorized successor without historical evidence"], cwd=self.seed)
+        if nonancestor:
+            # This repository and its remote are disposable integration fixtures.
+            self.commit = run(["git", "commit-tree", "HEAD^{tree}", "-m",
+                               "independently authorized root revision"], cwd=self.seed).stdout.strip()
+            run(["git", "push", "--force", "origin", f"{self.commit}:refs/heads/main"], cwd=self.seed)
+        else:
+            run(["git", "push", "origin", "main"], cwd=self.seed)
+            self.commit = run(["git", "rev-parse", "HEAD"], cwd=self.seed).stdout.strip()
+        self.install_root_json(self.hold_file, {**self.hold_data, "commit": self.commit})
+        self.make_artifact()
+        result = self.reconcile_stale_public_commit(extra_env={"PUBLIC_COMMIT": baseline})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("reason=" + reason, result.stderr)
+        self.assertIn("production_reconcile=verified", result.stdout)
+        self.restore_test_ownership()
+
+    def test_reconciler_restores_compatible_application_without_data_recreation(self) -> None:
+        self.exercise_runtime_rollback(data_drift=False)
+
+    def test_reconciler_refuses_rollback_after_database_container_change(self) -> None:
+        self.exercise_runtime_rollback(data_drift=True)
+
+    def test_reconciler_resumes_interrupted_rollback_before_recreate(self) -> None:
+        self.exercise_runtime_rollback(data_drift=False, interruption="before")
+
+    def test_reconciler_resumes_interrupted_rollback_after_recreate(self) -> None:
+        self.exercise_runtime_rollback(data_drift=False, interruption="after")
+
+    def test_reconciler_does_not_restore_backend_change_with_same_migrations(self) -> None:
+        self.exercise_runtime_rollback(data_drift=False, backend_change=True)
+
+    def test_reconciler_does_not_restore_compose_change_with_same_migrations(self) -> None:
+        self.exercise_runtime_rollback(data_drift=False, compose_change=True)
+
+    def test_reconciler_restores_after_verified_forgejo_frontdoor_addition(self) -> None:
+        self.exercise_runtime_rollback(data_drift=False, edge_change=True)
+
+    def test_reconciler_refuses_writable_forgejo_frontdoor_addition(self) -> None:
+        self.exercise_runtime_rollback(data_drift=False, unsafe_edge_change=True)
+
+    def test_reconciler_rolls_forward_after_live_caddy_tag_drift(self) -> None:
+        self.exercise_runtime_rollback(data_drift=False, tag_drift=True)
+
+    def test_reconciler_rolls_forward_after_live_api_tag_drift(self) -> None:
+        self.exercise_runtime_rollback(data_drift=False, api_tag_drift=True)
+
+    def test_reconciler_restores_with_explicit_caddy_bind(self) -> None:
+        self.exercise_runtime_rollback(data_drift=False, explicit_bind=True)
+
+    def exercise_runtime_rollback(self, *, data_drift: bool, interruption: str = "",
+                                  backend_change: bool = False, compose_change: bool = False,
+                                  edge_change: bool = False, unsafe_edge_change: bool = False,
+                                  tag_drift: bool = False, api_tag_drift: bool = False,
+                                  explicit_bind: bool = False) -> None:
+        import hashlib
+        import sys
+
+        # Use a migration-compatible pair of real Git revisions. The Docker
+        # shim models identities and command effects, not a real daemon.
+        for rel, content in (
+            ("apps/api/migrations/001.sql", "SELECT 1;\n"),
+            ("infra/compose/compose.prod.yml", "services: {}\n"),
+            ("infra/compose/compose.vps.override.yml",
+             json.dumps({"services": {"caddy": {"volumes": []}, "api": {"environment": {}}}})),
+            ("scripts/ops/resolve_vps_public_bind.py", "print('127.0.0.1')\n"),
+        ):
+            path = self.seed / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content)
+        run(["git", "add", "."], cwd=self.seed)
+        run(["git", "commit", "-m", "compatible rollback fixture"], cwd=self.seed)
+        run(["git", "push", "origin", "main"], cwd=self.seed)
+        self.commit = run(["git", "rev-parse", "HEAD"], cwd=self.seed).stdout.strip()
+        baseline = self.commit
+        self.install_root_json(self.hold_file, {**self.hold_data, "commit": baseline})
+        self.make_artifact()
+        initial = self.reconcile_stale_public_commit()
+        self.assertEqual(initial.returncode, 0, initial.stdout + initial.stderr)
+        run(self.privileged(["rm", str(self.root / "deploy-complete")]))
+
+        apps = ["api", "ollama", "search-worker", "schaubild", "caddy"]
+        services = apps + ["db", "nats"]
+        def digest(value):
+            return hashlib.sha256(value.encode()).hexdigest()
+        api_id = digest("old-api")
+        # Model a deployment with a non-eight-character native Git tag.
+        native_version = run(["git", "-c", "core.abbrev=12", "rev-parse", "--short", baseline],
+                             cwd=self.seed).stdout.strip()
+        self.assertGreaterEqual(len(native_version), 12)
+        references = {
+            "api": "weltgewebe-api:" + native_version,
+            "search-worker": "weltgewebe-api:" + native_version,
+            "caddy": "weltgewebe-caddy",
+            "ollama": "fixture/ollama@sha256:" + "1" * 64,
+            "schaubild": "ghcr.io/heimgewebe/schauwerk-schaubild@sha256:" + "d" * 64,
+            "db": "fixture/db@sha256:" + "2" * 64,
+            "nats": "fixture/nats@sha256:" + "3" * 64,
+        }
+        if api_tag_drift:
+            references["search-worker"] = "weltgewebe-api:" + native_version[:8]
+        def config_hash(service, namespace):
+            return digest(service + ":" + baseline + ":" +
+                          (namespace if service in ("ollama", "search-worker") else ""))
+        before = {
+            service: {
+                "container": digest("old-" + service),
+                "image": "sha256:" + digest(references[service]),
+                "reference": references[service],
+                "config_hash": config_hash(service, api_id),
+            } for service in services
+        }
+        simulation = self.root / "rollback-runtime.json"
+        refs = {v["reference"]: v["image"] for v in before.values()}
+        if tag_drift:
+            refs["weltgewebe-caddy"] = "sha256:" + digest("unrelated tag")
+        simulation.write_text(json.dumps({
+            "base": baseline, "old": before, "current": before,
+            "refs": refs,
+            "calls": [], "data_drift": data_drift, "interruption": interruption,
+            "expected_bind": ["192.0.2.1", "[2001:db8::1]"] if explicit_bind else None,
+        }))
+        docker = self.bin / "docker"
+        docker.rename(self.bin / "docker-original")
+        docker.write_text("#!" + sys.executable + "\n" + textwrap.dedent(r"""
+            import hashlib, json, os, sys
+            from pathlib import Path
+            args = sys.argv[1:]
+            path = Path(os.environ["TEST_ROLLBACK_RUNTIME"])
+            state = json.loads(path.read_text())
+            def digest(value):
+                return hashlib.sha256(value.encode()).hexdigest()
+            def hashes(namespace):
+                return {s: digest(s + ":" + state["base"] + ":" +
+                    (namespace if s in ("ollama", "search-worker") else ""))
+                    for s in state["old"]}
+            def save():
+                path.write_text(json.dumps(state))
+            if args[0] == "ps":
+                service = next(x.rsplit("=", 1)[1] for x in args
+                               if x.startswith("label=com.docker.compose.service="))
+                item = state["current"][service]
+                if item is not None:
+                    print(item["container"])
+                sys.exit(0)
+            if args[:2] == ["inspect", "--format"] and args[2].startswith("{{json .Id}}"):
+                item = next(x for x in state["current"].values()
+                            if x is not None and x["container"] == args[-1])
+                print(" ".join(json.dumps(item[k]) for k in
+                              ("container", "image", "reference", "config_hash")))
+                sys.exit(0)
+            if args[:4] == ["image", "inspect", "--format", "{{.Id}}"]:
+                ref = args[-1]
+                known = set(state["refs"].values()) | {x["image"] for x in state["old"].values()}
+                image = state["refs"].get(ref, ref if ref in known else None)
+                if image is None:
+                    sys.exit(1)
+                print(image)
+                sys.exit(0)
+            if args[:2] == ["image", "tag"]:
+                state["refs"][args[3]] = state["refs"].get(args[2], args[2])
+                save()
+                sys.exit(0)
+            if args[0] == "compose" and "config" in args:
+                if "--no-env-resolution" in args:
+                    assert "--no-interpolate" in args and "--no-path-resolution" in args
+                    files = [Path(args[i+1]) for i, value in enumerate(args) if value == "-f"]
+                    assert len(files) == 2 and files[1].name == "compose.vps.override.yml"
+                    print(files[1].read_text())
+                    sys.exit(0)
+                assert os.environ["WELTGEWEBE_API_STARTUP_MIGRATIONS"] == "verify-applied"
+                expected_version = state["old"]["api"]["reference"].split(":", 1)[1]
+                assert os.environ["API_VERSION"] == expected_version
+                assert os.environ["WELTGEWEBE_BUILD"] == expected_version
+                if state["expected_bind"]:
+                    assert [os.environ["CADDY_BIND"], os.environ["CADDY_IPV6_BIND"]] == state["expected_bind"]
+                model = json.load(sys.stdin)
+                if "--hash" in args:
+                    for service, value in hashes(model["namespace"]).items():
+                        print(service, value)
+                else:
+                    ns = model["services"]["ollama"]["network_mode"].split(":", 1)[1]
+                    assert model["services"]["search-worker"]["network_mode"] == "container:" + ns
+                    print(json.dumps({"namespace": ns}))
+                sys.exit(0)
+            if args[0] == "compose" and "up" in args:
+                actual = args[args.index("up"):]
+                apps = ["api", "ollama", "search-worker", "schaubild", "caddy"]
+                assert actual == ["up", "-d", "--no-deps", "--no-build", "--pull", "never",
+                    "--force-recreate", "--wait", "--wait-timeout", "120", *apps], actual
+                assert Path.cwd().name == state["base"]
+                assert os.environ["WELTGEWEBE_API_STARTUP_MIGRATIONS"] == "verify-applied"
+                expected_version = state["old"]["api"]["reference"].split(":", 1)[1]
+                assert os.environ["API_VERSION"] == expected_version
+                assert os.environ["WELTGEWEBE_BUILD"] == expected_version
+                if state["expected_bind"]:
+                    assert [os.environ["CADDY_BIND"], os.environ["CADDY_IPV6_BIND"]] == state["expected_bind"]
+                assert all(state["refs"][state["old"][s]["reference"]] == state["old"][s]["image"] for s in apps)
+                if state["interruption"] == "before":
+                    state["interruption"] = ""
+                    save()
+                    sys.exit(42)
+                namespace = digest("restored-api")
+                for service in apps:
+                    state["current"][service] = {**state["old"][service],
+                        "container": digest("restored-" + service),
+                        "config_hash": hashes(namespace)[service]}
+                state["calls"].append(actual)
+                interrupted = state["interruption"] == "after"
+                state["interruption"] = ""
+                save()
+                sys.exit(42 if interrupted else 0)
+            original = Path(__file__).with_name("docker-original")
+            os.execvp("bash", ["bash", str(original), *args])
+        """))
+        docker.chmod(0o755)
+        wrapper = self.bin / "partial-failure"
+        wrapper.write_text("#!" + sys.executable + "\n" + textwrap.dedent(r"""
+            import hashlib, json, os, subprocess, sys
+            from pathlib import Path
+            child = subprocess.run([os.environ["TEST_DEPLOY_SCRIPT"], *sys.argv[1:]],
+                env={**os.environ, "FAIL_FULL_DEPLOY": "1"},
+                pass_fds=(int(os.environ["WELTGEWEBE_PRODUCTION_LOCK_FD"]),))
+            assert child.returncode != 0
+            commit = sys.argv[sys.argv.index("--commit") + 1]
+            receipt = json.loads((Path(os.environ["WELTGEWEBE_DEPLOY_STATE_ROOT"])
+                / "receipts" / (commit + ".json")).read_text())
+            assert receipt["result"] == "failed"
+            assert receipt["migration_completed_at"]
+            assert receipt["deploy_invocation_id"] == os.environ["WELTGEWEBE_DEPLOY_INVOCATION_ID"]
+            rc = child.returncode
+            path = Path(os.environ["TEST_ROLLBACK_RUNTIME"])
+            state = json.loads(path.read_text())
+            # Simulate partial application replacement with a missing API and
+            # the mutable Caddy tag moved to a new image. Data is unchanged
+            # except in the deliberate negative scenario.
+            for service in ("api", "search-worker", "ollama"):
+                state["current"][service] = None
+            changed_image = "sha256:" + hashlib.sha256(b"new caddy").hexdigest()
+            state["current"]["caddy"]["image"] = changed_image
+            state["refs"]["weltgewebe-caddy"] = changed_image
+            if state["data_drift"]:
+                state["current"]["db"]["container"] = hashlib.sha256(b"new database").hexdigest()
+            path.write_text(json.dumps(state))
+            sys.exit(rc)
+        """))
+        wrapper.chmod(0o755)
+        web = self.seed / "apps/web/src"
+        web.mkdir(parents=True)
+        (web / "next.ts").write_text("export const next = true;\n")
+        if backend_change:
+            source = self.seed / "apps/api/src/main.rs"
+            source.parent.mkdir(parents=True, exist_ok=True)
+            source.write_text("fn main() {}\n")
+        if compose_change or edge_change or unsafe_edge_change:
+            path = self.seed / "infra/compose/compose.vps.override.yml"
+            model = json.loads(path.read_text())
+            if compose_change:
+                model["services"]["api"]["environment"]["EXAMPLE"] = "changed"
+            else:
+                model["services"]["caddy"]["volumes"].append({
+                    "type": "bind", "source": "/var/lib/forgejo-course/frontdoor",
+                    "target": "/run/forgejo-frontdoor", "read_only": not unsafe_edge_change,
+                    "bind": {"create_host_path": True},
+                })
+            path.write_text(json.dumps(model))
+        run(["git", "add", "."], cwd=self.seed)
+        run(["git", "commit", "-m", "failing compatible successor"], cwd=self.seed)
+        run(["git", "push", "origin", "main"], cwd=self.seed)
+        self.commit = run(["git", "rev-parse", "HEAD"], cwd=self.seed).stdout.strip()
+        self.install_root_json(self.hold_file, {**self.hold_data, "commit": self.commit})
+        self.make_artifact()
+        extra = {
+            "PUBLIC_COMMIT": baseline,
+            "TEST_ROLLBACK_RUNTIME": str(simulation),
+            "TEST_DEPLOY_SCRIPT": str(self.test_deploy_script),
+            "WELTGEWEBE_DEPLOY_LOCK_FILE": str(self.root / "compose-rollback.lock"),
+        }
+        if explicit_bind:
+            extra.update(CADDY_BIND="192.0.2.1", CADDY_IPV6_BIND="[2001:db8::1]")
+        if tag_drift or api_tag_drift:
+            result = self.reconcile_stale_public_commit(extra_env=extra)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            reason = "live_api_version_drift" if api_tag_drift else "live_image_reference_drift"
+            self.assertIn("reason=" + reason, result.stderr)
+            self.assertIn("production_reconcile=verified", result.stdout)
+            runtime = json.loads(run(self.privileged(["cat", str(simulation)])).stdout)
+            self.assertEqual(runtime["calls"], [])
+            self.assertNotIn("weltgewebe-caddy:rollback", runtime["refs"])
+            self.restore_test_ownership()
+            return
+        result = self.reconcile_stale_public_commit(deploy_helper=wrapper, extra_env=extra)
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        pending = self.state / "reconcile-receipts" / f"{self.commit}.json"
+        proof = run(self.privileged(["cat", str(pending)])).stdout
+        record = json.loads(proof)
+        runtime = json.loads(run(self.privileged(["cat", str(simulation)])).stdout)
+        self.assertIn("rollback_baseline", record, result.stdout + result.stderr)
+        if backend_change or compose_change or unsafe_edge_change:
+            self.assertNotIn("runtime", record["rollback_baseline"])
+            self.assertEqual(record["result"], "deployment_failed")
+            self.assertEqual(runtime["calls"], [])
+            self.assertNotIn("weltgewebe-caddy:rollback", runtime["refs"])
+            self.restore_test_ownership()
+            return
+        self.assertEqual(record["rollback_baseline"]["runtime"], before)
+        self.assertEqual(runtime["current"]["nats"], before["nats"])
+        if interruption:
+            self.assertEqual(record["result"], "deployment_failed", result.stdout + result.stderr)
+            self.assertEqual(len(runtime["calls"]), int(interruption == "after"))
+            failed = self.commit
+            # The next scheduler cycle must recover the previous attempt,
+            # even if a newer main is now available without authorization.
+            (web / "next.ts").write_text("export const next = false;\n")
+            run(["git", "add", "."], cwd=self.seed)
+            run(["git", "commit", "-m", "newer main during recovery"], cwd=self.seed)
+            run(["git", "push", "origin", "main"], cwd=self.seed)
+            self.commit = run(["git", "rev-parse", "HEAD"], cwd=self.seed).stdout.strip()
+            grant = run(self.privileged(["cat", str(self.hold_file)])).stdout
+            retry = self.reconcile_stale_public_commit(
+                deploy_helper=self.bin / "forbidden-deploy", extra_env=extra)
+            self.assertEqual(retry.returncode, 0, retry.stdout + retry.stderr)
+            self.assertIn("production_reconcile=recovered_interrupted_rollback", retry.stdout)
+            self.assertEqual(run(self.privileged(["cat", str(self.hold_file)])).stdout, grant)
+            self.assertEqual(json.loads(grant)["commit"], failed)
+            record = json.loads(run(self.privileged(["cat", str(pending)])).stdout)
+            runtime = json.loads(run(self.privileged(["cat", str(simulation)])).stdout)
+            self.assertEqual(record["result"], "rolled_back")
+            self.assertEqual(record["rollback_baseline"]["runtime"], before)
+            self.assertEqual(runtime["current"]["db"], before["db"])
+            self.assertEqual(runtime["current"]["nats"], before["nats"])
+            self.assertEqual(len(runtime["calls"]), 1)
+            self.assert_path_absent_as_root(self.state / "reconcile-receipts" / f"{self.commit}.json")
+            self.restore_test_ownership()
+            return
+        if data_drift:
+            self.assertEqual(record["result"], "deployment_failed", result.stdout + result.stderr)
+            self.assertIn("database or message-bus container changed", result.stderr)
+            self.assertEqual(runtime["calls"], [])
+        else:
+            self.assertEqual(record["result"], "rolled_back", result.stdout + result.stderr)
+            self.assertIn("production_reconcile=rolled_back", result.stdout + result.stderr)
+            self.assertEqual(runtime["current"]["db"], before["db"])
+            self.assertEqual(len(runtime["calls"]), 1)
+            self.assertEqual(runtime["refs"]["weltgewebe-caddy"], before["caddy"]["image"])
+            self.assertEqual(Path(run(self.privileged(["readlink", "-f",
+                str(self.state / "current-release")])).stdout.strip()).name, baseline)
+            for service in apps:
+                self.assertEqual(runtime["current"][service]["image"], before[service]["image"])
+                self.assertNotEqual(runtime["current"][service]["container"], before[service]["container"])
+            retry = self.reconcile_stale_public_commit(
+                deploy_helper=self.bin / "forbidden-deploy", extra_env=extra)
+            self.assertNotEqual(retry.returncode, 0)
+            self.assertIn("exact target previously rolled back", retry.stderr)
+            self.assertEqual(run(self.privileged(["cat", str(pending)])).stdout, proof)
+        self.restore_test_ownership()
+
+    def test_reconciler_preserves_pending_predecessor_when_main_advances(self) -> None:
+        predecessor = self.commit
+        grant = {**self.hold_data, "routine_web_releases": True}
+        self.install_root_json(self.hold_file, grant)
+        failure = self.reconcile_stale_public_commit(
+            deploy_helper=self.bin / "tempfail-deploy"
+        )
+        self.assertNotEqual(failure.returncode, 0)
+        pending = self.state / "reconcile-receipts" / f"{predecessor}.json"
+
+        def read(path):
+            return run(self.privileged(["cat", str(path)])).stdout
+
+        before = read(pending)
+        self.assertEqual(json.loads(before)["result"], "deployment_failed")
+        # A newer, otherwise ordinary UI commit must not replace the grant
+        # while the original invocation still needs recovery.
+        web = self.seed / "apps/web/src"
+        web.mkdir(parents=True)
+        (web / "next.ts").write_text("export const next = true;\n")
+        run(["git", "add", "."], cwd=self.seed)
+        run(["git", "commit", "-m", "ordinary successor"], cwd=self.seed)
+        run(["git", "push", "origin", "main"], cwd=self.seed)
+        self.commit = run(["git", "rev-parse", "HEAD"], cwd=self.seed).stdout.strip()
+        retry = self.reconcile_stale_public_commit(deploy_helper=self.bin / "forbidden-deploy")
+        self.assertNotEqual(retry.returncode, 0, retry.stdout + retry.stderr)
+        self.assertIn(f"unsettled predecessor {predecessor}", retry.stderr)
+        self.assertIn("no successor admission", retry.stderr)
+        self.assertEqual(read(pending), before)
+        self.assertEqual(json.loads(read(self.hold_file)), grant)
+        self.restore_test_ownership()
+        self.assertFalse((self.hold_file.parent / "production-routine-release.json").exists())
+        self.assert_path_absent_as_root(self.state / "reconcile-receipts" / f"{self.commit}.json")
+        self.assertFalse((self.root / "weltgewebe-up.log").exists())
+
+    def test_direct_recovery_respects_pending_and_rolled_back_reconciler_attempts(self) -> None:
+        failure = self.reconcile_stale_public_commit(
+            deploy_helper=self.bin / "tempfail-deploy")
+        self.assertNotEqual(failure.returncode, 0)
+        pending = self.state / "reconcile-receipts" / f"{self.commit}.json"
+
+        def read(path):
+            return run(self.privileged(["cat", str(path)])).stdout
+
+        original = json.loads(read(pending))
+        self.assertEqual(original["result"], "deployment_failed")
+        for state in ("deploying", "deployment_failed", "rolled_back"):
+            with self.subTest(state=state):
+                self.install_root_json(pending, {**original, "result": state})
+                before = read(pending)
+                result = self.deploy(advance=False)
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn("direct recovery must first settle", result.stderr)
+                self.assertEqual(read(pending), before)
+                self.assertFalse((self.root / "weltgewebe-up.log").exists())
+                self.assert_path_absent_as_root(self.state / "receipts" / f"{self.commit}.json")
+        self.restore_test_ownership()
+
+    def test_explicit_direct_recovery_settles_original_pending_after_success(self) -> None:
+        self.exercise_direct_pending_recovery(successor=False)
+
+    def test_explicit_direct_recovery_settles_predecessor_after_success(self) -> None:
+        self.exercise_direct_pending_recovery(successor=True)
+
+    def test_explicit_direct_recovery_retries_suppressed_exact_commit(self) -> None:
+        self.exercise_direct_pending_recovery(successor=False, suppressed=True)
+
+    def exercise_direct_pending_recovery(self, *, successor: bool, suppressed: bool = False) -> None:
+        import hashlib
+
+        failure = self.reconcile_stale_public_commit(
+            deploy_helper=self.bin / "tempfail-deploy")
+        self.assertNotEqual(failure.returncode, 0)
+        pending = self.state / "reconcile-receipts" / f"{self.commit}.json"
+        before = run(self.privileged(["cat", str(pending)])).stdout
+        original = json.loads(before)
+        self.assertEqual(original["result"], "deployment_failed")
+        if suppressed:
+            original["result"] = "rolled_back"
+            self.install_root_json(pending, original)
+            before = run(self.privileged(["cat", str(pending)])).stdout
+        if successor:
+            web = self.seed / "apps/web/src"
+            web.mkdir(parents=True)
+            (web / "recover.ts").write_text("export const recovered = true;\n")
+            run(["git", "add", "."], cwd=self.seed)
+            run(["git", "commit", "-m", "approved recovery successor"], cwd=self.seed)
+            run(["git", "push", "origin", "main"], cwd=self.seed)
+            self.commit = run(["git", "rev-parse", "HEAD"], cwd=self.seed).stdout.strip()
+            self.install_root_json(self.hold_file, {**self.hold_data, "commit": self.commit})
+            self.make_artifact()
+        refused = self.deploy(advance=False)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertEqual(run(self.privileged(["cat", str(pending)])).stdout, before)
+        failed = self.deploy(advance=False, fail_full=True, recover_pending=True)
+        self.assertNotEqual(failed.returncode, 0)
+        interrupted = run(self.privileged(["cat", str(pending)])).stdout
+        intent = json.loads(interrupted)
+        self.assertEqual(intent["result"], "direct_recovery_pending")
+        self.assertEqual(intent["direct_recovery_intent"]["prior_result"], original["result"])
+        self.assertEqual(intent["deploy_invocation_id"], original["deploy_invocation_id"])
+        self.assertEqual(intent["web_artifact_sha256"], original["web_artifact_sha256"])
+        calls = run(self.privileged(["cat", str(self.root / "weltgewebe-up.log")])).stdout
+        automatic = self.reconcile_stale_public_commit(deploy_helper=self.bin / "forbidden-deploy")
+        self.assertNotEqual(automatic.returncode, 0)
+        self.assertIn("explicit direct recovery remains unresolved", automatic.stderr)
+        self.assertEqual(run(self.privileged(["cat", str(pending)])).stdout, interrupted)
+        self.assertEqual(run(self.privileged(["cat", str(self.root / "weltgewebe-up.log")])).stdout, calls)
+        recovered = self.deploy(advance=False, recover_pending=True)
+        self.assertEqual(recovered.returncode, 0, recovered.stdout + recovered.stderr)
+        self.assertIn("production_deployment=settled_pending_by_direct_recovery", recovered.stdout)
+        settled = json.loads(run(self.privileged(["cat", str(pending)])).stdout)
+        helper = json.loads(run(self.privileged(["cat", str(self.state / "receipts" / f"{self.commit}.json")])).stdout)
+        self.assertEqual(settled["result"], "settled_by_direct_recovery")
+        self.assertEqual(settled["deploy_invocation_id"], original["deploy_invocation_id"])
+        self.assertEqual(settled["web_artifact_sha256"], original["web_artifact_sha256"])
+        self.assertEqual(settled["direct_recovery"]["prior_result"], original["result"])
+        self.assertEqual(settled["direct_recovery"]["commit"], self.commit)
+        self.assertEqual(settled["direct_recovery"]["web_artifact_sha256"], self.artifact_sha)
+        self.assertEqual(settled["direct_recovery"]["helper_payload_sha256"],
+            hashlib.sha256(json.dumps(helper, sort_keys=True, separators=(",", ":")).encode()).hexdigest())
+        self.restore_test_ownership()
+
+    def test_explicit_direct_recovery_requires_pending_invocation(self) -> None:
+        result = self.deploy(advance=False, recover_pending=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("explicit recovery requires exactly one pending invocation", result.stderr)
+        self.assert_path_absent_as_root(self.root / "weltgewebe-up.log")
+        self.restore_test_ownership()
+
     def test_reconciler_rejects_unbound_tempfail_without_supersession(self) -> None:
         result = self.reconcile_stale_public_commit(
             deploy_helper=self.bin / "tempfail-deploy"
         )
+        # Exercise the actual second scheduler invocation. The ordinary
+        # helper must never be reached and the failure receipt must survive.
+        receipt_path = self.state / "reconcile-receipts" / f"{self.commit}.json"
+        before = run(self.privileged(["cat", str(receipt_path)])).stdout
+        retry = self.reconcile_stale_public_commit()
+        after = run(self.privileged(["cat", str(receipt_path)])).stdout
         self.restore_test_ownership()
+        self.assertNotEqual(retry.returncode, 0)
+        self.assertIn("previous deployment is not settled", retry.stderr)
+        self.assertEqual(before, after)
+        self.assertFalse((self.root / "weltgewebe-up.log").exists())
         self.assertNotEqual(result.returncode, 0)
         self.assertIn(
             "unexplained temporary failure under inherited production lock",
@@ -1702,7 +2535,9 @@ class DeployExactCommitIntegrationTests(unittest.TestCase):
         receipt = json.loads(
             (self.state / "reconcile-receipts" / f"{self.commit}.json").read_text()
         )
-        self.assertEqual(receipt["result"], "failed")
+        self.assertEqual(receipt["result"], "deployment_failed")
+        self.assertRegex(receipt["deploy_invocation_id"], r"^[0-9a-f]{64}$")
+        self.assertRegex(receipt["web_artifact_sha256"], r"^[0-9a-f]{64}$")
         self.assertFalse((self.state / "receipts" / f"{self.commit}.json").exists())
 
     def test_deploy_helper_rejects_each_invalid_inherited_handoff_branch(self) -> None:
@@ -1781,6 +2616,7 @@ class DeployExactCommitIntegrationTests(unittest.TestCase):
         )
         for exit_code, result_value in cases:
             with self.subTest(exit_code=exit_code, result=result_value):
+                self.remove_deploy_test_receipts()
                 result = self.reconcile_stale_public_commit(
                     deploy_helper=self.bin / "terminal-receipt-deploy",
                     extra_env={
@@ -1876,20 +2712,29 @@ class DeployExactCommitIntegrationTests(unittest.TestCase):
             deploy_helper=self.bin / "lock-contention-deploy",
             extra_env={"TEST_DEPLOY_SCRIPT": str(self.test_deploy_script)},
         )
-        self.restore_test_ownership()
         self.assertNotEqual(result.returncode, 0)
         self.assertIn(
             "production lock contention during inherited handoff",
             result.stderr,
         )
-        receipt = json.loads(
-            (self.state / "receipts" / "last-contention.json").read_text()
-        )
+        receipt = json.loads(run(self.privileged(
+            ["cat", str(self.state / "receipts" / "last-contention.json")])).stdout)
         self.assertEqual(receipt["schema_version"], 2)
         self.assertEqual(receipt["requested_commit"], self.commit)
         self.assertRegex(receipt["deploy_invocation_id"], r"^[0-9a-f]{64}$")
+        reconcile = json.loads(run(self.privileged(
+            ["cat", str(self.state / "reconcile-receipts" / f"{self.commit}.json")])).stdout)
+        self.assertEqual(reconcile["result"], "failed_before_effects")
+        self.assertEqual(reconcile["deploy_invocation_id"], receipt["deploy_invocation_id"])
+        self.assertFalse((self.root / "weltgewebe-up.log").exists())
+        retry = self.reconcile_stale_public_commit()
+        self.assertEqual(retry.returncode, 0, retry.stdout + retry.stderr)
+        self.assertIn("production_reconcile=verified", retry.stdout)
+        self.restore_test_ownership()
 
     def remove_deploy_test_receipts(self) -> None:
+        # Independent negative scenarios share a temporary fixture. Reset
+        # only their synthetic receipts, never a production retry marker.
         receipt_root = self.state / "receipts"
         run(
             self.privileged(
@@ -1900,6 +2745,7 @@ class DeployExactCommitIntegrationTests(unittest.TestCase):
                     str(receipt_root / f"{self.commit}.json.alias"),
                     str(receipt_root / "last-contention.json"),
                     str(receipt_root / "last-contention.json.alias"),
+                    str(self.state / "reconcile-receipts" / f"{self.commit}.json"),
                 ]
             )
         )
