@@ -93,6 +93,56 @@ sudo usermod -aG docker $USER
 # (Neu einloggen, damit Gruppenrechte greifen)
 ```
 
+### Forgejo-Kursplattform: dedizierte Frontdoor
+
+Die neue Route für `forgejo.commonthing.net` ist Teil der versionierten
+Caddy-Konfiguration; Forgejo selbst wird separat nach dem Forgejo-Runbook
+im Infra-Repository (heimgewebe/infra, PR #191) bereitgestellt. Sie ist keine Aussage über
+eine bereits aktive Kursplattform.
+
+Vor Merge und Aktivierung der Commonthing-Änderung muss die zuständige
+Forgejo-Bereitstellung auf commonserver das dedizierte Verzeichnis
+`/var/lib/forgejo-course/frontdoor` (0750, UID/GID 1000:1000)
+angelegt und dessen Typ, Eigentümer und Modus bestätigt haben. Der
+übergeordnete Pfad muss durch den Hostoperator kontrolliert sein;
+keine fremden oder unerwarteten Pfade übernehmen.
+
+Ein späterer unabhängiger Commonthing-Wiederanlauf darf nicht von
+Forgejo abhängen. Der dedizierte Read-only-Bind-Mount erlaubt deshalb
+Docker Compose, ein fehlendes Verzeichnis leer zu erzeugen. Das dabei
+entstehende root-eigene leere Verzeichnis (0755 im getesteten Docker)
+ist nur ein Platzhalter, keine Forgejo-Bereitstellung. Vor der erstmaligen
+Übernahme dieses Platzhalters verifiziert der Hostoperator den Pfad als
+dediziertes, leeres Verzeichnis ohne Symlink oder fremde Inhalte,
+stellt die Sollrechte 0750 und UID/GID 1000:1000 her und prüft sie
+erneut. Niemals unbekannte Verzeichnisse rekursiv umberechtigen.
+Keine manuelle Änderung des laufenden Caddy.
+
+Forgejo läuft ohne Docker-Netzwerk und erzeugt darin `http.sock`
+(Unix-Socket, 0660, UID/GID 1000:1000). An Caddy wird ausschließlich
+dieses Frontdoor-Verzeichnis read-only nach
+`/run/forgejo-frontdoor` eingebunden, niemals das Datenverzeichnis.
+Caddy bleibt ausschließlich im bestehenden ingress-Netzwerk.
+Vor dem regulären Deployment die lokale Forgejo-Healthprobe über den
+Socket sowie die Zugriffsrechte aus Sicht des tatsächlichen
+Caddy-Prozesses prüfen. Ein fehlender oder nicht erreichbarer Socket
+muss auf der Forgejo-Route mit HTTP 503 beantwortet werden, nicht
+durch Weiterleitung an eine andere Anwendung.
+
+Nach der regulären, freigegebenen Aktivierung: öffentliche TLS-Validierung,
+synthetischer Login und HTTPS-Git clone/push/pull, anonyme und
+projektübergreifende Zugriffsverweigerung prüfen. Zusätzlich die
+bestehenden Commonthing-, API- und Manabrew-Routen erneut prüfen.
+Keine echten Teilnehmerdaten vor gesonderter fachlicher und
+datenschutzrechtlicher Freigabe. DNS- und Zertifikatsstatus getrennt
+von der lokalen Socket-Health prüfen.
+
+Bei Fehlern den regulären versionierten Commonthing-Rollback auf den
+vorherigen verifizierten Release verwenden. Forgejo-Daten und
+Sicherungen bleiben unabhängig erhalten. Das Frontdoor-Verzeichnis
+erst entfernen, wenn kein aktiver oder für den Rückfall benötigter
+Caddy-Release es mehr referenziert.
+
 ## 3. Deployment
 
 ### A. Repository klonen oder Dateien kopieren
