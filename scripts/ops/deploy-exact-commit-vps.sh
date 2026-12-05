@@ -829,7 +829,11 @@ edge_header="$(awk -F':' 'tolower($1)=="x-weltgewebe-build" {gsub(/^[ \t]+|[ \t\
 if [[ -L "$STATE_ROOT/current-release" ]]; then
   previous_release="$(readlink -f "$STATE_ROOT/current-release")"
   case "$previous_release" in
-    "$release_root_real"/*) ln -sfn "$previous_release" "$STATE_ROOT/previous-release" ;;
+    "$release_root_real"/*)
+      if [[ "$previous_release" != "$release_real" ]]; then
+        ln -sfn "$previous_release" "$STATE_ROOT/previous-release"
+      fi
+      ;;
     *) fail "current release marker escapes release root" ;;
   esac
 fi

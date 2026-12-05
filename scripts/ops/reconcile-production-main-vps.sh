@@ -929,13 +929,17 @@ commit = sys.argv[3]
 verification_mode = sys.argv[4]
 
 
-try:
-    verification = read_secure_json(verification_path)
-except (OSError, SecureMetadataError, SecurePayloadError) as exc:
-    raise SystemExit(f"public verification receipt evidence is unsafe: {exc}") from exc
+verification = None
+if verification_mode != "reuse-verified-archive":
+    try:
+        verification = read_secure_json(verification_path)
+    except (OSError, SecureMetadataError, SecurePayloadError) as exc:
+        raise SystemExit(f"public verification receipt evidence is unsafe: {exc}") from exc
 try:
     existing = read_secure_json(deployment_path, missing_ok=True)
 except SecurePayloadError:
+    if verification_mode == "reuse-verified-archive":
+        raise SystemExit("existing deployment receipt is malformed; archive identity unavailable")
     existing = None
 except (OSError, SecureMetadataError) as exc:
     raise SystemExit(f"deployment receipt evidence is unsafe: {exc}") from exc
@@ -1257,18 +1261,18 @@ def migrate_schema4_verified_receipt(payload: object) -> dict[str, object] | Non
     return migrated
 
 
-artifact_tree = validate_limited_public_verification(verification)
-assert isinstance(verification, dict)
-frontend = verification["frontend"]
-api = verification["api"]
-assert isinstance(frontend, dict)
-assert isinstance(api, dict)
-
-if verification_mode == "rollback-baseline":
-    # The existing helper's actual terminal proof is mandatory. A fresh
-    # public version declaration by itself cannot establish rollback bytes.
+if verification_mode in {"rollback-baseline", "reuse-verified-archive"}:
+    if verification_mode == "rollback-baseline":
+        validate_limited_public_verification(verification)
+    if verification_mode == "reuse-verified-archive":
+        # No verified historical deployment means there are no proven
+        # bytes to reuse. Never treat observed version labels as proof.
+        if existing is None or existing.get("result") != "verified":
+            raise SystemExit(0)
+        if not is_current_verified_receipt(existing):
+            existing = migrate_schema4_verified_receipt(existing)
     if not is_current_verified_receipt(existing) or existing["result"] != "verified":
-        raise SystemExit("rollback baseline lacks verified deployment receipt")
+        raise SystemExit("retained archive lacks verified deployment receipt")
     import hashlib
     digest = existing["web_artifact_sha256"]
     root = Path(sys.argv[5])
@@ -1296,6 +1300,13 @@ if verification_mode == "rollback-baseline":
     print(json.dumps({"commit": commit, "web_artifact_sha256": digest,
                       "archive": archive.name}, sort_keys=True))
     raise SystemExit(0)
+
+artifact_tree = validate_limited_public_verification(verification)
+assert isinstance(verification, dict)
+frontend = verification["frontend"]
+api = verification["api"]
+assert isinstance(frontend, dict)
+assert isinstance(api, dict)
 
 if is_current_verified_receipt(existing) and existing.get("result") == "verified":
     raise SystemExit(0)
@@ -1340,7 +1351,7 @@ payload = {
 }
 write_secure_json(deployment_path, payload)
 PY
-  [[ "$verification_mode" == "rollback-baseline" ]] && return 0
+  [[ "$verification_mode" == "rollback-baseline" || "$verification_mode" == "reuse-verified-archive" ]] && return 0
 
   ln -sfn "receipts/$target_commit.json" "$STATE_ROOT/current.json"
 
@@ -2685,6 +2696,28 @@ python3 -I "$AUTHORIZER" --commit "$target_commit" \
   fail "production HOLD was withdrawn before build-cache or release mutation"
 rollback_baseline="$(capture_verified_rollback_baseline)" ||
   fail "previous live release cannot establish an exact rollback baseline"
+# A verified historical deployment already has an exact archive. Reuse it
+# rather than generating different bytes for the same source revision.
+retained_archive="$(repair_observed_deployment_state /dev/null reuse-verified-archive)" ||
+  fail "verified web artifact cannot be reused"
+if [[ -n "$retained_archive" ]]; then
+  read -r artifact_sha archive_name <<< "$(run_ops_python "$retained_archive" << 'PY_REUSE_ARCHIVE'
+import json
+import sys
+record = json.loads(sys.argv[1])
+print(record["web_artifact_sha256"], record["archive"])
+PY_REUSE_ARCHIVE
+)"
+  [[ "$artifact_sha" =~ ^[0-9a-f]{64}$ ]] || fail "retained archive hash is invalid"
+  artifact="$ARTIFACT_ROOT/$archive_name"
+  # Normalize a legacy archive name to the existing content-addressed
+  # publisher, preserving the original bytes and legacy file.
+  temporary_artifact="$ARTIFACT_ROOT/.web-$target_commit.$$.tmp"
+  install -m 0600 "$artifact" "$temporary_artifact"
+  [[ "$(sha256sum "$temporary_artifact" | awk '{print $1}')" == "$artifact_sha" ]] ||
+    fail "retained archive changed during staging"
+  echo "production_reconcile=reuse_verified_artifact commit=$target_commit artifact_sha256=$artifact_sha"
+else
 ensure_production_build_disk_headroom "$target_commit"
 
 build_uid="$(id -u "$BUILD_USER")"
@@ -2735,6 +2768,7 @@ temporary_artifact="$ARTIFACT_ROOT/.web-$target_commit.$$.tmp"
 ) > "$temporary_artifact"
 rm -f -- "$source_archive"
 source_archive=""
+fi
 
 [[ -s "$temporary_artifact" && ! -L "$temporary_artifact" ]] || fail "frontend build stream is missing or unsafe"
 "$ARCHIVE_VALIDATOR" "$temporary_artifact"

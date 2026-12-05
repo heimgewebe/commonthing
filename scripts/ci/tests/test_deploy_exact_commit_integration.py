@@ -1522,6 +1522,62 @@ class DeployExactCommitIntegrationTests(unittest.TestCase):
         self.assertIn("production_reconcile=verified", result.stdout)
         self.assertNotIn("production_reconcile=noop", result.stdout)
 
+    def test_same_commit_repair_reuses_verified_archive(self) -> None:
+        self.exercise_verified_archive_repair(corrupt=False)
+
+    def test_same_commit_repair_refuses_corrupt_verified_archive(self) -> None:
+        self.exercise_verified_archive_repair(corrupt=True)
+
+    def exercise_verified_archive_repair(self, *, corrupt: bool) -> None:
+        initial = self.reconcile_stale_public_commit()
+        self.assertEqual(initial.returncode, 0, initial.stdout + initial.stderr)
+        receipt_path = self.state / "receipts" / f"{self.commit}.json"
+
+        def read(path):
+            return run(self.privileged(["cat", str(path)])).stdout
+
+        before = read(receipt_path)
+        current_dir = Path(run(self.privileged(["readlink", "-f",
+            str(self.state / "current-release")])).stdout.strip())
+        previous_dir = current_dir.parent / ("f" * 40)
+        run(self.privileged(["mkdir", "-p", str(previous_dir)]))
+        marker = self.state / "previous-release"
+        run(self.privileged(["ln", "-sfn", str(previous_dir), str(marker)]))
+        digest = json.loads(before)["web_artifact_sha256"]
+        archive = self.state / "artifacts" / f"web-{self.commit}-{digest}.tar.gz"
+        legacy = self.state / "artifacts" / f"web-{self.commit}.tar.gz"
+        run(self.privileged(["mv", str(archive), str(legacy)]))
+        if corrupt:
+            self.install_root_text(legacy, "corrupt")
+        calls = read(self.root / "weltgewebe-up.log")
+        run(self.privileged(["rm", str(self.root / "deploy-complete")]))
+        # Disable the build adapter: only the verified historical archive
+        # can satisfy this repair.
+        docker = self.bin / "docker"
+        source = docker.read_text()
+        endpoint = 'cat "$TEST_WEB_ARTIFACT"'
+        self.assertEqual(source.count(endpoint), 1)
+        docker.write_text(source.replace(endpoint, 'exit 91', 1))
+        result = self.reconcile_stale_public_commit(
+            extra_env={"PUBLIC_COMMIT": self.commit,
+                       "TEST_PUBLIC_SCHAUWERK_MANIFEST_BROKEN": "1"})
+        if corrupt:
+            self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("verified web artifact cannot be reused", result.stderr)
+            self.assertEqual(read(receipt_path), before)
+            self.assertEqual(read(self.root / "weltgewebe-up.log"), calls)
+            self.assertFalse(archive.exists())
+        else:
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("production_reconcile=reuse_verified_artifact", result.stdout)
+            self.assertEqual(json.loads(read(receipt_path))["web_artifact_sha256"], digest)
+            self.assertIn("production_reconcile=verified", result.stdout)
+            self.restore_test_ownership()
+            self.assertEqual(archive.read_bytes(), legacy.read_bytes())
+        self.assertEqual(run(self.privileged(["readlink", str(marker)])).stdout.strip(),
+                         str(previous_dir))
+        self.restore_test_ownership()
+
     def test_reconciler_keeps_same_commit_germany_public_bundle_as_noop(self) -> None:
         result = self.reconcile_existing_public_commit(
             extra_env={"PUBLIC_COMMIT": self.commit}
