@@ -1,8 +1,8 @@
 {
   "schema_version": "weltgewebe-schauwerk-runtime-lock.v1",
   "source_repository": "heimgewebe/schauwerk",
-  "source_commit": "dd69f30d3a10eb91807fa37b4b603682e1caf70c",
+  "source_commit": "24e057714de965367e6ac13a3c78c886714aa291",
   "image_repository": "ghcr.io/heimgewebe/schauwerk-schaubild",
-  "image_digest": "sha256:e44546d9f88d03b34104a0ddf81d079f552f69518448d12a36242fd6d758d6d3",
+  "image_digest": "sha256:855dbad20854daa33d5a732e11bd794bce5066f64ed2fb9d141fa73059287674",
   "public_base_path": "/schaubild"
 }
