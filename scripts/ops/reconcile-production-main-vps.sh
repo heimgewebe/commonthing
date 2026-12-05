@@ -1300,11 +1300,12 @@ if verification_mode in {"rollback-baseline", "reuse-verified-archive"}:
     archive = root / f"web-{commit}-{digest}.tar.gz"
     if not archive.exists() and not archive.is_symlink():
         archive = root / f"web-{commit}.tar.gz"
-    if verification_mode == "rollback-baseline":
-        try:
-            archive.lstat()
-        except FileNotFoundError:
-            raise SystemExit(0)
+    try:
+        archive.lstat()
+    except FileNotFoundError:
+        # Either capture no rollback promise or rebuild the authorized
+        # exact target. Existing unsafe or corrupt bytes remain fatal.
+        raise SystemExit(0)
     def identity(metadata):
         return (metadata.st_dev, metadata.st_ino, metadata.st_size,
                 metadata.st_mode, metadata.st_uid, metadata.st_nlink,
@@ -1439,9 +1440,31 @@ capture_verified_rollback_baseline() {
   mode="$(stat --format=%a "$release")" || return 1
   (((8#$mode & 022) == 0)) || return 1
   [[ "$(git -C "$release" rev-parse HEAD)" == "$base" ]] || return 1
-  git -C "$release" diff --quiet --no-ext-diff --ignore-submodules -- || return 1
-  git -C "$release" diff --cached --quiet --no-ext-diff --ignore-submodules -- || return 1
-  git -C "$SOURCE_CHECKOUT" merge-base --is-ancestor "$base" "$target_commit" || return 1
+  local rc
+  if git -C "$release" diff --quiet --no-ext-diff --ignore-submodules --; then
+    :
+  else
+    rc=$?
+    ((rc == 1)) || return 1
+    echo "production_rollback_baseline=unavailable reason=previous_release_dirty" >&2
+    return 0
+  fi
+  if git -C "$release" diff --cached --quiet --no-ext-diff --ignore-submodules --; then
+    :
+  else
+    rc=$?
+    ((rc == 1)) || return 1
+    echo "production_rollback_baseline=unavailable reason=previous_release_dirty" >&2
+    return 0
+  fi
+  if git -C "$SOURCE_CHECKOUT" merge-base --is-ancestor "$base" "$target_commit"; then
+    :
+  else
+    rc=$?
+    ((rc == 1)) || return 1
+    echo "production_rollback_baseline=unavailable reason=previous_release_not_ancestor" >&2
+    return 0
+  fi
   style_sha="$(git -C "$SOURCE_CHECKOUT" show "$base:map-style/style-germany.json" | sha256sum | awk '{print $1}')" || return 1
   dark_sha="$(git -C "$SOURCE_CHECKOUT" show "$base:map-style/style-germany-dark.json" | sha256sum | awk '{print $1}')" || return 1
   runtime_identity="$(
@@ -1744,14 +1767,18 @@ try:
             print(json.dumps(base, sort_keys=True))
             raise SystemExit(0)
         for service in services:
-            require(docker("image", "inspect", "--format", "{{.Id}}",
-                           current[service]["reference"]) == current[service]["image"],
-                    "live rollback image reference differs")
+            if docker("image", "inspect", "--format", "{{.Id}}",
+                      current[service]["reference"]) != current[service]["image"]:
+                print("production_rollback_baseline=web_only reason=live_image_reference_drift", file=sys.stderr)
+                print(json.dumps(base, sort_keys=True))
+                raise SystemExit(0)
         # Retain the mutable local Caddy image even after the next build
         # reuses its default tag. This one native tag is replaced by the
         # following distinct release, not an accumulating archive of images.
-        require(current["caddy"]["reference"] in {"weltgewebe-caddy", "weltgewebe-caddy:latest"},
-                "unexpected Caddy image reference")
+        if current["caddy"]["reference"] not in {"weltgewebe-caddy", "weltgewebe-caddy:latest"}:
+            print("production_rollback_baseline=web_only reason=unexpected_caddy_reference", file=sys.stderr)
+            print(json.dumps(base, sort_keys=True))
+            raise SystemExit(0)
         docker("image", "tag", current["caddy"]["image"], "weltgewebe-caddy:rollback")
         base["runtime"] = current
         print(json.dumps(base, sort_keys=True))

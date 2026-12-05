@@ -269,8 +269,13 @@ Aktivierung bleibt v1 unverändert wirksam.
   Prüfung des alten Releases entzieht die automatische Rückfallzusage, sperrt
   aber keinen ansonsten autorisierten korrigierenden Nachfolger. Auch
   fehlende historische Helper-Receipts oder nicht mehr vorhandene Archive
-  entziehen lediglich die Rückfallzusage. Unsichere Quellen, fehlerhafte
-  Receipt-Identitäten oder vorhandene beschädigte Archive bleiben Fehler.
+  entziehen lediglich die Rückfallzusage; bei Reparatur derselben Version
+  ohne erhaltenes Archiv wird der exakt autorisierte Quellstand neu gebaut.
+  Ein veränderter vorheriger Worktree, fehlende Vorfahrenbeziehung oder
+  abweichende laufende Image-Referenz liefert keine automatische Runtime-
+  Rückfallzusage. Unsichere Quellen, fehlerhafte Receipt-Identitäten oder
+  vorhandene beschädigte Archive bleiben Fehler. Ein belegter Konflikt
+  am bestehenden Compose-Lock bleibt ein temporäres Hindernis.
   Die vollständige versionsübergreifende Backend-Prüfung bleibt ausstehend.
 
   Bleibt ein früherer Deploy-Aufruf ohne automatisch auflösbaren Rückfall
