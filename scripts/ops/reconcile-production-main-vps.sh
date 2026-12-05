@@ -557,7 +557,7 @@ write_state() {
   local detail="${3:-}"
   [[ -n "$target_commit" ]] || return 0
   local receipt="$RECEIPT_ROOT/$target_commit.json"
-  run_ops_python "$receipt" "$target_commit" "$result" "$artifact_sha" "$observed_main" "$detail" "${deploy_invocation_id:-}" "${rollback_baseline:-}" << 'PY'
+  run_ops_python "$receipt" "$target_commit" "$result" "$artifact_sha" "$observed_main" "$detail" "${deploy_invocation_id:-}" "${rollback_baseline:-}" << 'PY' || return 1
 import json
 import os
 import secrets
@@ -740,7 +740,8 @@ PY_OTHER_UNSETTLED
 }
 
 pending_runtime_rollback() {
-  run_ops_python "$RECEIPT_ROOT" << 'PY_PENDING_RUNTIME_ROLLBACK'
+  local pending commit runtime record settled
+  pending="$(run_ops_python "$RECEIPT_ROOT" << 'PY_PENDING_RUNTIME_ROLLBACK'
 import json
 import os
 import re
@@ -777,9 +778,19 @@ if pending:
     baseline = record.get("rollback_baseline")
     if baseline is not None and not isinstance(baseline, dict):
         raise SystemExit("unsettled rollback baseline is invalid")
-    if isinstance(baseline, dict) and "runtime" in baseline:
-        print(json.dumps(record, sort_keys=True, separators=(",", ":")))
+    print(record["target_commit"], int(isinstance(baseline, dict) and "runtime" in baseline),
+          json.dumps(record, sort_keys=True, separators=(",", ":")), sep="\t")
 PY_PENDING_RUNTIME_ROLLBACK
+)" || return 1
+  [[ -n "$pending" ]] || return 0
+  IFS=$'\t' read -r commit runtime record <<< "$pending"
+  if [[ "$runtime" == 1 ]]; then
+    printf '%s\n' "$record"
+  elif settled="$(require_settled_target "$commit" settle 2>/dev/null)" &&
+    [[ -n "$settled" ]]; then
+    # Successful helper evidence can settle even without a rollback baseline.
+    printf '%s\n' "$record"
+  fi
 }
 
 read_deploy_terminal_result() {
@@ -1849,7 +1860,14 @@ PY_SELECTED_GERMANY_RANGE
 # Called only after the pending failure was durably recorded.
 attempt_application_rollback() {
   local base style_sha dark_sha runtime_identity image source proof
-  [[ -n "$rollback_baseline" ]] || return 0
+  # Preserve a healthy target for read-only settlement.
+  if [[ -n "$(require_settled_target "$target_commit" settle 2>/dev/null)" ]] &&
+    "$LIVE_VERIFIER" --expected-commit "$target_commit" --frontend-url "$FRONTEND_URL"       --api-url "$API_URL" --output "$RECEIPT_ROOT/rollback-check-$target_commit.json" &&
+    verify_public_germany_basemap_delivery "$target_commit" "$expected_germany_style_sha"       "$expected_germany_dark_style_sha" "$expected_germany_artifact_size" "$expected_germany_range_sha" &&
+    verify_public_schauwerk_runtime "$expected_schauwerk_image_ref" "$expected_schauwerk_source_commit"; then
+    return 0
+  fi
+  [[ -n "$rollback_baseline" ]] || return 1
   base="$(run_ops_python "$rollback_baseline" << 'PY_ROLLBACK_BASE'
 import json
 import sys
@@ -1858,15 +1876,8 @@ if "runtime" in record:
     print(record["commit"])
 PY_ROLLBACK_BASE
 )" || return 1
-  [[ -n "$base" ]] || return 0
+  [[ -n "$base" ]] || return 1
   [[ "$base" =~ ^[0-9a-f]{40}$ && "$base" != "$target_commit" ]] || return 1
-  # Preserve a healthy target for read-only settlement.
-  if [[ -n "$(require_settled_target "$target_commit" settle 2>/dev/null)" ]] &&
-    "$LIVE_VERIFIER" --expected-commit "$target_commit" --frontend-url "$FRONTEND_URL"       --api-url "$API_URL" --output "$RECEIPT_ROOT/rollback-check-$target_commit.json" &&
-    verify_public_germany_basemap_delivery "$target_commit" "$expected_germany_style_sha"       "$expected_germany_dark_style_sha" "$expected_germany_artifact_size" "$expected_germany_range_sha" &&
-    verify_public_schauwerk_runtime "$expected_schauwerk_image_ref" "$expected_schauwerk_source_commit"; then
-    return 0
-  fi
   python3 -I "$AUTHORIZER" --commit "$target_commit"     --image-digest "${expected_schauwerk_image_ref##*@}" || return 1
   rollback_compose_runtime restore "$rollback_baseline" || return 1
   style_sha="$(git -C "$SOURCE_CHECKOUT" show "$base:map-style/style-germany.json" | sha256sum | awk '{print $1}')" || return 1
@@ -1904,7 +1915,7 @@ record = json.loads(sys.argv[1])
 print(record["target_commit"])
 print(record["web_artifact_sha256"])
 print(record["deploy_invocation_id"])
-print(json.dumps(record["rollback_baseline"], separators=(",", ":"), sort_keys=True))
+print(json.dumps(record["rollback_baseline"], separators=(",", ":"), sort_keys=True) if record.get("rollback_baseline") else "")
 PY_RESUME_ROLLBACK
 )" || return 1
   {

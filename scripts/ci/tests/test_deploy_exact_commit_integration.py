@@ -1775,6 +1775,53 @@ class DeployExactCommitIntegrationTests(unittest.TestCase):
         self.assertEqual(len(deploy_calls), 2)
         self.assertTrue((self.root / "deploy-complete").exists())
 
+    def test_reconciler_settles_successful_helper_after_main_advance_without_baseline(self) -> None:
+        wrapper = self.bin / "interrupted-after-success"
+        wrapper.write_text(
+            '#!/usr/bin/env bash\nset -euo pipefail\n'
+            '"$TEST_DEPLOY_SCRIPT" "$@"\nexit 42\n', encoding="utf-8"
+        )
+        wrapper.chmod(0o755)
+        result = self.reconcile_stale_public_commit(
+            deploy_helper=wrapper, extra_env={"TEST_DEPLOY_SCRIPT": str(self.test_deploy_script)})
+        self.assertNotEqual(result.returncode, 0)
+        failed = self.commit
+        pending = self.state / "reconcile-receipts" / f"{failed}.json"
+
+        def read(path):
+            return run(self.privileged(["cat", str(path)])).stdout
+
+        original = json.loads(read(pending))
+        self.assertEqual(original["result"], "deployment_failed")
+        self.assertNotIn("rollback_baseline", original)
+        helper_path = self.state / "receipts" / f"{failed}.json"
+        helper = read(helper_path)
+        self.assertEqual(json.loads(helper)["result"], "verified")
+        self.assertEqual(json.loads(helper)["deploy_invocation_id"], original["deploy_invocation_id"])
+        calls = read(self.root / "weltgewebe-up.log")
+        grant = read(self.hold_file)
+        web = self.seed / "apps/web/src"
+        web.mkdir(parents=True)
+        (web / "next.ts").write_text("export const next = true;\n")
+        run(["git", "add", "."], cwd=self.seed)
+        run(["git", "commit", "-m", "successor after interrupted helper"], cwd=self.seed)
+        run(["git", "push", "origin", "main"], cwd=self.seed)
+        self.commit = run(["git", "rev-parse", "HEAD"], cwd=self.seed).stdout.strip()
+        retry = self.reconcile_stale_public_commit(
+            deploy_helper=self.bin / "forbidden-deploy",
+            extra_env={"PUBLIC_COMMIT": failed, "TEST_COMMIT": failed})
+        self.assertEqual(retry.returncode, 0, retry.stdout + retry.stderr)
+        self.assertIn("production_reconcile=settled_verified", retry.stdout)
+        settled = json.loads(read(pending))
+        self.assertEqual(settled["result"], "superseded_after_verify")
+        self.assertEqual(settled["observed_main"], self.commit)
+        self.assertEqual(settled["web_artifact_sha256"], original["web_artifact_sha256"])
+        self.assertEqual(read(helper_path), helper)
+        self.assertEqual(read(self.hold_file), grant)
+        self.assertEqual(read(self.root / "weltgewebe-up.log"), calls)
+        self.assertFalse((self.state / "reconcile-receipts" / f"{self.commit}.json").exists())
+        self.restore_test_ownership()
+
     def test_reconciler_settles_successful_interrupted_helper_without_redeploy(self) -> None:
         wrapper = self.bin / "interrupted-after-success"
         wrapper.write_text(
