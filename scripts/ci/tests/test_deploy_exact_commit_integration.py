@@ -1975,6 +1975,36 @@ class DeployExactCommitIntegrationTests(unittest.TestCase):
         self.assertEqual(json.loads((self.state / "reconcile-receipts" / f"{self.commit}.json").read_text())["result"], "verified")
         self.assertEqual(json.loads((self.state / "receipts" / f"{baseline}.json").read_text())["result"], "verified")
 
+    def test_reconciler_rolls_forward_without_historical_helper_receipt(self) -> None:
+        self.exercise_missing_rollback_evidence(missing_receipt=True)
+
+    def test_reconciler_rolls_forward_without_historical_archive(self) -> None:
+        self.exercise_missing_rollback_evidence(missing_receipt=False)
+
+    def exercise_missing_rollback_evidence(self, *, missing_receipt: bool) -> None:
+        baseline = self.commit
+        initial = self.reconcile_stale_public_commit()
+        self.assertEqual(initial.returncode, 0, initial.stdout + initial.stderr)
+        receipt_path = self.state / "receipts" / f"{baseline}.json"
+        proof = json.loads(run(self.privileged(["cat", str(receipt_path)])).stdout)
+        archive = self.state / "artifacts" / f"web-{baseline}-{proof['web_artifact_sha256']}.tar.gz"
+        run(self.privileged(["rm", str(receipt_path if missing_receipt else archive)]))
+        run(self.privileged(["rm", str(self.root / "deploy-complete")]))
+        web = self.seed / "apps/web/src"
+        web.mkdir(parents=True)
+        (web / "next.ts").write_text("export const next = true;\n")
+        run(["git", "add", "."], cwd=self.seed)
+        run(["git", "commit", "-m", "authorized successor without historical evidence"], cwd=self.seed)
+        run(["git", "push", "origin", "main"], cwd=self.seed)
+        self.commit = run(["git", "rev-parse", "HEAD"], cwd=self.seed).stdout.strip()
+        self.install_root_json(self.hold_file, {**self.hold_data, "commit": self.commit})
+        self.make_artifact()
+        result = self.reconcile_stale_public_commit(extra_env={"PUBLIC_COMMIT": baseline})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("reason=missing_verified_archive_evidence", result.stderr)
+        self.assertIn("production_reconcile=verified", result.stdout)
+        self.restore_test_ownership()
+
     def test_reconciler_restores_compatible_application_without_data_recreation(self) -> None:
         self.exercise_runtime_rollback(data_drift=False)
 
@@ -2327,7 +2357,10 @@ class DeployExactCommitIntegrationTests(unittest.TestCase):
     def test_explicit_direct_recovery_settles_predecessor_after_success(self) -> None:
         self.exercise_direct_pending_recovery(successor=True)
 
-    def exercise_direct_pending_recovery(self, *, successor: bool) -> None:
+    def test_explicit_direct_recovery_retries_suppressed_exact_commit(self) -> None:
+        self.exercise_direct_pending_recovery(successor=False, suppressed=True)
+
+    def exercise_direct_pending_recovery(self, *, successor: bool, suppressed: bool = False) -> None:
         import hashlib
 
         failure = self.reconcile_stale_public_commit(
@@ -2337,6 +2370,10 @@ class DeployExactCommitIntegrationTests(unittest.TestCase):
         before = run(self.privileged(["cat", str(pending)])).stdout
         original = json.loads(before)
         self.assertEqual(original["result"], "deployment_failed")
+        if suppressed:
+            original["result"] = "rolled_back"
+            self.install_root_json(pending, original)
+            before = run(self.privileged(["cat", str(pending)])).stdout
         if successor:
             web = self.seed / "apps/web/src"
             web.mkdir(parents=True)
@@ -2352,7 +2389,18 @@ class DeployExactCommitIntegrationTests(unittest.TestCase):
         self.assertEqual(run(self.privileged(["cat", str(pending)])).stdout, before)
         failed = self.deploy(advance=False, fail_full=True, recover_pending=True)
         self.assertNotEqual(failed.returncode, 0)
-        self.assertEqual(run(self.privileged(["cat", str(pending)])).stdout, before)
+        interrupted = run(self.privileged(["cat", str(pending)])).stdout
+        intent = json.loads(interrupted)
+        self.assertEqual(intent["result"], "direct_recovery_pending")
+        self.assertEqual(intent["direct_recovery_intent"]["prior_result"], original["result"])
+        self.assertEqual(intent["deploy_invocation_id"], original["deploy_invocation_id"])
+        self.assertEqual(intent["web_artifact_sha256"], original["web_artifact_sha256"])
+        calls = run(self.privileged(["cat", str(self.root / "weltgewebe-up.log")])).stdout
+        automatic = self.reconcile_stale_public_commit(deploy_helper=self.bin / "forbidden-deploy")
+        self.assertNotEqual(automatic.returncode, 0)
+        self.assertIn("explicit direct recovery remains unresolved", automatic.stderr)
+        self.assertEqual(run(self.privileged(["cat", str(pending)])).stdout, interrupted)
+        self.assertEqual(run(self.privileged(["cat", str(self.root / "weltgewebe-up.log")])).stdout, calls)
         recovered = self.deploy(advance=False, recover_pending=True)
         self.assertEqual(recovered.returncode, 0, recovered.stdout + recovered.stderr)
         self.assertIn("production_deployment=settled_pending_by_direct_recovery", recovered.stdout)

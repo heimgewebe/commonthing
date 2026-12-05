@@ -1520,7 +1520,9 @@ def admit_routine_release(
     }
     if target_image != grant["schaubild_image_digest"]:
         proof = verify_standing_schaubild_release(repository, target, expected_uid=expected_uid)
-        if not _valid_renderer_evidence(proof, target, target_image):
+        target_lock = read_locked_image_identity(repository, target, expected_uid=expected_uid)
+        if (not _valid_renderer_evidence(proof, target, target_image)
+                or proof["source_commit"] != target_lock["source_commit"]):
             raise HoldReleaseError("routine Schaubild release evidence differs from target")
         receipt.update(kind=RENDERER_ROUTINE_KIND, schema_version=3,
                        schaubild_release_evidence=proof)

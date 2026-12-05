@@ -641,7 +641,9 @@ if receipt is not None:
             or receipt.get("lock_owner_entrypoint") != "reconciler"):
         raise SystemExit("previous reconcile receipt identity is invalid")
     if receipt.get("result") == "rolled_back":
-        raise SystemExit("exact target previously rolled back; await a new revision")
+        raise SystemExit("exact target previously rolled back; await a new revision or explicitly authorized direct recovery")
+    if receipt.get("result") == "direct_recovery_pending":
+        raise SystemExit("explicit direct recovery remains unresolved")
     if receipt.get("result") in {"deploying", "deployment_failed"}:
         if (not isinstance(receipt.get("web_artifact_sha256"), str)
                 or not re.fullmatch(r"[0-9a-f]{64}", receipt["web_artifact_sha256"])
@@ -723,6 +725,8 @@ for path in sorted(directory.iterdir()):
     if not re.fullmatch(r"[0-9a-f]{40}\.json", path.name) or path.stem == commit:
         continue
     receipt = read_secure_json(path)
+    if receipt.get("result") == "direct_recovery_pending":
+        raise SystemExit("explicit direct recovery remains unresolved")
     if receipt.get("result") not in {"deploying", "deployment_failed"}:
         continue
     if (type(receipt.get("schema_version")) is not int
@@ -759,6 +763,8 @@ for path in sorted(directory.iterdir()):
     if not re.fullmatch(r"[0-9a-f]{40}\.json", path.name):
         continue
     record = read_secure_json(path)
+    if record.get("result") == "direct_recovery_pending":
+        raise SystemExit("explicit direct recovery remains unresolved; use the authorized direct recovery path")
     if record.get("result") not in {"deploying", "deployment_failed"}:
         continue
     if (type(record.get("schema_version")) is not int
@@ -951,7 +957,7 @@ if verification_mode != "reuse-verified-archive":
 try:
     existing = read_secure_json(deployment_path, missing_ok=True)
 except SecurePayloadError:
-    if verification_mode == "reuse-verified-archive":
+    if verification_mode in {"rollback-baseline", "reuse-verified-archive"}:
         raise SystemExit("existing deployment receipt is malformed; archive identity unavailable")
     existing = None
 except (OSError, SecureMetadataError) as exc:
@@ -1277,11 +1283,10 @@ def migrate_schema4_verified_receipt(payload: object) -> dict[str, object] | Non
 if verification_mode in {"rollback-baseline", "reuse-verified-archive"}:
     if verification_mode == "rollback-baseline":
         validate_limited_public_verification(verification)
-    if verification_mode == "reuse-verified-archive":
-        # No verified historical deployment means there are no proven
-        # bytes to reuse. Never treat observed version labels as proof.
-        if existing is None or existing.get("result") != "verified":
-            raise SystemExit(0)
+    # Absence is not corruption. Never infer archive identity from
+    # observed version labels, but let authorized successors proceed.
+    if existing is None or existing.get("result") != "verified":
+        raise SystemExit(0)
     if not is_current_verified_receipt(existing):
         # Validate legacy direct receipts in memory in both modes. Capture
         # and reuse must not rewrite the historical receipt.
@@ -1295,6 +1300,11 @@ if verification_mode in {"rollback-baseline", "reuse-verified-archive"}:
     archive = root / f"web-{commit}-{digest}.tar.gz"
     if not archive.exists() and not archive.is_symlink():
         archive = root / f"web-{commit}.tar.gz"
+    if verification_mode == "rollback-baseline":
+        try:
+            archive.lstat()
+        except FileNotFoundError:
+            raise SystemExit(0)
     def identity(metadata):
         return (metadata.st_dev, metadata.st_ino, metadata.st_size,
                 metadata.st_mode, metadata.st_uid, metadata.st_nlink,
@@ -1459,6 +1469,10 @@ PY_ROLLBACK_LOCK
   # The validation-only branch never rewrites either historical receipt.
   local baseline
   baseline="$(repair_observed_deployment_state "$proof" rollback-baseline "$base")" || return 1
+  if [[ -z "$baseline" ]]; then
+    echo "production_rollback_baseline=unavailable reason=missing_verified_archive_evidence" >&2
+    return 0
+  fi
   rollback_compose_runtime capture "$baseline" || return 1
 }
 
@@ -1968,7 +1982,9 @@ PY_ROLLBACK_VERIFY_LOCK
   "$LIVE_VERIFIER" --expected-commit "$base" --frontend-url "$FRONTEND_URL" --api-url "$API_URL" --wait-seconds 120 --poll-seconds 5 --output "$proof" || return 1
   verify_public_germany_basemap_delivery "$base" "$style_sha" "$dark_sha" "$expected_germany_artifact_size" "$expected_germany_range_sha" || return 1
   verify_public_schauwerk_runtime "$image" "$source" || return 1
-  repair_observed_deployment_state "$proof" rollback-baseline "$base" > /dev/null || return 1
+  local verified_archive
+  verified_archive="$(repair_observed_deployment_state "$proof" rollback-baseline "$base")" || return 1
+  [[ -n "$verified_archive" ]] || return 1
   ln -sfn "$RELEASE_ROOT/$base" "$STATE_ROOT/current-release" || return 1
   ln -sfn "receipts/$base.json" "$STATE_ROOT/current.json" || return 1
   write_state rolled_back "$target_commit" "previous application runtime restored and publicly verified" || return 1

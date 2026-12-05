@@ -685,9 +685,11 @@ if directory.exists() or directory.is_symlink():
         if not re.fullmatch(r"[0-9a-f]{40}\.json", path.name):
             continue
         record = read_secure_json(path)
-        if record.get("result") == "rolled_back" and path.stem == sys.argv[2]:
-            raise SystemExit("direct recovery would retry a suppressed deployment")
-        if record.get("result") not in {"deploying", "deployment_failed"}:
+        result = record.get("result")
+        if result == "rolled_back" and path.stem == sys.argv[2]:
+            if sys.argv[3] != "true":
+                raise SystemExit("direct recovery would retry a suppressed deployment")
+        elif result not in {"deploying", "deployment_failed", "direct_recovery_pending"}:
             continue
         if (type(record.get("schema_version")) is not int
                 or record["schema_version"] != 3
@@ -697,6 +699,15 @@ if directory.exists() or directory.is_symlink():
                 or not re.fullmatch(r"[0-9a-f]{64}", str(record.get("deploy_invocation_id", "")))
                 or not re.fullmatch(r"[0-9a-f]{64}", str(record.get("web_artifact_sha256", "")))):
             raise SystemExit("pending deployment identity is invalid")
+        if result == "direct_recovery_pending":
+            intent = record.get("direct_recovery_intent")
+            if (not isinstance(intent, dict)
+                    or set(intent) != {"prior_result", "commit", "web_artifact_sha256", "started_at"}
+                    or intent["prior_result"] not in {"deploying", "deployment_failed", "rolled_back"}
+                    or not re.fullmatch(r"[0-9a-f]{40}", str(intent["commit"]))
+                    or not re.fullmatch(r"[0-9a-f]{64}", str(intent["web_artifact_sha256"]))
+                    or not isinstance(intent["started_at"], str)):
+                raise SystemExit("direct recovery intent identity is invalid")
         pending.append(record)
 if sys.argv[3] == "true":
     if len(pending) != 1:
@@ -803,6 +814,37 @@ if can_skip_migration; then
 fi
 
 started_at="$(date --utc +%Y-%m-%dT%H:%M:%SZ)"
+if [[ "$recover_pending" == true ]]; then
+  # Persist the transition before any migration or application effects.
+  # A crash cannot hand control back to the automatic rollback of the
+  # original (potentially incompatible) failed target.
+  [[ "$(python3 -I "$AUTHORIZER" --approved-commit)" == "$COMMIT" ]] ||
+    fail "manual recovery approval changed"
+  pending_recovery_record="$(
+    run_ops_python "$STATE_ROOT" "$pending_recovery_record" "$COMMIT" "$WEB_SHA256" "$started_at" << 'PY_MARK_DIRECT_RECOVERY'
+import json
+import os
+import sys
+from pathlib import Path
+sys.path.insert(0, os.environ["WELTGEWEBE_OPS_SCRIPT_DIR"])
+from weltgewebe_secure_receipt_io import read_secure_json, write_secure_json
+root = Path(sys.argv[1])
+record = json.loads(sys.argv[2])
+commit, digest, started = sys.argv[3:]
+path = root / "reconcile-receipts" / (record["target_commit"] + ".json")
+if read_secure_json(path) != record:
+    raise SystemExit("pending invocation changed before direct recovery")
+prior = (record["direct_recovery_intent"]["prior_result"]
+         if record["result"] == "direct_recovery_pending" else record["result"])
+record = {**record, "result": "direct_recovery_pending", "direct_recovery_intent": {
+    "prior_result": prior, "commit": commit,
+    "web_artifact_sha256": digest, "started_at": started,
+}}
+write_secure_json(path, record)
+print(json.dumps(record, sort_keys=True, separators=(",", ":")))
+PY_MARK_DIRECT_RECOVERY
+  )" || fail "could not record explicit direct recovery intent"
+fi
 write_deploy_receipt "deploying" "" "" "" "$remote_main"
 receipt_started=true
 
@@ -923,9 +965,14 @@ times = [datetime.fromisoformat(helper[k].replace("Z", "+00:00"))
          for k in ("started_at", "migration_completed_at", "completed_at")]
 if any(t.utcoffset() is None for t in times) or not times[0] <= times[1] <= times[2]:
     raise SystemExit("direct recovery receipt timestamps differ")
+intent = original["direct_recovery_intent"]
+if (original["result"] != "direct_recovery_pending"
+        or intent["commit"] != commit or intent["web_artifact_sha256"] != digest
+        or intent["started_at"] != started):
+    raise SystemExit("direct recovery intent differs from successful helper")
 payload = json.dumps(helper, sort_keys=True, separators=(",", ":")).encode()
 record = {**original, "result": "settled_by_direct_recovery", "direct_recovery": {
-    "prior_result": original["result"],
+    "prior_result": intent["prior_result"],
     "commit": commit, "web_artifact_sha256": digest,
     "helper_payload_sha256": hashlib.sha256(payload).hexdigest(),
     "completed_at": completed,

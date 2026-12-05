@@ -432,6 +432,7 @@ class HoldReleaseVerificationTests(unittest.TestCase):
             for invalid in (
                 {**proof, "image_digest": IMAGE},
                 {**proof, "consumer_commit": base},
+                {**proof, "source_commit": "c" * 40},
                 {**proof, "release_authorized": True},
                 {**proof, "producer_run_attempt": 0},
             ):

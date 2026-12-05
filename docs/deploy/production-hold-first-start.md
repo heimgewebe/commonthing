@@ -267,8 +267,10 @@ Aktivierung bleibt v1 unverändert wirksam.
   Alte verifizierte direkte Schema-4-Receipts werden für die Archivprüfung
   im Speicher validiert, nicht umgeschrieben. Eine fehlgeschlagene öffentliche
   Prüfung des alten Releases entzieht die automatische Rückfallzusage, sperrt
-  aber keinen ansonsten autorisierten korrigierenden Nachfolger. Unsichere
-  Quellen oder beschädigte geprüfte Archive bleiben Fehler.
+  aber keinen ansonsten autorisierten korrigierenden Nachfolger. Auch
+  fehlende historische Helper-Receipts oder nicht mehr vorhandene Archive
+  entziehen lediglich die Rückfallzusage. Unsichere Quellen, fehlerhafte
+  Receipt-Identitäten oder vorhandene beschädigte Archive bleiben Fehler.
   Die vollständige versionsübergreifende Backend-Prüfung bleibt ausstehend.
 
   Bleibt ein früherer Deploy-Aufruf ohne automatisch auflösbaren Rückfall
@@ -278,8 +280,15 @@ Aktivierung bleibt v1 unverändert wirksam.
   unabhängige Recovery durchführen. Der bestehende Aufruf mit exaktem
   aktuell freigegebenem Main, geprüftem Webarchiv und SHA-256 bleibt
   unverändert; die Option wählt unter dem Produktionslock genau einen
-  offenen Aufruf. Eine abgeleitete Routinefreigabe genügt nicht. Bei
-  Fehler oder Main-Wechsel bleibt der bisherige offene Nachweis erhalten.
+  offenen Aufruf oder den ausdrücklich freigegebenen, zuvor zurückgerollten
+  Zielcommit. Eine abgeleitete Routinefreigabe genügt nicht. Vor Migration
+  und Anwendungsänderung bindet dasselbe Receipt den manuellen Recovery-
+  Versuch als `direct_recovery_pending`, unter Erhalt der ursprünglichen
+  Aufrufidentität und der Rückfallbasis. Ein Prozessabbruch, Fehler oder
+  Main-Wechsel lässt diese explizite Recovery offen; der Timer darf
+  insbesondere keinen alten, möglicherweise inkompatiblen Rollback
+  ausführen. Nach Zustandsprüfung kann der Root-Operator die direkte
+  Recovery mit dem aktuell exakt freigegebenen Ziel fortsetzen.
   Erst nach erfolgreichem direktem Deploy-Readback und erneuter Prüfung
   der Root-Freigabe wird derselbe Nachweis als
   `settled_by_direct_recovery` mit der Identität des Recovery-Receipts
