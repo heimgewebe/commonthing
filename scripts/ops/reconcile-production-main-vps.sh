@@ -741,7 +741,8 @@ PY_OTHER_UNSETTLED
 
 pending_runtime_rollback() {
   local pending commit runtime record settled
-  pending="$(run_ops_python "$RECEIPT_ROOT" << 'PY_PENDING_RUNTIME_ROLLBACK'
+  pending="$(
+    run_ops_python "$RECEIPT_ROOT" << 'PY_PENDING_RUNTIME_ROLLBACK'
 import json
 import os
 import re
@@ -781,12 +782,12 @@ if pending:
     print(record["target_commit"], int(isinstance(baseline, dict) and "runtime" in baseline),
           json.dumps(record, sort_keys=True, separators=(",", ":")), sep="\t")
 PY_PENDING_RUNTIME_ROLLBACK
-)" || return 1
+  )" || return 1
   [[ -n "$pending" ]] || return 0
   IFS=$'\t' read -r commit runtime record <<< "$pending"
   if [[ "$runtime" == 1 ]]; then
     printf '%s\n' "$record"
-  elif settled="$(require_settled_target "$commit" settle 2>/dev/null)" &&
+  elif settled="$(require_settled_target "$commit" settle 2> /dev/null)" &&
     [[ -n "$settled" ]]; then
     # Successful helper evidence can settle even without a rollback baseline.
     printf '%s\n' "$record"
@@ -919,10 +920,11 @@ PY
 
 repair_observed_deployment_state() {
   local verification_receipt="$1"
-  local deployment_receipt="$DEPLOY_RECEIPT_ROOT/$target_commit.json"
+  local receipt_commit="${3:-$target_commit}"
+  local deployment_receipt="$DEPLOY_RECEIPT_ROOT/$receipt_commit.json"
   local verification_mode="${2:-repair}"
 
-  run_ops_python "$verification_receipt" "$deployment_receipt" "$target_commit" "$verification_mode" "${ARTIFACT_ROOT:-}" << 'PY' || return 1
+  run_ops_python "$verification_receipt" "$deployment_receipt" "$receipt_commit" "$verification_mode" "${ARTIFACT_ROOT:-}" << 'PY' || return 1
 import json
 import os
 import secrets
@@ -1364,9 +1366,9 @@ write_secure_json(deployment_path, payload)
 PY
   [[ "$verification_mode" == "rollback-baseline" || "$verification_mode" == "reuse-verified-archive" ]] && return 0
 
-  ln -sfn "receipts/$target_commit.json" "$STATE_ROOT/current.json"
+  ln -sfn "receipts/$receipt_commit.json" "$STATE_ROOT/current.json"
 
-  local candidate_release="$RELEASE_ROOT/$target_commit"
+  local candidate_release="$RELEASE_ROOT/$receipt_commit"
   if [[ -e "$candidate_release" ]]; then
     [[ -d "$candidate_release" && ! -L "$candidate_release" ]] ||
       fail "observed release path is unsafe: $candidate_release"
@@ -1386,7 +1388,7 @@ PY
     (((8#$candidate_mode & 022) == 0)) ||
       fail "observed release is group- or world-writable"
     candidate_head="$(git -C "$candidate_real" rev-parse HEAD)"
-    [[ "$candidate_head" == "$target_commit" ]] ||
+    [[ "$candidate_head" == "$receipt_commit" ]] ||
       fail "observed release does not match the public commit"
     if [[ -L "$STATE_ROOT/current-release" ]]; then
       local previous_release
@@ -1412,14 +1414,14 @@ capture_verified_rollback_baseline() {
   local marker="$STATE_ROOT/current-release"
   local release root base mode style_sha dark_sha runtime_identity image source proof
   if [[ ! -e "$marker" && ! -L "$marker" ]]; then
-    return 0  # first deployment has no previous application release
+    return 0 # first deployment has no previous application release
   fi
   [[ -L "$marker" ]] || return 1
   root="$(realpath -e -- "$RELEASE_ROOT")" || return 1
   release="$(realpath -e -- "$marker")" || return 1
   base="${release##*/}"
   [[ "${release%/*}" == "$root" && "$base" =~ ^[0-9a-f]{40}$ &&
-      -d "$release" && ! -L "$release" ]] || return 1
+    -d "$release" && ! -L "$release" ]] || return 1
   [[ "$base" != "$target_commit" ]] || return 0
   [[ "$(stat --format=%u "$release")" == 0 ]] || return 1
   mode="$(stat --format=%a "$release")" || return 1
@@ -1430,7 +1432,8 @@ capture_verified_rollback_baseline() {
   git -C "$SOURCE_CHECKOUT" merge-base --is-ancestor "$base" "$target_commit" || return 1
   style_sha="$(git -C "$SOURCE_CHECKOUT" show "$base:map-style/style-germany.json" | sha256sum | awk '{print $1}')" || return 1
   dark_sha="$(git -C "$SOURCE_CHECKOUT" show "$base:map-style/style-germany-dark.json" | sha256sum | awk '{print $1}')" || return 1
-  runtime_identity="$(run_ops_python "$AUTHORIZER" "$SOURCE_CHECKOUT" "$base" << 'PY_ROLLBACK_LOCK'
+  runtime_identity="$(
+    run_ops_python "$AUTHORIZER" "$SOURCE_CHECKOUT" "$base" << 'PY_ROLLBACK_LOCK'
 import runpy
 import sys
 from pathlib import Path
@@ -1438,7 +1441,7 @@ reader = runpy.run_path(sys.argv[1])["read_locked_image_identity"]
 lock = reader(Path(sys.argv[2]), sys.argv[3])
 print(lock["image_repository"] + "@" + lock["image_digest"], lock["source_commit"])
 PY_ROLLBACK_LOCK
-)" || return 1
+  )" || return 1
   read -r image source <<< "$runtime_identity"
   proof="$RECEIPT_ROOT/rollback-observed-$base.json"
   "$LIVE_VERIFIER" --expected-commit "$base" --frontend-url "$FRONTEND_URL" \
@@ -1448,11 +1451,11 @@ PY_ROLLBACK_LOCK
   verify_public_schauwerk_runtime "$image" "$source" || return 1
   # The validation-only branch never rewrites either historical receipt.
   local baseline base_tree target_tree
-  baseline="$(target_commit="$base"; repair_observed_deployment_state "$proof" rollback-baseline)" || return 1
+  baseline="$(repair_observed_deployment_state "$proof" rollback-baseline "$base")" || return 1
   # Exceptional migration-changing releases have no automatic application
   # rollback. Retain the web evidence, but do not claim a recovery capability.
-  if base_tree="$(git -C "$SOURCE_CHECKOUT" rev-parse --verify "$base:apps/api/migrations" 2>/dev/null)" &&
-    target_tree="$(git -C "$SOURCE_CHECKOUT" rev-parse --verify "$target_commit:apps/api/migrations" 2>/dev/null)" &&
+  if base_tree="$(git -C "$SOURCE_CHECKOUT" rev-parse --verify "$base:apps/api/migrations" 2> /dev/null)" &&
+    target_tree="$(git -C "$SOURCE_CHECKOUT" rev-parse --verify "$target_commit:apps/api/migrations" 2> /dev/null)" &&
     [[ "$base_tree" == "$target_tree" ]]; then
     rollback_compose_runtime capture "$baseline" || return 1
   else
@@ -1722,14 +1725,14 @@ PY_ROLLBACK_RUNTIME
 }
 
 load_target_readback_expectations() {
-# Schaubild is a separately versioned native runtime served by this edge.
-# A same-commit no-op therefore needs the exact reviewed OCI digest from this
-# repository commit plus live runtime/public-manifest readback.
-schauwerk_runtime_lock_json="$(
-  git -C "$SOURCE_CHECKOUT" show "$target_commit:infra/schauwerk-editor/release-lock.json"
-)" || fail "target commit is missing the Schaubild runtime lock"
-IFS=$'\t' read -r expected_schauwerk_image_ref expected_schauwerk_source_commit <<< "$(
-  SCHAUWERK_RUNTIME_LOCK_JSON="$schauwerk_runtime_lock_json" run_ops_python << 'PY_SCHAUWERK_RUNTIME_LOCK'
+  # Schaubild is a separately versioned native runtime served by this edge.
+  # A same-commit no-op therefore needs the exact reviewed OCI digest from this
+  # repository commit plus live runtime/public-manifest readback.
+  schauwerk_runtime_lock_json="$(
+    git -C "$SOURCE_CHECKOUT" show "$target_commit:infra/schauwerk-editor/release-lock.json"
+  )" || fail "target commit is missing the Schaubild runtime lock"
+  IFS=$'\t' read -r expected_schauwerk_image_ref expected_schauwerk_source_commit <<< "$(
+    SCHAUWERK_RUNTIME_LOCK_JSON="$schauwerk_runtime_lock_json" run_ops_python << 'PY_SCHAUWERK_RUNTIME_LOCK'
 import json
 import os
 import re
@@ -1766,80 +1769,80 @@ print(
     f"ghcr.io/heimgewebe/schauwerk-schaubild@{image_digest}\t{source_commit}"
 )
 PY_SCHAUWERK_RUNTIME_LOCK
-)" || fail "target Schaubild runtime lock is invalid"
-[[ "$expected_schauwerk_image_ref" =~ ^ghcr\.io/heimgewebe/schauwerk-schaubild@sha256:[0-9a-f]{64}$ ]] ||
-  fail "target Schaubild image reference is invalid"
-[[ "$expected_schauwerk_source_commit" =~ ^[0-9a-f]{40}$ ]] ||
-  fail "target Schaubild source commit is invalid"
-python3 -I "$AUTHORIZER" --commit "$target_commit" \
-  --image-digest "${expected_schauwerk_image_ref##*@}" ||
-  fail "target OCI digest is not authorized by the production HOLD release"
+  )" || fail "target Schaubild runtime lock is invalid"
+  [[ "$expected_schauwerk_image_ref" =~ ^ghcr\.io/heimgewebe/schauwerk-schaubild@sha256:[0-9a-f]{64}$ ]] ||
+    fail "target Schaubild image reference is invalid"
+  [[ "$expected_schauwerk_source_commit" =~ ^[0-9a-f]{40}$ ]] ||
+    fail "target Schaubild source commit is invalid"
+  python3 -I "$AUTHORIZER" --commit "$target_commit" \
+    --image-digest "${expected_schauwerk_image_ref##*@}" ||
+    fail "target OCI digest is not authorized by the production HOLD release"
 
-# Nationwide Germany is the production sovereign contract. Bind the no-op
-# decision to the exact Germany style in this commit before public readback.
-for germany_style in map-style/style-germany.json map-style/style-germany-dark.json; do
-  git -C "$SOURCE_CHECKOUT" cat-file -e "$target_commit:$germany_style" ||
-    fail "target commit is missing required nationwide Germany style: $germany_style"
-done
-expected_germany_style_sha="$(
-  git -C "$SOURCE_CHECKOUT" show "$target_commit:map-style/style-germany.json" |
-    sha256sum | awk '{print $1}'
-)" || return 1
-[[ "$expected_germany_style_sha" =~ ^[0-9a-f]{64}$ ]] ||
-  fail "target nationwide Germany style hash is invalid"
-expected_germany_dark_style_sha="$(
-  git -C "$SOURCE_CHECKOUT" show "$target_commit:map-style/style-germany-dark.json" |
-    sha256sum | awk '{print $1}'
-)" || return 1
-[[ "$expected_germany_dark_style_sha" =~ ^[0-9a-f]{64}$ ]] ||
-  fail "target nationwide Germany dark style hash is invalid"
+  # Nationwide Germany is the production sovereign contract. Bind the no-op
+  # decision to the exact Germany style in this commit before public readback.
+  for germany_style in map-style/style-germany.json map-style/style-germany-dark.json; do
+    git -C "$SOURCE_CHECKOUT" cat-file -e "$target_commit:$germany_style" ||
+      fail "target commit is missing required nationwide Germany style: $germany_style"
+  done
+  expected_germany_style_sha="$(
+    git -C "$SOURCE_CHECKOUT" show "$target_commit:map-style/style-germany.json" |
+      sha256sum | awk '{print $1}'
+  )" || return 1
+  [[ "$expected_germany_style_sha" =~ ^[0-9a-f]{64}$ ]] ||
+    fail "target nationwide Germany style hash is invalid"
+  expected_germany_dark_style_sha="$(
+    git -C "$SOURCE_CHECKOUT" show "$target_commit:map-style/style-germany-dark.json" |
+      sha256sum | awk '{print $1}'
+  )" || return 1
+  [[ "$expected_germany_dark_style_sha" =~ ^[0-9a-f]{64}$ ]] ||
+    fail "target nationwide Germany dark style hash is invalid"
 
-# The public build label alone is insufficient: the local data aliases that
-# serve nationwide Germany must also be intact before any same-commit no-op.
-germany_basemap_root="$SOURCE_CHECKOUT/build/basemap"
-[[ -d "$germany_basemap_root" && ! -L "$germany_basemap_root" ]] ||
-  fail "nationwide Germany basemap artifact root is missing or unsafe"
-germany_basemap_real="$(realpath -e "$germany_basemap_root")" ||
-  fail "nationwide Germany basemap artifact root cannot be resolved"
-source_real="$(realpath -e "$SOURCE_CHECKOUT")" || fail "source checkout cannot be resolved"
-[[ "$germany_basemap_real" == "$source_real/build/basemap" ]] ||
-  fail "nationwide Germany basemap artifact root escaped the production checkout"
-[[ "$(stat --format=%u "$germany_basemap_real")" == "0" ]] ||
-  fail "nationwide Germany basemap artifact root is not root-owned"
-germany_basemap_mode="$(stat --format=%a "$germany_basemap_real")"
-(((8#$germany_basemap_mode & 022) == 0)) ||
-  fail "nationwide Germany basemap artifact root is group- or world-writable"
-germany_artifact_target=""
-for germany_alias in basemap-germany.pmtiles basemap-germany.meta.json; do
-  germany_path="$germany_basemap_real/$germany_alias"
-  [[ -e "$germany_path" || -L "$germany_path" ]] ||
-    fail "required nationwide Germany basemap alias is missing: $germany_alias"
-  germany_target="$(realpath -e "$germany_path")" ||
-    fail "required nationwide Germany basemap alias is broken: $germany_alias"
-  case "$germany_target" in
-    "$germany_basemap_real"/*) ;;
-    *) fail "nationwide Germany basemap alias escapes canonical data root: $germany_alias" ;;
-  esac
-  [[ -f "$germany_target" && -s "$germany_target" ]] ||
-    fail "nationwide Germany basemap alias is not a non-empty regular file: $germany_alias"
-  [[ "$(stat --format=%u "$germany_target")" == "0" ]] ||
-    fail "nationwide Germany basemap target is not root-owned: $germany_alias"
-  germany_target_mode="$(stat --format=%a "$germany_target")"
-  (((8#$germany_target_mode & 022) == 0)) ||
-    fail "nationwide Germany basemap target is group- or world-writable: $germany_alias"
-  if [[ "$germany_alias" == "basemap-germany.pmtiles" ]]; then
-    germany_artifact_target="$germany_target"
-  fi
-done
-[[ -n "$germany_artifact_target" ]] ||
-  fail "nationwide Germany PMTiles target was not selected"
-expected_germany_artifact_size="$(stat --format=%s "$germany_artifact_target")"
-[[ "$expected_germany_artifact_size" =~ ^[0-9]+$ ]] ||
-  fail "selected nationwide Germany PMTiles size is invalid"
-((expected_germany_artifact_size >= 127)) ||
-  fail "selected nationwide Germany PMTiles artifact is too small for the range proof"
-expected_germany_range_sha="$(
-  run_ops_python "$germany_artifact_target" << 'PY_SELECTED_GERMANY_RANGE'
+  # The public build label alone is insufficient: the local data aliases that
+  # serve nationwide Germany must also be intact before any same-commit no-op.
+  germany_basemap_root="$SOURCE_CHECKOUT/build/basemap"
+  [[ -d "$germany_basemap_root" && ! -L "$germany_basemap_root" ]] ||
+    fail "nationwide Germany basemap artifact root is missing or unsafe"
+  germany_basemap_real="$(realpath -e "$germany_basemap_root")" ||
+    fail "nationwide Germany basemap artifact root cannot be resolved"
+  source_real="$(realpath -e "$SOURCE_CHECKOUT")" || fail "source checkout cannot be resolved"
+  [[ "$germany_basemap_real" == "$source_real/build/basemap" ]] ||
+    fail "nationwide Germany basemap artifact root escaped the production checkout"
+  [[ "$(stat --format=%u "$germany_basemap_real")" == "0" ]] ||
+    fail "nationwide Germany basemap artifact root is not root-owned"
+  germany_basemap_mode="$(stat --format=%a "$germany_basemap_real")"
+  (((8#$germany_basemap_mode & 022) == 0)) ||
+    fail "nationwide Germany basemap artifact root is group- or world-writable"
+  germany_artifact_target=""
+  for germany_alias in basemap-germany.pmtiles basemap-germany.meta.json; do
+    germany_path="$germany_basemap_real/$germany_alias"
+    [[ -e "$germany_path" || -L "$germany_path" ]] ||
+      fail "required nationwide Germany basemap alias is missing: $germany_alias"
+    germany_target="$(realpath -e "$germany_path")" ||
+      fail "required nationwide Germany basemap alias is broken: $germany_alias"
+    case "$germany_target" in
+      "$germany_basemap_real"/*) ;;
+      *) fail "nationwide Germany basemap alias escapes canonical data root: $germany_alias" ;;
+    esac
+    [[ -f "$germany_target" && -s "$germany_target" ]] ||
+      fail "nationwide Germany basemap alias is not a non-empty regular file: $germany_alias"
+    [[ "$(stat --format=%u "$germany_target")" == "0" ]] ||
+      fail "nationwide Germany basemap target is not root-owned: $germany_alias"
+    germany_target_mode="$(stat --format=%a "$germany_target")"
+    (((8#$germany_target_mode & 022) == 0)) ||
+      fail "nationwide Germany basemap target is group- or world-writable: $germany_alias"
+    if [[ "$germany_alias" == "basemap-germany.pmtiles" ]]; then
+      germany_artifact_target="$germany_target"
+    fi
+  done
+  [[ -n "$germany_artifact_target" ]] ||
+    fail "nationwide Germany PMTiles target was not selected"
+  expected_germany_artifact_size="$(stat --format=%s "$germany_artifact_target")"
+  [[ "$expected_germany_artifact_size" =~ ^[0-9]+$ ]] ||
+    fail "selected nationwide Germany PMTiles size is invalid"
+  ((expected_germany_artifact_size >= 127)) ||
+    fail "selected nationwide Germany PMTiles artifact is too small for the range proof"
+  expected_germany_range_sha="$(
+    run_ops_python "$germany_artifact_target" << 'PY_SELECTED_GERMANY_RANGE'
 import hashlib
 import sys
 from pathlib import Path
@@ -1851,9 +1854,9 @@ if len(payload) != 127:
     raise SystemExit("selected Germany PMTiles artifact has fewer than 127 bytes")
 print(hashlib.sha256(payload).hexdigest())
 PY_SELECTED_GERMANY_RANGE
-)" || fail "could not hash the selected nationwide Germany PMTiles range"
-[[ "$expected_germany_range_sha" =~ ^[0-9a-f]{64}$ ]] ||
-  fail "selected nationwide Germany PMTiles range hash is invalid"
+  )" || fail "could not hash the selected nationwide Germany PMTiles range"
+  [[ "$expected_germany_range_sha" =~ ^[0-9a-f]{64}$ ]] ||
+    fail "selected nationwide Germany PMTiles range hash is invalid"
 
 }
 
@@ -1861,28 +1864,30 @@ PY_SELECTED_GERMANY_RANGE
 attempt_application_rollback() {
   local base style_sha dark_sha runtime_identity image source proof
   # Preserve a healthy target for read-only settlement.
-  if [[ -n "$(require_settled_target "$target_commit" settle 2>/dev/null)" ]] &&
-    "$LIVE_VERIFIER" --expected-commit "$target_commit" --frontend-url "$FRONTEND_URL"       --api-url "$API_URL" --output "$RECEIPT_ROOT/rollback-check-$target_commit.json" &&
-    verify_public_germany_basemap_delivery "$target_commit" "$expected_germany_style_sha"       "$expected_germany_dark_style_sha" "$expected_germany_artifact_size" "$expected_germany_range_sha" &&
+  if [[ -n "$(require_settled_target "$target_commit" settle 2> /dev/null)" ]] &&
+    "$LIVE_VERIFIER" --expected-commit "$target_commit" --frontend-url "$FRONTEND_URL" --api-url "$API_URL" --output "$RECEIPT_ROOT/rollback-check-$target_commit.json" &&
+    verify_public_germany_basemap_delivery "$target_commit" "$expected_germany_style_sha" "$expected_germany_dark_style_sha" "$expected_germany_artifact_size" "$expected_germany_range_sha" &&
     verify_public_schauwerk_runtime "$expected_schauwerk_image_ref" "$expected_schauwerk_source_commit"; then
     return 0
   fi
   [[ -n "$rollback_baseline" ]] || return 1
-  base="$(run_ops_python "$rollback_baseline" << 'PY_ROLLBACK_BASE'
+  base="$(
+    run_ops_python "$rollback_baseline" << 'PY_ROLLBACK_BASE'
 import json
 import sys
 record = json.loads(sys.argv[1])
 if "runtime" in record:
     print(record["commit"])
 PY_ROLLBACK_BASE
-)" || return 1
+  )" || return 1
   [[ -n "$base" ]] || return 1
   [[ "$base" =~ ^[0-9a-f]{40}$ && "$base" != "$target_commit" ]] || return 1
-  python3 -I "$AUTHORIZER" --commit "$target_commit"     --image-digest "${expected_schauwerk_image_ref##*@}" || return 1
+  python3 -I "$AUTHORIZER" --commit "$target_commit" --image-digest "${expected_schauwerk_image_ref##*@}" || return 1
   rollback_compose_runtime restore "$rollback_baseline" || return 1
   style_sha="$(git -C "$SOURCE_CHECKOUT" show "$base:map-style/style-germany.json" | sha256sum | awk '{print $1}')" || return 1
   dark_sha="$(git -C "$SOURCE_CHECKOUT" show "$base:map-style/style-germany-dark.json" | sha256sum | awk '{print $1}')" || return 1
-  runtime_identity="$(run_ops_python "$AUTHORIZER" "$SOURCE_CHECKOUT" "$base" << 'PY_ROLLBACK_VERIFY_LOCK'
+  runtime_identity="$(
+    run_ops_python "$AUTHORIZER" "$SOURCE_CHECKOUT" "$base" << 'PY_ROLLBACK_VERIFY_LOCK'
 import runpy
 import sys
 from pathlib import Path
@@ -1890,13 +1895,13 @@ reader = runpy.run_path(sys.argv[1])["read_locked_image_identity"]
 lock = reader(Path(sys.argv[2]), sys.argv[3])
 print(lock["image_repository"] + "@" + lock["image_digest"], lock["source_commit"])
 PY_ROLLBACK_VERIFY_LOCK
-)" || return 1
+  )" || return 1
   read -r image source <<< "$runtime_identity"
   proof="$RECEIPT_ROOT/rollback-verified-$target_commit.json"
-  "$LIVE_VERIFIER" --expected-commit "$base" --frontend-url "$FRONTEND_URL"     --api-url "$API_URL" --wait-seconds 120 --poll-seconds 5 --output "$proof" || return 1
-  verify_public_germany_basemap_delivery "$base" "$style_sha" "$dark_sha"     "$expected_germany_artifact_size" "$expected_germany_range_sha" || return 1
+  "$LIVE_VERIFIER" --expected-commit "$base" --frontend-url "$FRONTEND_URL" --api-url "$API_URL" --wait-seconds 120 --poll-seconds 5 --output "$proof" || return 1
+  verify_public_germany_basemap_delivery "$base" "$style_sha" "$dark_sha" "$expected_germany_artifact_size" "$expected_germany_range_sha" || return 1
   verify_public_schauwerk_runtime "$image" "$source" || return 1
-  (target_commit="$base"; repair_observed_deployment_state "$proof" rollback-baseline) >/dev/null || return 1
+  repair_observed_deployment_state "$proof" rollback-baseline "$base" > /dev/null || return 1
   ln -sfn "$RELEASE_ROOT/$base" "$STATE_ROOT/current-release" || return 1
   ln -sfn "receipts/$base.json" "$STATE_ROOT/current.json" || return 1
   write_state rolled_back "$target_commit" "previous application runtime restored and publicly verified" || return 1
@@ -1908,7 +1913,8 @@ PY_ROLLBACK_VERIFY_LOCK
 resume_pending_runtime_rollback() {
   local record="$1" projection
   state_result="settlement_pending"
-  projection="$(run_ops_python "$record" << 'PY_RESUME_ROLLBACK'
+  projection="$(
+    run_ops_python "$record" << 'PY_RESUME_ROLLBACK'
 import json
 import sys
 record = json.loads(sys.argv[1])
@@ -1917,7 +1923,7 @@ print(record["web_artifact_sha256"])
 print(record["deploy_invocation_id"])
 print(json.dumps(record["rollback_baseline"], separators=(",", ":"), sort_keys=True) if record.get("rollback_baseline") else "")
 PY_RESUME_ROLLBACK
-)" || return 1
+  )" || return 1
   {
     read -r target_commit
     read -r artifact_sha
@@ -2712,13 +2718,14 @@ rollback_baseline="$(capture_verified_rollback_baseline)" ||
 retained_archive="$(repair_observed_deployment_state /dev/null reuse-verified-archive)" ||
   fail "verified web artifact cannot be reused"
 if [[ -n "$retained_archive" ]]; then
-  read -r artifact_sha archive_name <<< "$(run_ops_python "$retained_archive" << 'PY_REUSE_ARCHIVE'
+  read -r artifact_sha archive_name <<< "$(
+    run_ops_python "$retained_archive" << 'PY_REUSE_ARCHIVE'
 import json
 import sys
 record = json.loads(sys.argv[1])
 print(record["web_artifact_sha256"], record["archive"])
 PY_REUSE_ARCHIVE
-)"
+  )"
   [[ "$artifact_sha" =~ ^[0-9a-f]{64}$ ]] || fail "retained archive hash is invalid"
   artifact="$ARTIFACT_ROOT/$archive_name"
   # Normalize a legacy archive name to the existing content-addressed
@@ -2729,56 +2736,56 @@ PY_REUSE_ARCHIVE
     fail "retained archive changed during staging"
   echo "production_reconcile=reuse_verified_artifact commit=$target_commit artifact_sha256=$artifact_sha"
 else
-ensure_production_build_disk_headroom "$target_commit"
+  ensure_production_build_disk_headroom "$target_commit"
 
-build_uid="$(id -u "$BUILD_USER")"
-build_gid="$(id -g "$BUILD_USER")"
-[[ "$build_uid" =~ ^[0-9]+$ && "$build_gid" =~ ^[0-9]+$ ]] || fail "build user IDs are invalid"
-commit_epoch="$(git -C "$SOURCE_CHECKOUT" show -s --format=%ct "$target_commit")"
-[[ "$commit_epoch" =~ ^[0-9]+$ ]] || fail "target commit timestamp is invalid"
+  build_uid="$(id -u "$BUILD_USER")"
+  build_gid="$(id -g "$BUILD_USER")"
+  [[ "$build_uid" =~ ^[0-9]+$ && "$build_gid" =~ ^[0-9]+$ ]] || fail "build user IDs are invalid"
+  commit_epoch="$(git -C "$SOURCE_CHECKOUT" show -s --format=%ct "$target_commit")"
+  [[ "$commit_epoch" =~ ^[0-9]+$ ]] || fail "target commit timestamp is invalid"
 
-# The nationwide Germany styles and persistent data aliases were validated
-# before the public no-op decision; reuse that proof for the build path.
-write_state "building" "$target_commit" "nationwide Germany basemap pre-build guard passed"
+  # The nationwide Germany styles and persistent data aliases were validated
+  # before the public no-op decision; reuse that proof for the build path.
+  write_state "building" "$target_commit" "nationwide Germany basemap pre-build guard passed"
 
-source_archive="$ARTIFACT_ROOT/source-$target_commit.tar"
-temporary_source="$source_archive.tmp.$$"
-git -C "$SOURCE_CHECKOUT" archive --format=tar --output="$temporary_source" "$target_commit"
-mv "$temporary_source" "$source_archive"
-temporary_source=""
-chmod 0444 "$source_archive"
-write_state "building" "$target_commit" "source archive exported"
+  source_archive="$ARTIFACT_ROOT/source-$target_commit.tar"
+  temporary_source="$source_archive.tmp.$$"
+  git -C "$SOURCE_CHECKOUT" archive --format=tar --output="$temporary_source" "$target_commit"
+  mv "$temporary_source" "$source_archive"
+  temporary_source=""
+  chmod 0444 "$source_archive"
+  write_state "building" "$target_commit" "source archive exported"
 
-temporary_artifact="$ARTIFACT_ROOT/.web-$target_commit.$$.tmp"
-(
-  ulimit -f 262144
-  docker run --rm \
-    --platform linux/amd64 \
-    --user "$build_uid:$build_gid" \
-    --cap-drop ALL \
-    --security-opt no-new-privileges \
-    --pids-limit 512 \
-    --memory 2g \
-    --cpus 2 \
-    --read-only \
-    --tmpfs /tmp:rw,exec,nosuid,nodev,size=1g,mode=1777 \
-    --tmpfs /workspace:rw,exec,nosuid,nodev,size=3g,mode=1777 \
-    --network bridge \
-    --mount "type=bind,src=$source_archive,dst=/source.tar,readonly" \
-    --workdir /workspace \
-    --env HOME=/tmp/home \
-    --env COREPACK_HOME=/tmp/corepack \
-    --env npm_config_cache=/tmp/npm-cache \
-    --env CI=true \
-    --env SOURCE_DATE_EPOCH="$commit_epoch" \
-    --env GIT_COMMIT_SHA="$target_commit" \
-    --env PUBLIC_BASEMAP_MODE=local-sovereign \
-    --env PUBLIC_BASEMAP_VARIANT=germany \
-    "$NODE_BUILD_IMAGE" \
-    sh -lc '{ actual_node="$(node --version)" && echo "production_node_version=$actual_node" && test "$actual_node" = v24.22.3 && /usr/bin/tar -xf /source.tar -C /workspace && cd /workspace/apps/web && mkdir -p "$HOME" "$COREPACK_HOME" "$npm_config_cache" /tmp/bin && corepack enable --install-directory /tmp/bin pnpm && export PATH="/tmp/bin:$PATH" && pnpm install --frozen-lockfile && pnpm build; } >&2 && exec /usr/bin/tar --sort=name --mtime="@$SOURCE_DATE_EPOCH" --owner=0 --group=0 --numeric-owner -czf - build'
-) > "$temporary_artifact"
-rm -f -- "$source_archive"
-source_archive=""
+  temporary_artifact="$ARTIFACT_ROOT/.web-$target_commit.$$.tmp"
+  (
+    ulimit -f 262144
+    docker run --rm \
+      --platform linux/amd64 \
+      --user "$build_uid:$build_gid" \
+      --cap-drop ALL \
+      --security-opt no-new-privileges \
+      --pids-limit 512 \
+      --memory 2g \
+      --cpus 2 \
+      --read-only \
+      --tmpfs /tmp:rw,exec,nosuid,nodev,size=1g,mode=1777 \
+      --tmpfs /workspace:rw,exec,nosuid,nodev,size=3g,mode=1777 \
+      --network bridge \
+      --mount "type=bind,src=$source_archive,dst=/source.tar,readonly" \
+      --workdir /workspace \
+      --env HOME=/tmp/home \
+      --env COREPACK_HOME=/tmp/corepack \
+      --env npm_config_cache=/tmp/npm-cache \
+      --env CI=true \
+      --env SOURCE_DATE_EPOCH="$commit_epoch" \
+      --env GIT_COMMIT_SHA="$target_commit" \
+      --env PUBLIC_BASEMAP_MODE=local-sovereign \
+      --env PUBLIC_BASEMAP_VARIANT=germany \
+      "$NODE_BUILD_IMAGE" \
+      sh -lc '{ actual_node="$(node --version)" && echo "production_node_version=$actual_node" && test "$actual_node" = v24.22.3 && /usr/bin/tar -xf /source.tar -C /workspace && cd /workspace/apps/web && mkdir -p "$HOME" "$COREPACK_HOME" "$npm_config_cache" /tmp/bin && corepack enable --install-directory /tmp/bin pnpm && export PATH="/tmp/bin:$PATH" && pnpm install --frozen-lockfile && pnpm build; } >&2 && exec /usr/bin/tar --sort=name --mtime="@$SOURCE_DATE_EPOCH" --owner=0 --group=0 --numeric-owner -czf - build'
+  ) > "$temporary_artifact"
+  rm -f -- "$source_archive"
+  source_archive=""
 fi
 
 [[ -s "$temporary_artifact" && ! -L "$temporary_artifact" ]] || fail "frontend build stream is missing or unsafe"

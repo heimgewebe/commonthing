@@ -489,6 +489,11 @@ class DeployExactCommitIntegrationTests(unittest.TestCase):
         run(self.privileged(["chown", f"root:{os.getgid()}", str(self.root)]))
         run(self.privileged(["chmod", "1770", str(self.root)]))
 
+    def assert_path_absent_as_root(self, path: Path) -> None:
+        # Keep the protected fixture permissions identical to production.
+        result = run(self.privileged(["test", "!", "-e", str(path)]), check=False)
+        self.assertEqual(result.returncode, 0, f"expected absent fixture path: {path}")
+
     def restore_test_ownership(self) -> None:
         if not self.root.exists():
             return
@@ -1566,7 +1571,7 @@ class DeployExactCommitIntegrationTests(unittest.TestCase):
             self.assertIn("verified web artifact cannot be reused", result.stderr)
             self.assertEqual(read(receipt_path), before)
             self.assertEqual(read(self.root / "weltgewebe-up.log"), calls)
-            self.assertFalse(archive.exists())
+            self.assert_path_absent_as_root(archive)
         else:
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertIn("production_reconcile=reuse_verified_artifact", result.stdout)
@@ -1819,7 +1824,7 @@ class DeployExactCommitIntegrationTests(unittest.TestCase):
         self.assertEqual(read(helper_path), helper)
         self.assertEqual(read(self.hold_file), grant)
         self.assertEqual(read(self.root / "weltgewebe-up.log"), calls)
-        self.assertFalse((self.state / "reconcile-receipts" / f"{self.commit}.json").exists())
+        self.assert_path_absent_as_root(self.state / "reconcile-receipts" / f"{self.commit}.json")
         self.restore_test_ownership()
 
     def test_reconciler_settles_successful_interrupted_helper_without_redeploy(self) -> None:
@@ -2152,7 +2157,7 @@ class DeployExactCommitIntegrationTests(unittest.TestCase):
             self.assertEqual(runtime["current"]["db"], before["db"])
             self.assertEqual(runtime["current"]["nats"], before["nats"])
             self.assertEqual(len(runtime["calls"]), 1)
-            self.assertFalse((self.state / "reconcile-receipts" / f"{self.commit}.json").exists())
+            self.assert_path_absent_as_root(self.state / "reconcile-receipts" / f"{self.commit}.json")
             self.restore_test_ownership()
             return
         if data_drift:
@@ -2209,7 +2214,7 @@ class DeployExactCommitIntegrationTests(unittest.TestCase):
         self.assertEqual(json.loads(read(self.hold_file)), grant)
         self.restore_test_ownership()
         self.assertFalse((self.hold_file.parent / "production-routine-release.json").exists())
-        self.assertFalse((self.state / "reconcile-receipts" / f"{self.commit}.json").exists())
+        self.assert_path_absent_as_root(self.state / "reconcile-receipts" / f"{self.commit}.json")
         self.assertFalse((self.root / "weltgewebe-up.log").exists())
 
     def test_direct_recovery_respects_pending_and_rolled_back_reconciler_attempts(self) -> None:
@@ -2232,7 +2237,7 @@ class DeployExactCommitIntegrationTests(unittest.TestCase):
                 self.assertIn("direct recovery must first settle", result.stderr)
                 self.assertEqual(read(pending), before)
                 self.assertFalse((self.root / "weltgewebe-up.log").exists())
-                self.assertFalse((self.state / "receipts" / f"{self.commit}.json").exists())
+                self.assert_path_absent_as_root(self.state / "receipts" / f"{self.commit}.json")
         self.restore_test_ownership()
 
     def test_reconciler_rejects_unbound_tempfail_without_supersession(self) -> None:

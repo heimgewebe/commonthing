@@ -1329,7 +1329,7 @@ prune_releases
         self.assertIn("build provenance is unattested", script)
         self.assertIn('"schema_version": 6', script)
         self.assertIn('"attestation_verified": verification.get', script)
-        self.assertIn('ln -sfn "receipts/$target_commit.json"', script)
+        self.assertIn('ln -sfn "receipts/$receipt_commit.json"', script)
         self.assertIn('chmod 0600 "$temporary_artifact"', script)
         self.assertIn('mv -T --no-clobber -- "$temporary_artifact" "$artifact"', script)
         self.assertIn('sync "$artifact" "$ARTIFACT_ROOT"', script)
