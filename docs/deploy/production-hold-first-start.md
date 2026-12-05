@@ -255,6 +255,13 @@ Aktivierung bleibt v1 unverändert wirksam.
   Release-Verzeichnisse vor Alters- und Mengenbereinigung. Ungültige Marker
   stoppen die Bereinigung; sie stellen keine Rückfallfreigabe dar.
   Root-HOLD und Deploymentlock bleiben respektiert.
+  Der erste ausführbare Rückfallpfad ist enger als das langfristige Ziel:
+  Nur unveränderte API-, Cargo-, Konfigurations-, Vertrags-, Policy-,
+  Backend-Build-/Startskript- und Compose-Eingaben sind automatisch
+  rückfallberechtigt. Gleichbleibende Migrationen allein reichen nicht.
+  Ausnahme-Releases behalten ihre verifizierten Webartefakte, aber erhalten
+  ohne echten Kompatibilitätsnachweis keine automatische Rückfallzusage.
+  Die vollständige versionsübergreifende Backend-Prüfung bleibt ausstehend.
 - Bestehende State-/Receipt-Ausgabe und unabhängigen Produktionswatcher nutzen:
   konkrete blockierende Bedingung, Zielidentity und Reparaturauftrag statt
   neuer Scheduler-/Queue-Wahrheit. Bureau-Intake-Reparatur

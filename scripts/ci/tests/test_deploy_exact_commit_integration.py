@@ -1950,7 +1950,14 @@ class DeployExactCommitIntegrationTests(unittest.TestCase):
     def test_reconciler_resumes_interrupted_rollback_after_recreate(self) -> None:
         self.exercise_runtime_rollback(data_drift=False, interruption="after")
 
-    def exercise_runtime_rollback(self, *, data_drift: bool, interruption: str = "") -> None:
+    def test_reconciler_does_not_restore_backend_change_with_same_migrations(self) -> None:
+        self.exercise_runtime_rollback(data_drift=False, backend_change=True)
+
+    def test_reconciler_does_not_restore_compose_change_with_same_migrations(self) -> None:
+        self.exercise_runtime_rollback(data_drift=False, compose_change=True)
+
+    def exercise_runtime_rollback(self, *, data_drift: bool, interruption: str = "",
+                                  backend_change: bool = False, compose_change: bool = False) -> None:
         import hashlib
         import sys
 
@@ -2111,6 +2118,13 @@ class DeployExactCommitIntegrationTests(unittest.TestCase):
         web = self.seed / "apps/web/src"
         web.mkdir(parents=True)
         (web / "next.ts").write_text("export const next = true;\n")
+        if backend_change:
+            source = self.seed / "apps/api/src/main.rs"
+            source.parent.mkdir(parents=True, exist_ok=True)
+            source.write_text("fn main() {}\n")
+        if compose_change:
+            (self.seed / "infra/compose/compose.vps.override.yml").write_text(
+                "services: {api: {environment: {EXAMPLE: changed}}}\n")
         run(["git", "add", "."], cwd=self.seed)
         run(["git", "commit", "-m", "failing compatible successor"], cwd=self.seed)
         run(["git", "push", "origin", "main"], cwd=self.seed)
@@ -2130,6 +2144,13 @@ class DeployExactCommitIntegrationTests(unittest.TestCase):
         record = json.loads(proof)
         runtime = json.loads(run(self.privileged(["cat", str(simulation)])).stdout)
         self.assertIn("rollback_baseline", record, result.stdout + result.stderr)
+        if backend_change or compose_change:
+            self.assertNotIn("runtime", record["rollback_baseline"])
+            self.assertEqual(record["result"], "deployment_failed")
+            self.assertEqual(runtime["calls"], [])
+            self.assertNotIn("weltgewebe-caddy:rollback", runtime["refs"])
+            self.restore_test_ownership()
+            return
         self.assertEqual(record["rollback_baseline"]["runtime"], before)
         self.assertEqual(runtime["current"]["nats"], before["nats"])
         if interruption:

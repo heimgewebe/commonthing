@@ -1450,17 +1450,9 @@ PY_ROLLBACK_LOCK
     "$expected_germany_artifact_size" "$expected_germany_range_sha" || return 1
   verify_public_schauwerk_runtime "$image" "$source" || return 1
   # The validation-only branch never rewrites either historical receipt.
-  local baseline base_tree target_tree
+  local baseline
   baseline="$(repair_observed_deployment_state "$proof" rollback-baseline "$base")" || return 1
-  # Exceptional migration-changing releases have no automatic application
-  # rollback. Retain the web evidence, but do not claim a recovery capability.
-  if base_tree="$(git -C "$SOURCE_CHECKOUT" rev-parse --verify "$base:apps/api/migrations" 2> /dev/null)" &&
-    target_tree="$(git -C "$SOURCE_CHECKOUT" rev-parse --verify "$target_commit:apps/api/migrations" 2> /dev/null)" &&
-    [[ "$base_tree" == "$target_tree" ]]; then
-    rollback_compose_runtime capture "$baseline" || return 1
-  else
-    printf '%s\n' "$baseline"
-  fi
+  rollback_compose_runtime capture "$baseline" || return 1
 }
 
 # Use the existing Compose project and previous release, not its full deploy
@@ -1587,13 +1579,32 @@ try:
     require(mode in {"capture", "restore"} and hex40.fullmatch(commit)
             and hex40.fullmatch(target) and commit != target, "invalid rollback request")
     git("merge-base", "--is-ancestor", commit, target)
-    # No automatic application rollback across any migration tree change.
+    # Until a real cross-version compatibility proof exists, allow automatic
+    # restoration only for unchanged backend build and persistence inputs.
+    # This is a conservative eligibility boundary, not a semantic proof of
+    # compatibility for arbitrary backend changes. Check again on restore.
+    backend_inputs = (
+        "apps/api", "Cargo.toml", "Cargo.lock", ".cargo", ".dockerignore",
+        "configs", "contracts", "policies", "toolchain.versions.yml",
+        "scripts/dev/generate-demo-data.sh", "scripts/dev/bootstrap-first-account.sh",
+        "scripts/ops/search-worker-loop.sh", "infra/compose",
+    )
     migration_path = "apps/api/migrations"
-    if (git("cat-file", "-t", f"{commit}:{migration_path}") != "tree"
-            or git("cat-file", "-t", f"{target}:{migration_path}") != "tree"
-            or git("rev-parse", f"{commit}:{migration_path}")
-               != git("rev-parse", f"{target}:{migration_path}")):
-        raise ValueError("migration trees differ")
+    has_migrations = all(
+        git("ls-tree", revision, "--", migration_path).startswith("040000 tree ")
+        for revision in (commit, target)
+    )
+    compatible_inputs = has_migrations and not git(
+        "diff", "--name-only", "--no-ext-diff", "--no-renames",
+        "--ignore-submodules=none", commit, target, "--", *backend_inputs,
+    )
+    if not compatible_inputs:
+        if mode == "capture":
+            # Preserve the verified web evidence without claiming runtime
+            # rollback authority for an exceptional release.
+            print(json.dumps(base, sort_keys=True))
+            raise SystemExit(0)
+        raise ValueError("backend inputs differ; refusing automatic rollback")
     release = trusted(trusted(releases, True) / commit, True)
     require(run(["git", "-C", str(release), "rev-parse", "HEAD"]) == commit,
             "rollback release identity differs")
