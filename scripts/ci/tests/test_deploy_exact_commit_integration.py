@@ -1956,8 +1956,15 @@ class DeployExactCommitIntegrationTests(unittest.TestCase):
     def test_reconciler_does_not_restore_compose_change_with_same_migrations(self) -> None:
         self.exercise_runtime_rollback(data_drift=False, compose_change=True)
 
+    def test_reconciler_restores_after_verified_forgejo_frontdoor_addition(self) -> None:
+        self.exercise_runtime_rollback(data_drift=False, edge_change=True)
+
+    def test_reconciler_refuses_writable_forgejo_frontdoor_addition(self) -> None:
+        self.exercise_runtime_rollback(data_drift=False, unsafe_edge_change=True)
+
     def exercise_runtime_rollback(self, *, data_drift: bool, interruption: str = "",
-                                  backend_change: bool = False, compose_change: bool = False) -> None:
+                                  backend_change: bool = False, compose_change: bool = False,
+                                  edge_change: bool = False, unsafe_edge_change: bool = False) -> None:
         import hashlib
         import sys
 
@@ -1966,7 +1973,8 @@ class DeployExactCommitIntegrationTests(unittest.TestCase):
         for rel, content in (
             ("apps/api/migrations/001.sql", "SELECT 1;\n"),
             ("infra/compose/compose.prod.yml", "services: {}\n"),
-            ("infra/compose/compose.vps.override.yml", "services: {}\n"),
+            ("infra/compose/compose.vps.override.yml",
+             json.dumps({"services": {"caddy": {"volumes": []}, "api": {"environment": {}}}})),
             ("scripts/ops/resolve_vps_public_bind.py", "print('127.0.0.1')\n"),
         ):
             path = self.seed / rel
@@ -2056,6 +2064,12 @@ class DeployExactCommitIntegrationTests(unittest.TestCase):
                 save()
                 sys.exit(0)
             if args[0] == "compose" and "config" in args:
+                if "--no-env-resolution" in args:
+                    assert "--no-interpolate" in args and "--no-path-resolution" in args
+                    files = [Path(args[i+1]) for i, value in enumerate(args) if value == "-f"]
+                    assert len(files) == 2 and files[1].name == "compose.vps.override.yml"
+                    print(files[1].read_text())
+                    sys.exit(0)
                 assert os.environ["WELTGEWEBE_API_STARTUP_MIGRATIONS"] == "verify-applied"
                 model = json.load(sys.stdin)
                 if "--hash" in args:
@@ -2122,9 +2136,18 @@ class DeployExactCommitIntegrationTests(unittest.TestCase):
             source = self.seed / "apps/api/src/main.rs"
             source.parent.mkdir(parents=True, exist_ok=True)
             source.write_text("fn main() {}\n")
-        if compose_change:
-            (self.seed / "infra/compose/compose.vps.override.yml").write_text(
-                "services: {api: {environment: {EXAMPLE: changed}}}\n")
+        if compose_change or edge_change or unsafe_edge_change:
+            path = self.seed / "infra/compose/compose.vps.override.yml"
+            model = json.loads(path.read_text())
+            if compose_change:
+                model["services"]["api"]["environment"]["EXAMPLE"] = "changed"
+            else:
+                model["services"]["caddy"]["volumes"].append({
+                    "type": "bind", "source": "/var/lib/forgejo-course/frontdoor",
+                    "target": "/run/forgejo-frontdoor", "read_only": not unsafe_edge_change,
+                    "bind": {"create_host_path": True},
+                })
+            path.write_text(json.dumps(model))
         run(["git", "add", "."], cwd=self.seed)
         run(["git", "commit", "-m", "failing compatible successor"], cwd=self.seed)
         run(["git", "push", "origin", "main"], cwd=self.seed)
@@ -2144,7 +2167,7 @@ class DeployExactCommitIntegrationTests(unittest.TestCase):
         record = json.loads(proof)
         runtime = json.loads(run(self.privileged(["cat", str(simulation)])).stdout)
         self.assertIn("rollback_baseline", record, result.stdout + result.stderr)
-        if backend_change or compose_change:
+        if backend_change or compose_change or unsafe_edge_change:
             self.assertNotIn("runtime", record["rollback_baseline"])
             self.assertEqual(record["result"], "deployment_failed")
             self.assertEqual(runtime["calls"], [])

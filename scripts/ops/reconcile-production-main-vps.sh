@@ -1469,6 +1469,7 @@ import stat
 import subprocess
 import sys
 import tarfile
+import tempfile
 from pathlib import Path
 
 mode, raw, target, checkout, releases, runtime_env, artifacts, validator = sys.argv[1:]
@@ -1579,6 +1580,48 @@ try:
     require(mode in {"capture", "restore"} and hex40.fullmatch(commit)
             and hex40.fullmatch(target) and commit != target, "invalid rollback request")
     git("merge-base", "--is-ancestor", commit, target)
+    def compatible_edge_compose():
+        changed = git("diff", "--name-only", "--no-ext-diff", "--no-renames",
+                      "--ignore-submodules=none", commit, target, "--", "infra/compose")
+        if not changed:
+            return True
+        if changed != "infra/compose/compose.vps.override.yml":
+            return False
+        # The first rollout adds a dedicated Forgejo frontdoor socket only.
+        # Compare native normalized models, not indentation or a path-level
+        # assumption. No host environment file is resolved or printed.
+        names = ("compose.prod.yml", "compose.vps.override.yml")
+        mount = {"type": "bind", "source": "/var/lib/forgejo-course/frontdoor",
+                 "target": "/run/forgejo-frontdoor", "read_only": True,
+                 "bind": {"create_host_path": True}}
+        try:
+            with tempfile.TemporaryDirectory(prefix="weltgewebe-edge-model-") as raw_dir:
+                directory = Path(raw_dir)
+                models = []
+                for revision in (commit, target):
+                    for name in names:
+                        path = "infra/compose/" + name
+                        require(git("ls-tree", revision, "--", path).startswith("100644 blob "),
+                                "unsafe Compose model source")
+                        (directory / name).write_text(git("show", f"{revision}:{path}") + "\n")
+                    models.append(json.loads(run([
+                        "docker", "compose", "-p", "weltgewebe-edge-model",
+                        "-f", str(directory / names[0]), "-f", str(directory / names[1]),
+                        "config", "--no-interpolate", "--no-env-resolution",
+                        "--no-path-resolution", "--format", "json",
+                    ], cwd=directory)))
+            before, after = models
+            old_edge = before["services"].pop("caddy")
+            new_edge = after["services"].pop("caddy")
+            old_volumes = old_edge.pop("volumes", [])
+            new_volumes = new_edge.pop("volumes", [])
+            return (before == after and old_edge == new_edge
+                    and mount not in old_volumes and new_volumes.count(mount) == 1
+                    and [item for item in new_volumes if item != mount] == old_volumes)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError,
+                subprocess.SubprocessError):
+            return False
+
     # Until a real cross-version compatibility proof exists, allow automatic
     # restoration only for unchanged backend build and persistence inputs.
     # This is a conservative eligibility boundary, not a semantic proof of
@@ -1587,7 +1630,7 @@ try:
         "apps/api", "Cargo.toml", "Cargo.lock", ".cargo", ".dockerignore",
         "configs", "contracts", "policies", "toolchain.versions.yml",
         "scripts/dev/generate-demo-data.sh", "scripts/dev/bootstrap-first-account.sh",
-        "scripts/ops/search-worker-loop.sh", "infra/compose",
+        "scripts/ops/search-worker-loop.sh", "scripts/weltgewebe-up",
     )
     migration_path = "apps/api/migrations"
     has_migrations = all(
@@ -1597,7 +1640,7 @@ try:
     compatible_inputs = has_migrations and not git(
         "diff", "--name-only", "--no-ext-diff", "--no-renames",
         "--ignore-submodules=none", commit, target, "--", *backend_inputs,
-    )
+    ) and compatible_edge_compose()
     if not compatible_inputs:
         if mode == "capture":
             # Preserve the verified web evidence without claiming runtime

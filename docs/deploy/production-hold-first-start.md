@@ -258,7 +258,10 @@ Aktivierung bleibt v1 unverändert wirksam.
   Der erste ausführbare Rückfallpfad ist enger als das langfristige Ziel:
   Nur unveränderte API-, Cargo-, Konfigurations-, Vertrags-, Policy-,
   Backend-Build-/Startskript- und Compose-Eingaben sind automatisch
-  rückfallberechtigt. Gleichbleibende Migrationen allein reichen nicht.
+  rückfallberechtigt. Die einzige eng begrenzte Compose-Ausnahme ist die
+  additive dedizierte schreibgeschützte Forgejo-Frontdoor-Einbindung: Das
+  native normalisierte Compose-Modell muss ansonsten vollständig identisch
+  bleiben. Gleichbleibende Migrationen allein reichen nicht.
   Ausnahme-Releases behalten ihre verifizierten Webartefakte, aber erhalten
   ohne echten Kompatibilitätsnachweis keine automatische Rückfallzusage.
   Die vollständige versionsübergreifende Backend-Prüfung bleibt ausstehend.
