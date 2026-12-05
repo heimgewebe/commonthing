@@ -16,6 +16,7 @@ import re
 import subprocess
 import sys
 import unicodedata
+from bisect import bisect_left
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable, Sequence
@@ -1092,6 +1093,650 @@ def _native_review_evidence(
     return accepted, blocking, stale, unauthorized, malformed
 
 
+# Native queue proof is deliberately separate from ordinary exact-head reviews.
+# Only the trusted review workflow requests it; no caller-supplied list
+# of equivalent bases is accepted by the CLI.
+MERGE_GROUP_BRANCH_RE = re.compile(
+    r"gh-readonly-queue/main/pr-([1-9][0-9]*)-([0-9a-f]{40})"
+)
+MAX_QUEUE_COMPARE_FILES = 299  # GitHub compare exposes at most 300 files.
+MAX_REVIEW_REUSE_BASES = 8
+
+
+@dataclass(frozen=True)
+class MergeGroupProof:
+    run_id: int
+    group_sha: str
+    base_sha: str
+    pr_number: int
+    head_sha: str
+    diff_sha256: str
+    reusable_bases: frozenset[str]
+
+
+def _queue_fail(message: str) -> None:
+    raise GovernanceError("merge group: " + message)
+
+
+def _queue_sha(value: Any) -> bool:
+    return isinstance(value, str) and SHA40_RE.fullmatch(value) is not None
+
+
+def _queue_compare_files(
+    comparison: dict[str, Any], *, base: str, head: str
+) -> list[dict[str, Any]]:
+    # Refuse paginated/truncated commit or file observations rather than
+    # interpreting an incomplete comparison as a disjoint change.
+    commits = comparison.get("commits")
+    files = comparison.get("files")
+    total = comparison.get("total_commits")
+    if (
+        comparison.get("status") != "ahead"
+        or (comparison.get("base_commit") or {}).get("sha") != base
+        or (comparison.get("merge_base_commit") or {}).get("sha") != base
+        or not isinstance(total, int)
+        or isinstance(total, bool)
+        or not isinstance(commits, list)
+        or not commits
+        or len(commits) != total
+        or commits[-1].get("sha") != head
+        or not isinstance(files, list)
+        or len(files) > MAX_QUEUE_COMPARE_FILES
+    ):
+        _queue_fail("incomplete or non-ancestor compare")
+    return files
+
+
+def _queue_file_identity(
+    files: Sequence[dict[str, Any]],
+) -> dict[str, tuple[str, str, str | None]]:
+    result: dict[str, tuple[str, str, str | None]] = {}
+    for entry in files:
+        name = entry.get("filename")
+        status = entry.get("status")
+        sha = entry.get("sha")
+        previous = entry.get("previous_filename")
+        if (
+            not isinstance(name, str)
+            or not name
+            or name in result
+            or status not in {"added", "removed", "modified", "renamed", "copied", "changed"}
+            or not _queue_sha(sha)
+            or (status in {"renamed", "copied"} and not isinstance(previous, str))
+            or (previous is not None and (not isinstance(previous, str) or not previous))
+        ):
+            _queue_fail("invalid or duplicate changed-file identity")
+        result[name] = (status, sha, previous)
+    return result
+
+
+def _queue_paths(files: Sequence[dict[str, Any]]) -> set[str]:
+    identities = _queue_file_identity(files)
+    return set(identities) | {
+        previous for _, _, previous in identities.values() if previous is not None
+    }
+
+
+def _queue_run_identity(
+    run: dict[str, Any], *, repository: str, run_id: int, expected_group_sha: str
+) -> tuple[str, int, str]:
+    branch = run.get("head_branch")
+    match = MERGE_GROUP_BRANCH_RE.fullmatch(branch) if isinstance(branch, str) else None
+    if (
+        run.get("id") != run_id
+        or run.get("event") != "merge_group"
+        or run.get("path") != ".github/workflows/ci.yml"
+        or run.get("status") != "completed"
+        or run.get("conclusion") != "success"
+        or (run.get("repository") or {}).get("full_name") != repository
+        or (run.get("head_repository") or {}).get("full_name") != repository
+        or not _queue_sha(expected_group_sha)
+        or run.get("head_sha") != expected_group_sha
+        or match is None
+    ):
+        _queue_fail("run is not the successful exact-repository CI merge group")
+    return branch, int(match.group(1)), match.group(2)
+
+
+# The recursive Git tree response must be complete and content-addressed.
+# This is only needed for a one-parent SQUASH group: two-parent MERGE
+# retains its existing exact parent, file and diff checks.
+MAX_QUEUE_TREE_ENTRIES = 20_000
+QUEUE_TREE_TIMEOUT = 15
+
+
+def _queue_tree_snapshot(
+    response: Any, *, root: str,
+) -> dict[str, tuple[str, str, str]]:
+    """Verify every recursive Git tree object, then return its leaf identities.
+
+    Include empty directory objects as leaves; otherwise directory identity
+    is implied by its children. No candidate file is read or executed.
+    """
+    if (
+        not isinstance(response, dict)
+        or response.get("sha") != root
+        or response.get("truncated") is not False
+        or not isinstance(response.get("tree"), list)
+        or len(response["tree"]) > MAX_QUEUE_TREE_ENTRIES
+        or not _queue_sha(root)
+    ):
+        _queue_fail("incomplete or unbound recursive tree")
+    entries: dict[str, tuple[str, str, str]] = {}
+    children: dict[str, list[str]] = {"": []}
+    allowed = {
+        ("040000", "tree"), ("100644", "blob"), ("100755", "blob"),
+        ("120000", "blob"), ("160000", "commit"),
+    }
+    for entry in response["tree"]:
+        if not isinstance(entry, dict):
+            _queue_fail("invalid recursive tree entry")
+        path, mode, kind, sha = (
+            entry.get("path"), entry.get("mode"), entry.get("type"), entry.get("sha")
+        )
+        if (
+            not isinstance(path, str)
+            or len(path) > 4096
+            or any(part in {"", ".", ".."} or "\x00" in part for part in path.split("/"))
+            or path in entries
+            or not isinstance(mode, str)
+            or not isinstance(kind, str)
+            or (mode, kind) not in allowed
+            or not _queue_sha(sha)
+        ):
+            _queue_fail("invalid or duplicate recursive tree entry")
+        entries[path] = (mode, kind, sha)
+        if kind == "tree":
+            children[path] = []
+    for path in entries:
+        parent = path.rpartition("/")[0]
+        if parent not in children:
+            _queue_fail("recursive tree omitted parent or contains path collision")
+        children[parent].append(path)
+    try:
+        for directory, paths in children.items():
+            items = []
+            for path in paths:
+                mode, kind, sha = entries[path]
+                name = path.rpartition("/")[2].encode("utf-8")
+                order = name + (b"/" if kind == "tree" else b"")
+                body = mode.lstrip("0").encode("ascii") + b" " + name + b"\0" + bytes.fromhex(sha)
+                items.append((order, body))
+            payload = b"".join(body for _, body in sorted(items))
+            actual = hashlib.sha1(
+                b"tree " + str(len(payload)).encode("ascii") + b"\0" + payload,
+                usedforsecurity=False,
+            ).hexdigest()
+            expected = root if not directory else entries[directory][2]
+            if actual != expected:
+                _queue_fail("recursive tree object hash mismatch")
+    except UnicodeError as exc:
+        raise GovernanceError("merge group: unsupported tree path encoding") from exc
+    return {
+        path: identity for path, identity in entries.items()
+        if identity[1] != "tree" or not children[path]
+    }
+
+
+def _queue_commit_tree(repository: str, sha: str) -> str:
+    commit = _queue_api(repository, f"git/commits/{sha}", timeout=QUEUE_TREE_TIMEOUT)
+    tree_object = commit.get("tree") if isinstance(commit, dict) else None
+    tree = tree_object.get("sha") if isinstance(tree_object, dict) else None
+    if not isinstance(commit, dict) or commit.get("sha") != sha or not _queue_sha(tree):
+        _queue_fail("commit tree identity unavailable")
+    return tree
+
+
+def _queue_changed_tree_paths(
+    left: dict[str, tuple[str, str, str]], right: dict[str, tuple[str, str, str]],
+) -> set[str]:
+    return {path for path in left.keys() | right.keys() if left.get(path) != right.get(path)}
+
+
+def _queue_tree_paths_overlap(left: set[str], right: set[str]) -> bool:
+    # Prefix conflicts include directory-to-file and gitlink transitions.
+    def contains_descendant(paths: set[str], candidates: set[str]) -> bool:
+        ordered = sorted(candidates)
+        for path in paths:
+            prefix = path + "/"
+            index = bisect_left(ordered, prefix)
+            if index < len(ordered) and ordered[index].startswith(prefix):
+                return True
+        return False
+
+    return bool(left & right or contains_descendant(left, right) or contains_descendant(right, left))
+
+
+def _verify_queue_squash_tree(
+    *, repository: str, base: str, head: str, group: str,
+    group_commit: dict[str, Any], pr_files: Sequence[dict[str, Any]],
+) -> None:
+    # GitHub's exact base...head compare identifies the PR's merge base,
+    # including a branch that is behind the group base. Its changed-file
+    # list is not used as a completeness proof: all four trees are verified.
+    compare = _queue_api(repository, f"compare/{base}...{head}", timeout=QUEUE_TREE_TIMEOUT)
+    if not isinstance(compare, dict):
+        _queue_fail("PR merge base unavailable")
+    ancestor_object = compare.get("merge_base_commit")
+    base_object = compare.get("base_commit")
+    ancestor = ancestor_object.get("sha") if isinstance(ancestor_object, dict) else None
+    if (
+        not isinstance(base_object, dict)
+        or base_object.get("sha") != base
+        or compare.get("status") not in ("ahead", "diverged")
+        or not _queue_sha(ancestor)
+    ):
+        _queue_fail("PR merge base unavailable")
+    # The group tree is bound to the same exact commit used for parent checks.
+    detail = group_commit.get("commit")
+    tree_object = detail.get("tree") if isinstance(detail, dict) else None
+    group_tree = tree_object.get("sha") if isinstance(tree_object, dict) else None
+    if group_commit.get("sha") != group or not _queue_sha(group_tree):
+        _queue_fail("group tree identity unavailable")
+    roots = {
+        sha: _queue_commit_tree(repository, sha)
+        for sha in dict.fromkeys((ancestor, base, head))
+    }
+    roots[group] = group_tree
+    snapshots = {
+        root: _queue_tree_snapshot(
+            _queue_api(repository, f"git/trees/{root}?recursive=1", timeout=QUEUE_TREE_TIMEOUT),
+            root=root,
+        )
+        for root in sorted(set(roots.values()))
+    }
+    original, current, proposed, combined = (
+        snapshots[roots[sha]] for sha in (ancestor, base, head, group)
+    )
+    pr_delta = _queue_changed_tree_paths(original, proposed)
+    base_delta = _queue_changed_tree_paths(original, current)
+    if (
+        not pr_delta
+        or not pr_delta <= _queue_paths(pr_files)
+        or _queue_tree_paths_overlap(pr_delta, base_delta)
+    ):
+        _queue_fail("SQUASH requires a complete disjoint PR tree delta")
+    expected = dict(current)
+    for path in pr_delta:
+        if path in proposed:
+            expected[path] = proposed[path]
+        else:
+            expected.pop(path, None)
+    if expected != combined:
+        _queue_fail("SQUASH combined tree differs from exact reviewed delta")
+
+
+def _verify_queue_delta(
+    *,
+    run: dict[str, Any],
+    repository: str,
+    run_id: int,
+    expected_group_sha: str,
+    bundle: Bundle,
+    pr: dict[str, Any],
+    commit: dict[str, Any],
+    ref: dict[str, Any],
+    pr_files: Sequence[dict[str, Any]],
+    comparison: dict[str, Any],
+    group_diff: bytes,
+) -> None:
+    branch, number, base = _queue_run_identity(
+        run, repository=repository, run_id=run_id, expected_group_sha=expected_group_sha
+    )
+    parents = [parent.get("sha") for parent in commit.get("parents", [])]
+    if (
+        number != bundle.pr_number
+        or pr.get("number") != number
+        or pr.get("state") != "open"
+        or pr.get("draft") is not False
+        or (pr.get("base") or {}).get("ref") != "main"
+        or ((pr.get("base") or {}).get("repo") or {}).get("full_name") != repository
+        or ((pr.get("head") or {}).get("repo") or {}).get("full_name") != repository
+        or (pr.get("base") or {}).get("sha") != base
+        or bundle.base_sha != base
+        or (pr.get("head") or {}).get("sha") != bundle.head_sha
+        or commit.get("sha") != expected_group_sha
+        # Only exact single-PR MERGE or SQUASH shapes; the latter also
+        # requires the independent complete combined-tree proof below.
+        or parents not in ([base, bundle.head_sha], [base])
+        or ref.get("ref") != "refs/heads/" + branch
+        or (ref.get("object") or {}).get("type") != "commit"
+        or (ref.get("object") or {}).get("sha") != expected_group_sha
+    ):
+        _queue_fail("PR, live queue ref or single-PR merge parents do not bind")
+    files = _queue_compare_files(comparison, base=base, head=expected_group_sha)
+    if (
+        not isinstance(pr_files, list)
+        or not 0 < len(pr_files) <= MAX_QUEUE_COMPARE_FILES
+        or pr.get("changed_files") != len(pr_files)
+        or set(_queue_file_identity(pr_files)) != set(bundle.stats.changed_files)
+        or _queue_file_identity(pr_files) != _queue_file_identity(files)
+        or not group_diff
+        or len(group_diff) > MAX_ARTIFACT_BYTES
+        or _sha256(group_diff) != bundle.diff_sha256
+    ):
+        _queue_fail("actual combined-tree delta differs from the reviewed PR")
+    if parents == [base]:
+        _verify_queue_squash_tree(
+            repository=repository, base=base, head=bundle.head_sha,
+            group=expected_group_sha, group_commit=commit, pr_files=pr_files,
+        )
+
+
+def _queue_reuse_candidates(
+    bundle: Bundle,
+    comments: Sequence[dict[str, Any]],
+    allowed_attesters: frozenset[str],
+) -> set[str]:
+    records = _evidence_blocks(comments)[0] + _forwarded_evidence_blocks(comments)[0]
+    bases = {
+        record["base_sha"]
+        for record in records
+        if _queue_sha(record.get("base_sha"))
+        and record.get("base_sha") != bundle.base_sha
+        and record.get("head_sha") == bundle.head_sha
+        and record.get("diff_sha256") == bundle.diff_sha256
+        and record.get("_author_association") in AUTHORIZED_ASSOCIATIONS
+        and str(record.get("_comment_author") or "").casefold() in allowed_attesters
+    }
+    if len(bases) > MAX_REVIEW_REUSE_BASES:
+        return set()  # exact-current-base evidence remains sufficient
+    return bases
+
+
+def _queue_reusable_bases(
+    *,
+    bundle: Bundle,
+    prior_comparisons: dict[str, dict[str, Any]],
+) -> frozenset[str]:
+    result = set()
+    for prior, comparison in prior_comparisons.items():
+        if not _queue_sha(prior) or prior == bundle.base_sha:
+            _queue_fail("invalid prior review base")
+        try:
+            files = _queue_compare_files(comparison, base=prior, head=bundle.base_sha)
+            paths = _queue_paths(files)
+        except _QUEUE_DISCOVERY_ERRORS:
+            # Do not combine a positive older review with an unknown older
+            # context that may contain a relevant negative verdict. Ordinary
+            # exact-current-base evaluation remains available.
+            return frozenset()
+        reviewed_paths = set(bundle.stats.changed_files) | set(bundle.stats.attention_files)
+        if paths.isdisjoint(reviewed_paths):
+            result.add(prior)
+    return frozenset(result)
+
+
+def _queue_api(
+    repository: str, endpoint: str, *, raw_diff: bool = False, timeout: int = 45,
+) -> Any:
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository):
+        _queue_fail("invalid repository")
+    command = ["gh", "api", "-H", "X-GitHub-Api-Version: 2022-11-28"]
+    if raw_diff:
+        command += ["-H", "Accept: application/vnd.github.diff"]
+    data = subprocess.check_output(
+        command + [f"repos/{repository}/{endpoint}"], timeout=timeout
+    )
+    if len(data) > MAX_ARTIFACT_BYTES:
+        _queue_fail("API response exceeds artifact limit")
+    return data if raw_diff else json.loads(data)
+
+
+MAX_ACTIVE_QUEUE_REFS = 8
+MAX_QUEUE_CI_RUNS = 20
+QUEUE_DISCOVERY_TIMEOUT = 10  # at most 9 calls, below the 3-minute resolver job limit
+
+
+def _positive_number(value: Any) -> int:
+    if isinstance(value, bool) or not re.fullmatch(r"[1-9][0-9]*", str(value)):
+        _queue_fail("invalid PR or CI run number")
+    return int(value)
+
+
+def _queue_target(
+    *, repository: str, run: dict[str, Any], ref: dict[str, Any], pr_number: int
+) -> dict[str, Any]:
+    run_id = _positive_number(run.get("id"))
+    group_sha = (ref.get("object") or {}).get("sha")
+    branch, number, _ = _queue_run_identity(
+        run, repository=repository, run_id=run_id, expected_group_sha=group_sha
+    )
+    if (
+        number != pr_number
+        or ref.get("ref") != "refs/heads/" + branch
+        or (ref.get("object") or {}).get("type") != "commit"
+    ):
+        _queue_fail("CI run does not bind the active PR group ref")
+    return {
+        "key": "group-" + group_sha,
+        "pr_number": pr_number,
+        "group_run_id": str(run_id),
+        "group_sha": group_sha,
+    }
+
+
+# API failures must never erase the ordinary PR status target. Only
+# validated repository-owned group refs can become failure-status targets.
+_QUEUE_DISCOVERY_ERRORS = (
+    GovernanceError, subprocess.SubprocessError, OSError, ValueError,
+    TypeError, AttributeError,
+)
+
+
+def _live_group_targets(
+    repository: str, pr_number: int,
+) -> tuple[list[dict[str, Any]], bool]:
+    """Observe bounded active groups, retaining known targets on API failure."""
+    prefix = f"gh-readonly-queue/main/pr-{pr_number}-"
+    refs = _queue_api(
+        repository, f"git/matching-refs/heads/{prefix}", timeout=QUEUE_DISCOVERY_TIMEOUT,
+    )
+    if not isinstance(refs, list) or len(refs) > MAX_ACTIVE_QUEUE_REFS:
+        _queue_fail("incomplete or excessive active group refs")
+    targets: list[dict[str, Any]] = []
+    observed: dict[str, dict[str, Any]] = {}
+    failed = False
+    for ref in refs:
+        if not isinstance(ref, dict):
+            failed = True
+            continue
+        name = ref.get("ref")
+        obj = ref.get("object")
+        branch = name.removeprefix("refs/heads/") if isinstance(name, str) else ""
+        match = MERGE_GROUP_BRANCH_RE.fullmatch(branch)
+        sha = obj.get("sha") if isinstance(obj, dict) else None
+        if (
+            match is None
+            or int(match.group(1)) != pr_number
+            or name != "refs/heads/" + branch
+            or not isinstance(obj, dict)
+            or obj.get("type") != "commit"
+            or not _queue_sha(sha)
+            or sha in observed
+        ):
+            failed = True
+            continue
+        observed[sha] = ref
+
+    for sha, ref in observed.items():
+        try:
+            runs = _queue_api(
+                repository,
+                f"actions/workflows/ci.yml/runs?event=merge_group&head_sha={sha}"
+                f"&per_page={MAX_QUEUE_CI_RUNS}",
+                timeout=QUEUE_DISCOVERY_TIMEOUT,
+            )
+            entries = runs.get("workflow_runs")
+            if (
+                not isinstance(entries, list)
+                or len(entries) != runs.get("total_count")
+                or len(entries) > MAX_QUEUE_CI_RUNS
+                or not all(isinstance(entry, dict) for entry in entries)
+            ):
+                _queue_fail("incomplete group CI run listing")
+            successful = [
+                run for run in entries
+                if run.get("status") == "completed" and run.get("conclusion") == "success"
+            ]
+            if successful:
+                run = max(successful, key=lambda entry: _positive_number(entry.get("id")))
+                targets.append(_queue_target(
+                    repository=repository, run=run, ref=ref, pr_number=pr_number
+                ))
+        except _QUEUE_DISCOVERY_ERRORS:
+            failed = True
+
+    if failed:
+        # A partial listing cannot authorize positive publication. All known
+        # exact group refs receive failure-only targets, even without CI IDs.
+        # Unknown refs cannot be addressed safely; the PR head is blocked too.
+        return [{
+            "key": "group-" + sha, "pr_number": pr_number,
+            "group_run_id": "", "group_sha": sha, "discovery_failed": "true",
+        } for sha in observed], True
+    return targets, False
+
+
+def resolve_review_targets(
+    *, repository: str, event_name: str, event: dict[str, Any],
+    dispatch_pr_number: str = "",
+) -> list[dict[str, Any]]:
+    """Resolve PR and group status targets from authenticated GitHub observations."""
+    if (event.get("repository") or {}).get("full_name") != repository:
+        _queue_fail("foreign event repository")
+    if event_name == "workflow_run":
+        payload = event.get("workflow_run") or {}
+        run_id = _positive_number(payload.get("id"))
+        group_sha = payload.get("head_sha")
+        try:
+            run = _queue_api(repository, f"actions/runs/{run_id}")
+            branch, pr_number, _ = _queue_run_identity(
+                run, repository=repository, run_id=run_id, expected_group_sha=group_sha
+            )
+            return [_queue_target(
+                repository=repository, run=run,
+                ref=_queue_api(repository, f"git/ref/heads/{branch}"), pr_number=pr_number
+            )]
+        except _QUEUE_DISCOVERY_ERRORS:
+            # Only a complete, authenticated workflow_run event can identify
+            # a failure-only group target when its live API observations fail.
+            # An invalid/ambiguous payload still fails without publishing.
+            _, pr_number, _ = _queue_run_identity(
+                payload, repository=repository, run_id=run_id,
+                expected_group_sha=group_sha,
+            )
+            return [{
+                "key": "group-" + group_sha, "pr_number": pr_number,
+                "group_run_id": "", "group_sha": group_sha,
+                "discovery_failed": "true",
+            }]
+    if event_name in {"pull_request_target", "pull_request_review"}:
+        pr_number = _positive_number((event.get("pull_request") or {}).get("number"))
+    elif event_name == "issue_comment":
+        issue = event.get("issue") or {}
+        if issue.get("pull_request") is None:
+            _queue_fail("comment does not belong to a PR")
+        pr_number = _positive_number(issue.get("number"))
+    elif event_name == "workflow_dispatch":
+        pr_number = _positive_number(dispatch_pr_number)
+    else:
+        _queue_fail("unsupported review target event")
+    pr_target = {
+        "key": f"pr-{pr_number}", "pr_number": pr_number,
+        "group_run_id": "", "group_sha": "",
+    }
+    try:
+        targets, failed = _live_group_targets(repository, pr_number)
+    except _QUEUE_DISCOVERY_ERRORS:
+        targets, failed = [], True
+    if failed:
+        # Do not let a previously green PR status survive a failed discovery.
+        # No positive group status may be inferred from absent observations.
+        pr_target["discovery_failed"] = "true"
+        print("merge group discovery incomplete; blocking known targets",
+              file=sys.stderr)
+    return [pr_target, *targets]
+
+
+def _command_resolve_review_targets(args: argparse.Namespace) -> int:
+    targets = resolve_review_targets(
+        repository=args.repository,
+        event_name=args.event_name,
+        event=_load_json(Path(args.event_file)),
+        dispatch_pr_number=args.dispatch_pr_number,
+    )
+    print("matrix=" + json.dumps({"include": targets}, separators=(",", ":")))
+    return 0
+
+
+
+def _observe_merge_group(
+    *,
+    repository: str,
+    run_id: int,
+    expected_group_sha: str,
+    bundle: Bundle,
+    pr_files: list[dict[str, Any]],
+    comments: Sequence[dict[str, Any]],
+    allowed_attesters: frozenset[str],
+) -> MergeGroupProof:
+    run = _queue_api(repository, f"actions/runs/{run_id}")
+    branch, number, base = _queue_run_identity(
+        run, repository=repository, run_id=run_id, expected_group_sha=expected_group_sha
+    )
+    pr = _queue_api(repository, f"pulls/{number}")
+    compare = f"compare/{base}...{expected_group_sha}"
+    _verify_queue_delta(
+        run=run,
+        repository=repository,
+        run_id=run_id,
+        expected_group_sha=expected_group_sha,
+        bundle=bundle,
+        pr=pr,
+        commit=_queue_api(repository, f"commits/{expected_group_sha}"),
+        ref=_queue_api(repository, f"git/ref/heads/{branch}"),
+        pr_files=pr_files,
+        comparison=_queue_api(repository, compare),
+        group_diff=_queue_api(repository, compare, raw_diff=True),
+    )
+    prior_comparisons = {}
+    try:
+        for prior in sorted(_queue_reuse_candidates(bundle, comments, allowed_attesters)):
+            prior_comparisons[prior] = _queue_api(repository, f"compare/{prior}...{base}")
+    except _QUEUE_DISCOVERY_ERRORS:
+        # Optional historical evidence must not block exact current reviews.
+        # Discard ALL reuse if any candidate base cannot be observed. The
+        # mandatory combined-tree and final live identity checks remain fatal.
+        prior_comparisons = {}
+    live_ref = _queue_api(repository, f"git/ref/heads/{branch}")
+    if (
+        live_ref.get("ref") != "refs/heads/" + branch
+        or (live_ref.get("object") or {}).get("type") != "commit"
+        or (live_ref.get("object") or {}).get("sha") != expected_group_sha
+    ):
+        _queue_fail("live queue ref changed during observation")
+    live_pr = _queue_api(repository, f"pulls/{number}")
+    if (
+        live_pr.get("state") != "open"
+        or live_pr.get("draft") is not False
+        or (live_pr.get("base") or {}).get("sha") != base
+        or (live_pr.get("head") or {}).get("sha") != bundle.head_sha
+    ):
+        _queue_fail("PR changed during observation")
+    return MergeGroupProof(
+        run_id=run_id,
+        group_sha=expected_group_sha,
+        base_sha=base,
+        pr_number=number,
+        head_sha=bundle.head_sha,
+        diff_sha256=bundle.diff_sha256,
+        reusable_bases=_queue_reusable_bases(
+            bundle=bundle, prior_comparisons=prior_comparisons
+        ),
+    )
+
+
 def evaluate_evidence(
     *,
     bundle: Bundle,
@@ -1101,7 +1746,13 @@ def evaluate_evidence(
     reviews: Sequence[dict[str, Any]] = (),
     pr_body: str | None = None,
     canonical_product_docs: frozenset[str] | None = None,
+    merge_group_proof: MergeGroupProof | None = None,
 ) -> dict[str, Any]:
+    review_bases = {bundle.base_sha}
+    if merge_group_proof is not None:
+        if (merge_group_proof.base_sha, merge_group_proof.pr_number, merge_group_proof.head_sha, merge_group_proof.diff_sha256) != (bundle.base_sha, bundle.pr_number, bundle.head_sha, bundle.diff_sha256):
+            _queue_fail("proof does not bind this review bundle")
+        review_bases.update(merge_group_proof.reusable_bases)
     if not allowed_attesters or any(
         not isinstance(login, str) or not GITHUB_LOGIN_RE.fullmatch(login)
         for login in allowed_attesters
@@ -1216,13 +1867,14 @@ def evaluate_evidence(
             or isinstance(schema_version, bool)
             or not isinstance(pr_number, int)
             or isinstance(pr_number, bool)
+            or not _queue_sha(record.get("base_sha"))
         ):
             malformed += 1
             continue
         if (
             schema_version != SCHEMA_VERSION
             or pr_number != bundle.pr_number
-            or record.get("base_sha") != bundle.base_sha
+            or record.get("base_sha") not in review_bases
             or record.get("head_sha") != bundle.head_sha
             or record.get("diff_sha256") != bundle.diff_sha256
             or str(record.get("risk_class", "")).upper() != risk_class
@@ -1340,12 +1992,13 @@ def evaluate_evidence(
             malformed += 1
             continue
         schema_version = record.get("schema_version")
-        if not isinstance(schema_version, int) or isinstance(schema_version, bool):
+        if (not isinstance(schema_version, int) or isinstance(schema_version, bool)
+                or not _queue_sha(record.get("base_sha"))):
             malformed += 1
             continue
         if (
             schema_version != SCHEMA_VERSION
-            or record.get("base_sha") != bundle.base_sha
+            or record.get("base_sha") not in review_bases
             or record.get("head_sha") != bundle.head_sha
             or record.get("diff_sha256") != bundle.diff_sha256
         ):
@@ -1377,26 +2030,36 @@ def evaluate_evidence(
         exact.append(record)
 
     latest: dict[tuple[str, str], dict[str, Any]] = {}
-    for record in exact:
-        key = (record["reviewer"].casefold(), record["review_axis"])
-        ordering = (
+    current_latest: dict[tuple[str, str], dict[str, Any]] = {}
+
+    def ordering(record: dict[str, Any]) -> tuple:
+        return (
             _github_timestamp(record.get("_updated_at")),
             int(record.get("_comment_id", 0)),
             int(record.get("_comment_index", 0)),
             int(record.get("_block_index", 0)),
         )
+
+    for record in exact:
+        key = (record["reviewer"].casefold(), record["review_axis"])
         previous = latest.get(key)
-        if previous is None:
+        if previous is None or ordering(record) >= ordering(previous):
             latest[key] = record
-            continue
-        previous_ordering = (
-            _github_timestamp(previous.get("_updated_at")),
-            int(previous.get("_comment_id", 0)),
-            int(previous.get("_comment_index", 0)),
-            int(previous.get("_block_index", 0)),
-        )
-        if ordering >= previous_ordering:
-            latest[key] = record
+        if record.get("base_sha") == bundle.base_sha:
+            previous_current = current_latest.get(key)
+            if previous_current is None or ordering(record) >= ordering(previous_current):
+                current_latest[key] = record
+
+    # A reused positive must never overrule a current-base negative or a
+    # PASS with unresolved findings, even when the older-base attestation
+    # is edited later. A later negative on a verified reusable base still
+    # blocks an earlier current-base PASS.
+    if merge_group_proof is not None:
+        for key, record in current_latest.items():
+            if (
+                record["verdict"] != "PASS" or record.get("findings_resolved") is not True
+            ) and latest[key]["verdict"] == "PASS":
+                latest[key] = record
 
     blocking = [record for record in latest.values() if record["verdict"] != "PASS"]
     if blocking:
@@ -1531,6 +2194,7 @@ def evaluate_evidence(
             "review_session": record.get("review_session"),
             "attester": record.get("_comment_author"),
             "comment_url": record.get("_comment_url"),
+            **({"reviewed_base_sha": record["base_sha"]} if merge_group_proof else {}),
         }
         for record in sorted(
             accepted,
@@ -1578,6 +2242,12 @@ def evaluate_evidence(
         "unauthorized_native_review_count": unauthorized_native,
         "malformed_native_review_count": malformed_native,
         "reasons": reasons,
+        **({"merge_group": {
+            "run_id": merge_group_proof.run_id,
+            "group_sha": merge_group_proof.group_sha,
+            "base_sha": merge_group_proof.base_sha,
+            "reusable_bases": sorted(merge_group_proof.reusable_bases),
+        }} if merge_group_proof else {}),
     }
 
 
@@ -1640,6 +2310,10 @@ def _evaluate_and_write(
     comments_file: Path,
     reviews_file: Path | None,
     authorities_file: Path,
+    merge_group_run_id: int | None = None,
+    merge_group_sha: str | None = None,
+    repository: str | None = None,
+    pr_files_file: Path | None = None,
 ) -> int:
     raw_comments = _load_json(comments_file)
     comments = _flatten_comments(raw_comments)
@@ -1650,14 +2324,31 @@ def _evaluate_and_write(
     trusted_product_docs = frozenset(
         canonical_product_docs_from_manifest_text(trusted_manifest)
     )
+    allowed_attesters = load_allowed_attesters(authorities_file)
+    merge_group_proof = None
+    if merge_group_run_id is not None:
+        if not repository or not merge_group_sha or pr_files_file is None:
+            _queue_fail("missing trusted materialized inputs")
+        merge_group_proof = _observe_merge_group(
+            repository=repository,
+            run_id=merge_group_run_id,
+            expected_group_sha=merge_group_sha,
+            bundle=bundle,
+            pr_files=_load_json(pr_files_file),
+            comments=comments,
+            allowed_attesters=allowed_attesters,
+        )
+    elif any(value is not None for value in (merge_group_sha, repository, pr_files_file)):
+        _queue_fail("partial merge group arguments")
     evaluation = evaluate_evidence(
         bundle=bundle,
         risk_class=risk_class,
         comments=comments,
         reviews=reviews,
-        allowed_attesters=load_allowed_attesters(authorities_file),
+        allowed_attesters=allowed_attesters,
         pr_body=pr_body,
         canonical_product_docs=trusted_product_docs,
+        merge_group_proof=merge_group_proof,
     )
     (output_dir / "evaluation.json").write_bytes(_canonical_json(evaluation))
     print(json.dumps(evaluation, sort_keys=True))
@@ -1712,6 +2403,10 @@ def _command_evaluate_materialized(args: argparse.Namespace) -> int:
             comments_file=Path(args.comments_file),
             reviews_file=Path(args.reviews_file) if args.reviews_file else None,
             authorities_file=Path(args.authorities_file),
+            merge_group_run_id=args.merge_group_run_id,
+            merge_group_sha=args.merge_group_sha,
+            repository=args.repository,
+            pr_files_file=Path(args.pr_files_file) if args.pr_files_file else None,
         )
     except Exception as exc:  # fail closed and preserve a machine-readable receipt
         _write_failure(output_dir, f"internal governance failure: {exc}")
@@ -1722,6 +2417,12 @@ def _command_evaluate_materialized(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     subparsers = parser.add_subparsers(dest="command", required=True)
+
+    resolve = subparsers.add_parser("resolve-review-targets")
+    resolve.add_argument("--repository", required=True)
+    resolve.add_argument("--event-name", required=True)
+    resolve.add_argument("--event-file", required=True)
+    resolve.add_argument("--dispatch-pr-number", default="")
 
     bundle = subparsers.add_parser("bundle")
     bundle.add_argument("--repo", required=True)
@@ -1753,11 +2454,17 @@ def build_parser() -> argparse.ArgumentParser:
             command.add_argument("--comments-file", required=True)
             command.add_argument("--reviews-file")
             command.add_argument("--authorities-file", required=True)
+            command.add_argument("--merge-group-run-id", type=int)
+            command.add_argument("--merge-group-sha")
+            command.add_argument("--repository")
+            command.add_argument("--pr-files-file")
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    if args.command == "resolve-review-targets":
+        return _command_resolve_review_targets(args)
     if args.command == "bundle":
         return _command_bundle(args)
     if args.command == "bundle-materialized":
