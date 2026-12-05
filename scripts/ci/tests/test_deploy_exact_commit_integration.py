@@ -1745,6 +1745,96 @@ class DeployExactCommitIntegrationTests(unittest.TestCase):
         self.assertEqual(verified["web_artifact_sha256"], digest)
         self.assertEqual(json.loads((self.state / "reconcile-receipts/last-verified.json").read_text()), verified)
 
+    def test_reconciler_binds_verified_legacy_rollback_baseline(self) -> None:
+        baseline = self.commit
+        initial = self.reconcile_stale_public_commit()
+        self.assertEqual(initial.returncode, 0, initial.stdout + initial.stderr)
+        receipt_path = self.state / "receipts" / f"{baseline}.json"
+
+        def read(path):
+            return run(self.privileged(["cat", str(path)])).stdout
+
+        before = read(receipt_path)
+        digest = json.loads(before)["web_artifact_sha256"]
+        archive = self.state / "artifacts" / f"web-{baseline}-{digest}.tar.gz"
+        legacy = self.state / "artifacts" / f"web-{baseline}.tar.gz"
+        run(self.privileged(["mv", str(archive), str(legacy)]))
+        run(self.privileged(["rm", str(self.state / "reconcile-receipts/last-verified.json")]))
+        run(self.privileged(["rm", str(self.root / "deploy-complete")]))
+        web = self.seed / "apps/web/src"
+        web.mkdir(parents=True)
+        (web / "next.ts").write_text("export const next = true;\n")
+        run(["git", "add", "."], cwd=self.seed)
+        run(["git", "commit", "-m", "next release"], cwd=self.seed)
+        run(["git", "push", "origin", "main"], cwd=self.seed)
+        self.commit = run(["git", "rev-parse", "HEAD"], cwd=self.seed).stdout.strip()
+        self.install_root_json(self.hold_file, {**self.hold_data, "commit": self.commit})
+        self.make_artifact()
+        # A corrupt legacy archive cannot become a recovery candidate.
+        held = legacy.with_suffix(".held")
+        run(self.privileged(["mv", str(legacy), str(held)]))
+        self.install_root_text(legacy, "corrupt")
+        calls = read(self.root / "weltgewebe-up.log")
+        refused = self.reconcile_stale_public_commit(
+            deploy_helper=self.bin / "forbidden-deploy",
+            extra_env={"PUBLIC_COMMIT": baseline},
+        )
+        self.assertNotEqual(refused.returncode, 0, refused.stdout + refused.stderr)
+        self.assertIn("rollback baseline archive is invalid", refused.stderr)
+        self.assertIn("cannot establish an exact rollback baseline", refused.stderr)
+        self.assertEqual(read(self.root / "weltgewebe-up.log"), calls)
+        self.assertEqual(read(receipt_path), before)
+        run(self.privileged(["mv", "-f", str(held), str(legacy)]))
+        failure = self.reconcile_stale_public_commit(
+            deploy_helper=self.bin / "tempfail-deploy",
+            extra_env={"PUBLIC_COMMIT": baseline},
+        )
+        self.assertNotEqual(failure.returncode, 0, failure.stdout + failure.stderr)
+        self.assertIn("unexplained temporary failure", failure.stderr)
+        pending = json.loads(read(self.state / "reconcile-receipts" / f"{self.commit}.json"))
+        self.assertEqual(pending["rollback_baseline"], {
+            "commit": baseline, "web_artifact_sha256": digest, "archive": legacy.name,
+        })
+        self.assertEqual(read(receipt_path), before)
+        self.restore_test_ownership()
+        self.assertFalse((self.state / "reconcile-receipts/last-verified.json").exists())
+        self.assertEqual(json.loads((self.state / "reconcile-receipts" / f"rollback-observed-{baseline}.json").read_text())["expected_commit"], baseline)
+
+    def test_reconciler_preserves_pending_predecessor_when_main_advances(self) -> None:
+        predecessor = self.commit
+        grant = {**self.hold_data, "routine_web_releases": True}
+        self.install_root_json(self.hold_file, grant)
+        failure = self.reconcile_stale_public_commit(
+            deploy_helper=self.bin / "tempfail-deploy"
+        )
+        self.assertNotEqual(failure.returncode, 0)
+        pending = self.state / "reconcile-receipts" / f"{predecessor}.json"
+
+        def read(path):
+            return run(self.privileged(["cat", str(path)])).stdout
+
+        before = read(pending)
+        self.assertEqual(json.loads(before)["result"], "deployment_failed")
+        # A newer, otherwise ordinary UI commit must not replace the grant
+        # while the original invocation still needs recovery.
+        web = self.seed / "apps/web/src"
+        web.mkdir(parents=True)
+        (web / "next.ts").write_text("export const next = true;\n")
+        run(["git", "add", "."], cwd=self.seed)
+        run(["git", "commit", "-m", "ordinary successor"], cwd=self.seed)
+        run(["git", "push", "origin", "main"], cwd=self.seed)
+        self.commit = run(["git", "rev-parse", "HEAD"], cwd=self.seed).stdout.strip()
+        retry = self.reconcile_stale_public_commit(deploy_helper=self.bin / "forbidden-deploy")
+        self.assertNotEqual(retry.returncode, 0, retry.stdout + retry.stderr)
+        self.assertIn(f"unsettled predecessor {predecessor}", retry.stderr)
+        self.assertIn("no successor admission", retry.stderr)
+        self.assertEqual(read(pending), before)
+        self.assertEqual(json.loads(read(self.hold_file)), grant)
+        self.restore_test_ownership()
+        self.assertFalse((self.hold_file.parent / "production-routine-release.json").exists())
+        self.assertFalse((self.state / "reconcile-receipts" / f"{self.commit}.json").exists())
+        self.assertFalse((self.root / "weltgewebe-up.log").exists())
+
     def test_reconciler_rejects_unbound_tempfail_without_supersession(self) -> None:
         result = self.reconcile_stale_public_commit(
             deploy_helper=self.bin / "tempfail-deploy"

@@ -46,6 +46,7 @@ target_commit=""
 artifact_sha=""
 state_result=""
 deploy_invocation_id=""
+rollback_baseline=""
 
 fail() {
   echo "ERROR: $*" >&2
@@ -556,7 +557,7 @@ write_state() {
   local detail="${3:-}"
   [[ -n "$target_commit" ]] || return 0
   local receipt="$RECEIPT_ROOT/$target_commit.json"
-  run_ops_python "$receipt" "$target_commit" "$result" "$artifact_sha" "$observed_main" "$detail" "${deploy_invocation_id:-}" << 'PY'
+  run_ops_python "$receipt" "$target_commit" "$result" "$artifact_sha" "$observed_main" "$detail" "${deploy_invocation_id:-}" "${rollback_baseline:-}" << 'PY'
 import json
 import os
 import secrets
@@ -586,6 +587,18 @@ if payload["result"] in {"deploying", "deployment_failed"}:
             or not re.fullmatch(r"[0-9a-f]{64}", sys.argv[7])):
         raise SystemExit("unsettled deployment state lacks exact invocation identity")
     payload["deploy_invocation_id"] = sys.argv[7]
+    if sys.argv[8]:
+        base = json.loads(sys.argv[8])
+        if (set(base) != {"commit", "web_artifact_sha256", "archive"}
+                or not re.fullmatch(r"[0-9a-f]{40}", base["commit"])
+                or base["commit"] == payload["target_commit"]
+                or not re.fullmatch(r"[0-9a-f]{64}", base["web_artifact_sha256"])
+                or base["archive"] not in {
+                    f"web-{base['commit']}.tar.gz",
+                    f"web-{base['commit']}-{base['web_artifact_sha256']}.tar.gz",
+                }):
+            raise SystemExit("rollback baseline identity is invalid")
+        payload["rollback_baseline"] = base
 # The per-commit receipt is mutable progress, including on a later no-op.
 # Preserve the last fully verified deployment separately. An observation
 # of matching version strings is not a verified deployment.
@@ -681,6 +694,46 @@ if receipt is not None:
             raise SystemExit(blocked)
         print(digest, invocation)
 PY_UNSETTLED_DEPLOY
+}
+
+# An unresolved invocation survives advancement of main. Check before
+# admitting a successor: the single current routine grant must not be
+# replaced while the preceding production effects remain unsettled.
+require_no_other_unsettled_target() {
+  local commit="$1"
+  run_ops_python "$RECEIPT_ROOT" "$commit" << 'PY_OTHER_UNSETTLED'
+import os
+import re
+import sys
+from pathlib import Path
+sys.path.insert(0, os.environ["WELTGEWEBE_OPS_SCRIPT_DIR"])
+from weltgewebe_secure_receipt_io import read_secure_json, validate_secure_directory
+
+directory = Path(sys.argv[1])
+commit = sys.argv[2]
+if not re.fullmatch(r"[0-9a-f]{40}", commit):
+    raise SystemExit("successor commit is invalid")
+if not directory.exists() and not directory.is_symlink():
+    raise SystemExit(0)  # initial deployment has no receipt directory
+validate_secure_directory(directory)
+for path in sorted(directory.iterdir()):
+    if not re.fullmatch(r"[0-9a-f]{40}\.json", path.name) or path.stem == commit:
+        continue
+    receipt = read_secure_json(path)
+    if receipt.get("result") not in {"deploying", "deployment_failed"}:
+        continue
+    if (type(receipt.get("schema_version")) is not int
+            or receipt["schema_version"] != 3
+            or receipt.get("target_commit") != path.stem
+            or receipt.get("lock_domain") != "weltgewebe-production-deployment-v1"
+            or receipt.get("lock_owner_entrypoint") != "reconciler"
+            or not isinstance(receipt.get("web_artifact_sha256"), str)
+            or not re.fullmatch(r"[0-9a-f]{64}", receipt["web_artifact_sha256"])
+            or not isinstance(receipt.get("deploy_invocation_id"), str)
+            or not re.fullmatch(r"[0-9a-f]{64}", receipt["deploy_invocation_id"])):
+        raise SystemExit("unsettled predecessor receipt identity is invalid")
+    raise SystemExit(f"unsettled predecessor {path.stem}; recovery or settlement required")
+PY_OTHER_UNSETTLED
 }
 
 read_deploy_terminal_result() {
@@ -810,8 +863,9 @@ PY
 repair_observed_deployment_state() {
   local verification_receipt="$1"
   local deployment_receipt="$DEPLOY_RECEIPT_ROOT/$target_commit.json"
+  local verification_mode="${2:-repair}"
 
-  run_ops_python "$verification_receipt" "$deployment_receipt" "$target_commit" << 'PY'
+  run_ops_python "$verification_receipt" "$deployment_receipt" "$target_commit" "$verification_mode" "${ARTIFACT_ROOT:-}" << 'PY' || return 1
 import json
 import os
 import secrets
@@ -820,12 +874,13 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 sys.path.insert(0, os.environ["WELTGEWEBE_OPS_SCRIPT_DIR"])
-from weltgewebe_secure_receipt_io import (SecureMetadataError, SecurePayloadError, read_secure_json, write_secure_json)
+from weltgewebe_secure_receipt_io import (SecureMetadataError, SecurePayloadError, read_secure_json, validate_secure_directory, write_secure_json)
 
 MAX_RECEIPT_BYTES = 1048576
 verification_path = Path(sys.argv[1])
 deployment_path = Path(sys.argv[2])
 commit = sys.argv[3]
+verification_mode = sys.argv[4]
 
 
 try:
@@ -1163,6 +1218,39 @@ api = verification["api"]
 assert isinstance(frontend, dict)
 assert isinstance(api, dict)
 
+if verification_mode == "rollback-baseline":
+    # The existing helper's actual terminal proof is mandatory. A fresh
+    # public version declaration by itself cannot establish rollback bytes.
+    if not is_current_verified_receipt(existing) or existing["result"] != "verified":
+        raise SystemExit("rollback baseline lacks verified deployment receipt")
+    import hashlib
+    digest = existing["web_artifact_sha256"]
+    root = Path(sys.argv[5])
+    validate_secure_directory(root)
+    archive = root / f"web-{commit}-{digest}.tar.gz"
+    if not archive.exists() and not archive.is_symlink():
+        archive = root / f"web-{commit}.tar.gz"
+    def identity(metadata):
+        return (metadata.st_dev, metadata.st_ino, metadata.st_size,
+                metadata.st_mode, metadata.st_uid, metadata.st_nlink,
+                metadata.st_mtime_ns, metadata.st_ctime_ns)
+    try:
+        fd = os.open(archive, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            before = os.fstat(stream.fileno())
+            if (not stat.S_ISREG(before.st_mode) or before.st_uid != 0
+                    or before.st_nlink != 1 or before.st_mode & 0o022):
+                raise ValueError("unsafe archive metadata")
+            if (hashlib.file_digest(stream, "sha256").hexdigest() != digest
+                    or identity(os.fstat(stream.fileno())) != identity(before)
+                    or identity(archive.lstat()) != identity(before)):
+                raise ValueError("archive bytes or identity differ")
+    except (OSError, ValueError) as exc:
+        raise SystemExit(f"rollback baseline archive is invalid: {exc}") from exc
+    print(json.dumps({"commit": commit, "web_artifact_sha256": digest,
+                      "archive": archive.name}, sort_keys=True))
+    raise SystemExit(0)
+
 if is_current_verified_receipt(existing) and existing.get("result") == "verified":
     raise SystemExit(0)
 if is_current_limited_receipt(existing, artifact_tree):
@@ -1206,6 +1294,7 @@ payload = {
 }
 write_secure_json(deployment_path, payload)
 PY
+  [[ "$verification_mode" == "rollback-baseline" ]] && return 0
 
   ln -sfn "receipts/$target_commit.json" "$STATE_ROOT/current.json"
 
@@ -1246,6 +1335,51 @@ PY
     fi
     ln -sfn "$candidate_real" "$STATE_ROOT/current-release"
   fi
+}
+
+# Bind the previous release before modifying the new one. Legacy deployments
+# need no synthetic last-verified record: their real helper receipt plus
+# fresh complete readback and the retained exact archive are sufficient.
+capture_verified_rollback_baseline() {
+  local marker="$STATE_ROOT/current-release"
+  local release root base mode style_sha dark_sha runtime_identity image source proof
+  if [[ ! -e "$marker" && ! -L "$marker" ]]; then
+    return 0  # first deployment has no previous application release
+  fi
+  [[ -L "$marker" ]] || return 1
+  root="$(realpath -e -- "$RELEASE_ROOT")" || return 1
+  release="$(realpath -e -- "$marker")" || return 1
+  base="${release##*/}"
+  [[ "${release%/*}" == "$root" && "$base" =~ ^[0-9a-f]{40}$ &&
+      -d "$release" && ! -L "$release" ]] || return 1
+  [[ "$base" != "$target_commit" ]] || return 0
+  [[ "$(stat --format=%u "$release")" == 0 ]] || return 1
+  mode="$(stat --format=%a "$release")" || return 1
+  (((8#$mode & 022) == 0)) || return 1
+  [[ "$(git -C "$release" rev-parse HEAD)" == "$base" ]] || return 1
+  git -C "$release" diff --quiet --no-ext-diff --ignore-submodules -- || return 1
+  git -C "$release" diff --cached --quiet --no-ext-diff --ignore-submodules -- || return 1
+  git -C "$SOURCE_CHECKOUT" merge-base --is-ancestor "$base" "$target_commit" || return 1
+  style_sha="$(git -C "$SOURCE_CHECKOUT" show "$base:map-style/style-germany.json" | sha256sum | awk '{print $1}')" || return 1
+  dark_sha="$(git -C "$SOURCE_CHECKOUT" show "$base:map-style/style-germany-dark.json" | sha256sum | awk '{print $1}')" || return 1
+  runtime_identity="$(run_ops_python "$AUTHORIZER" "$SOURCE_CHECKOUT" "$base" << 'PY_ROLLBACK_LOCK'
+import runpy
+import sys
+from pathlib import Path
+reader = runpy.run_path(sys.argv[1])["read_locked_image_identity"]
+lock = reader(Path(sys.argv[2]), sys.argv[3])
+print(lock["image_repository"] + "@" + lock["image_digest"], lock["source_commit"])
+PY_ROLLBACK_LOCK
+)" || return 1
+  read -r image source <<< "$runtime_identity"
+  proof="$RECEIPT_ROOT/rollback-observed-$base.json"
+  "$LIVE_VERIFIER" --expected-commit "$base" --frontend-url "$FRONTEND_URL" \
+    --api-url "$API_URL" --output "$proof" || return 1
+  verify_public_germany_basemap_delivery "$base" "$style_sha" "$dark_sha" \
+    "$expected_germany_artifact_size" "$expected_germany_range_sha" || return 1
+  verify_public_schauwerk_runtime "$image" "$source" || return 1
+  # The validation-only branch never rewrites either historical receipt.
+  (target_commit="$base"; repair_observed_deployment_state "$proof" rollback-baseline)
 }
 
 is_terminal_success_state() {
@@ -1832,6 +1966,8 @@ if ! approval_error="$(python3 -I "$AUTHORIZER" --commit "$preflight_main" 2>&1)
     fail "routine admission requires the existing production deployment lock"
   acquire_production_lock
   routine_lock_held=true
+  require_no_other_unsettled_target "$preflight_main" ||
+    fail "previous deployment is not settled; no successor admission"
   if ! git -C "$SOURCE_CHECKOUT" cat-file -e "$preflight_main^{commit}" 2> /dev/null; then
     git -C "$SOURCE_CHECKOUT" fetch --no-write-fetch-head --no-tags \
       --no-auto-gc --no-recurse-submodules origin "$preflight_main" ||
@@ -1864,6 +2000,8 @@ install -d -o root -g root -m 0700 "$DEPLOY_RECEIPT_ROOT/contention"
 install -d -o root -g root -m 0755 "$RELEASE_ROOT"
 if [[ "$routine_lock_held" != true ]]; then
   acquire_production_lock
+  require_no_other_unsettled_target "$preflight_main" ||
+    fail "previous deployment is not settled; no successor attempt"
 fi
 prune_deploy_contention_receipts
 
@@ -1873,6 +2011,11 @@ available_kib="$(df -Pk "$ARTIFACT_ROOT" | awk 'NR==2 {print $4}')"
 
 target_commit="$(fetch_main)"
 [[ "$target_commit" =~ ^[0-9a-f]{40}$ ]] || fail "origin/main did not resolve to a full commit"
+# Main may advance between the preflight and lock-held fetch.
+if [[ "$target_commit" != "$preflight_main" ]] && ! require_no_other_unsettled_target "$target_commit"; then
+  target_commit=""
+  fail "previous deployment is not settled; no successor attempt"
+fi
 if ! settlement_identity="$(require_settled_target "$target_commit" settle)"; then
   # The EXIT trap must not replace the very evidence that stopped the retry.
   target_commit=""
@@ -2104,6 +2247,8 @@ fi
 python3 -I "$AUTHORIZER" --commit "$target_commit" \
   --image-digest "${expected_schauwerk_image_ref##*@}" ||
   fail "production HOLD was withdrawn before build-cache or release mutation"
+rollback_baseline="$(capture_verified_rollback_baseline)" ||
+  fail "previous live release cannot establish an exact rollback baseline"
 ensure_production_build_disk_headroom "$target_commit"
 
 build_uid="$(id -u "$BUILD_USER")"

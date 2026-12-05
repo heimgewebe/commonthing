@@ -214,7 +214,8 @@ class ProductionReconcilerContractTests(unittest.TestCase):
         self.assertIn("WELTGEWEBE_FRONTEND_BASEMAP_DARK_STYLE_URL", script)
         self.assertIn("WELTGEWEBE_FRONTEND_BASEMAP_PMTILES_URL", script)
         self.assertIn("verify_public_germany_basemap_delivery", script)
-        self.assertEqual(script.count("verify_public_germany_basemap_delivery"), 3)
+        self.assertEqual(script.count("verify_public_germany_basemap_delivery"), 4)
+        self.assertIn('verify_public_germany_basemap_delivery "$base" "$style_sha" "$dark_sha"', script)
         self.assertIn(
             "<< 'PY_PUBLIC_BASEMAP_IDENTITY' || return 1", script
         )
@@ -235,7 +236,8 @@ class ProductionReconcilerContractTests(unittest.TestCase):
         self.assertIn("weltgewebe-schauwerk-runtime-lock.v1", script)
         self.assertIn("ghcr.io/heimgewebe/schauwerk-schaubild", script)
         self.assertIn("verify_public_schauwerk_runtime", script)
-        self.assertEqual(script.count("verify_public_schauwerk_runtime"), 3)
+        self.assertEqual(script.count("verify_public_schauwerk_runtime"), 4)
+        self.assertIn('verify_public_schauwerk_runtime "$image" "$source"', script)
         self.assertIn("org.opencontainers.image.revision", script)
         self.assertIn("org.opencontainers.image.source", script)
         self.assertIn('"$expected_schauwerk_source_commit"', script)
