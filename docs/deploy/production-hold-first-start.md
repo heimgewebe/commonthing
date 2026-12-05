@@ -100,6 +100,20 @@ Restore-Evidenz) und lokale Backup- und Restore-Belege (26 beziehungsweise
 GitHub-Störung, fehlende CI, Scope- oder Recovery-Abweichung lassen den alten
 Stand aktiv; besondere Releases benötigen weiterhin eine exakte Entscheidung.
 
+Für reguläre Schaubild-Folgereleases kann der Root-Operator zusätzlich
+`"routine_schaubild_releases": true` in derselben Freigabe setzen. Die bisherige
+UI-Freigabe allein erlaubt weiterhin keinen anderen OCI-Digest. Der neue
+Opt-in erlaubt innerhalb des bestehenden UI-Scopes zusätzlich die reguläre
+Änderung des unveränderlichen Renderer-Locks; Backend-, Migrations-, CI-,
+Runtime- und Autoritätsänderungen bleiben ausgeschlossen. Bei geändertem
+Digest muss der exakte Producer-Lauf samt Build-/Publish-Jobs und die
+Registry-Identität erfolgreich verifiziert sein. Das V3-Routine-Receipt
+bindet diese Evidenz und den tatsächlichen Ziel-Digest an denselben Root-Grant;
+der Grant selbst bleibt unverändert. V2 bleibt für den unveränderten
+Renderer gültig. Entzug oder Änderung des Grants invalidiert beide.
+Der Opt-in ist eine einmalige Operatorentscheidung, keine erneute Freigabe
+pro Renderer-Release; seine produktive Adoption steht aus.
+
 Die automatisch erzeugte, root-eigene Datei
 `/etc/weltgewebe/production-routine-release.json` bindet genau einen Zielcommit
 und den exakten CI-Lauf, Attempt und Gate-Job sowie die Hashes des adoptierten
@@ -241,6 +255,51 @@ Aktivierung bleibt v1 unverändert wirksam.
   Release-Verzeichnisse vor Alters- und Mengenbereinigung. Ungültige Marker
   stoppen die Bereinigung; sie stellen keine Rückfallfreigabe dar.
   Root-HOLD und Deploymentlock bleiben respektiert.
+  Der erste ausführbare Rückfallpfad ist enger als das langfristige Ziel:
+  Nur unveränderte API-, Cargo-, Konfigurations-, Vertrags-, Policy-,
+  Backend-Build-/Startskript- und Compose-Eingaben sind automatisch
+  rückfallberechtigt. Die einzige eng begrenzte Compose-Ausnahme ist die
+  additive dedizierte schreibgeschützte Forgejo-Frontdoor-Einbindung: Das
+  native normalisierte Compose-Modell muss ansonsten vollständig identisch
+  bleiben. Gleichbleibende Migrationen allein reichen nicht.
+  Ausnahme-Releases behalten ihre verifizierten Webartefakte, aber erhalten
+  ohne echten Kompatibilitätsnachweis keine automatische Rückfallzusage.
+  Alte verifizierte direkte Schema-4-Receipts werden für die Archivprüfung
+  im Speicher validiert, nicht umgeschrieben. Eine fehlgeschlagene öffentliche
+  Prüfung des alten Releases entzieht die automatische Rückfallzusage, sperrt
+  aber keinen ansonsten autorisierten korrigierenden Nachfolger. Auch
+  fehlende historische Helper-Receipts oder nicht mehr vorhandene Archive
+  entziehen lediglich die Rückfallzusage; bei Reparatur derselben Version
+  ohne erhaltenes Archiv wird der exakt autorisierte Quellstand neu gebaut.
+  Ein veränderter vorheriger Worktree, fehlende Vorfahrenbeziehung oder
+  abweichende laufende Image-Referenz liefert keine automatische Runtime-
+  Rückfallzusage. Unsichere Quellen, fehlerhafte Receipt-Identitäten oder
+  vorhandene beschädigte Archive bleiben Fehler. Ein belegter Konflikt
+  am bestehenden Compose-Lock bleibt ein temporäres Hindernis.
+  Die vollständige versionsübergreifende Backend-Prüfung bleibt ausstehend.
+
+  Bleibt ein früherer Deploy-Aufruf ohne automatisch auflösbaren Rückfall
+  offen, kann der bereits autorisierte Produktions-Root-Operator den
+  vorhandenen direkten Deploy-Helfer mit `--recover-pending` aufrufen.
+  Zuvor den tatsächlichen Runtime-/Datenzustand prüfen und erforderliche
+  unabhängige Recovery durchführen. Der bestehende Aufruf mit exaktem
+  aktuell freigegebenem Main, geprüftem Webarchiv und SHA-256 bleibt
+  unverändert; die Option wählt unter dem Produktionslock genau einen
+  offenen Aufruf oder den ausdrücklich freigegebenen, zuvor zurückgerollten
+  Zielcommit. Eine abgeleitete Routinefreigabe genügt nicht. Vor Migration
+  und Anwendungsänderung bindet dasselbe Receipt den manuellen Recovery-
+  Versuch als `direct_recovery_pending`, unter Erhalt der ursprünglichen
+  Aufrufidentität und der Rückfallbasis. Ein Prozessabbruch, Fehler oder
+  Main-Wechsel lässt diese explizite Recovery offen; der Timer darf
+  insbesondere keinen alten, möglicherweise inkompatiblen Rollback
+  ausführen. Nach Zustandsprüfung kann der Root-Operator die direkte
+  Recovery mit dem aktuell exakt freigegebenen Ziel fortsetzen.
+  Erst nach erfolgreichem direktem Deploy-Readback und erneuter Prüfung
+  der Root-Freigabe wird derselbe Nachweis als
+  `settled_by_direct_recovery` mit der Identität des Recovery-Receipts
+  abgeschlossen. Kein automatischer DB-Restore, keine neue Freigabedatei,
+  keine Freigabe durch den Kandidaten selbst. Der vollständige öffentliche
+  Produktionsreadback bleibt anschließend erforderlich.
 - Bestehende State-/Receipt-Ausgabe und unabhängigen Produktionswatcher nutzen:
   konkrete blockierende Bedingung, Zielidentity und Reparaturauftrag statt
   neuer Scheduler-/Queue-Wahrheit. Bureau-Intake-Reparatur
@@ -384,7 +443,8 @@ Image-Pull in den Container-Daemon oder neuer Credential-Pfad; keine
 Releaseentscheidung. Der Nachweis umfasst keine Layer-Wiederherstellung
 und keine signierte Run-zu-Digest-Attestierung: Workflow-Erfolg und
 Registry-Identität sind getrennt beobachtete Fakten. Der Nachweis erweitert
-die bisherige Routinefreigabe noch nicht.
+die bestehende UI-Routinefreigabe nicht implizit; nur der ausdrückliche
+Schaubild-Opt-in nutzt diesen Nachweis bei der Zulassung.
 
 Die Baseline muss durch den späteren Aufrufer aus der letzten tatsächlich
 gesund verifizierten Auslieferung stammen, niemals nur aus dem letzten
