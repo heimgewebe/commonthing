@@ -1800,6 +1800,210 @@ class DeployExactCommitIntegrationTests(unittest.TestCase):
         self.assertFalse((self.state / "reconcile-receipts/last-verified.json").exists())
         self.assertEqual(json.loads((self.state / "reconcile-receipts" / f"rollback-observed-{baseline}.json").read_text())["expected_commit"], baseline)
 
+    def test_reconciler_restores_compatible_application_without_data_recreation(self) -> None:
+        self.exercise_runtime_rollback(data_drift=False)
+
+    def test_reconciler_refuses_rollback_after_database_container_change(self) -> None:
+        self.exercise_runtime_rollback(data_drift=True)
+
+    def exercise_runtime_rollback(self, *, data_drift: bool) -> None:
+        import hashlib
+        import sys
+
+        # Use a migration-compatible pair of real Git revisions. The Docker
+        # shim models identities and command effects, not a real daemon.
+        for rel, content in (
+            ("apps/api/migrations/001.sql", "SELECT 1;\n"),
+            ("infra/compose/compose.prod.yml", "services: {}\n"),
+            ("infra/compose/compose.vps.override.yml", "services: {}\n"),
+            ("scripts/ops/resolve_vps_public_bind.py", "print('127.0.0.1')\n"),
+        ):
+            path = self.seed / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content)
+        run(["git", "add", "."], cwd=self.seed)
+        run(["git", "commit", "-m", "compatible rollback fixture"], cwd=self.seed)
+        run(["git", "push", "origin", "main"], cwd=self.seed)
+        self.commit = run(["git", "rev-parse", "HEAD"], cwd=self.seed).stdout.strip()
+        baseline = self.commit
+        self.install_root_json(self.hold_file, {**self.hold_data, "commit": baseline})
+        self.make_artifact()
+        initial = self.reconcile_stale_public_commit()
+        self.assertEqual(initial.returncode, 0, initial.stdout + initial.stderr)
+        run(self.privileged(["rm", str(self.root / "deploy-complete")]))
+
+        apps = ["api", "ollama", "search-worker", "schaubild", "caddy"]
+        services = apps + ["db", "nats"]
+        def digest(value):
+            return hashlib.sha256(value.encode()).hexdigest()
+        api_id = digest("old-api")
+        references = {
+            "api": "weltgewebe-api:" + baseline[:8],
+            "search-worker": "weltgewebe-api:" + baseline[:8],
+            "caddy": "weltgewebe-caddy",
+            "ollama": "fixture/ollama@sha256:" + "1" * 64,
+            "schaubild": "ghcr.io/heimgewebe/schauwerk-schaubild@sha256:" + "d" * 64,
+            "db": "fixture/db@sha256:" + "2" * 64,
+            "nats": "fixture/nats@sha256:" + "3" * 64,
+        }
+        def config_hash(service, namespace):
+            return digest(service + ":" + baseline + ":" +
+                          (namespace if service in ("ollama", "search-worker") else ""))
+        before = {
+            service: {
+                "container": digest("old-" + service),
+                "image": "sha256:" + digest(references[service]),
+                "reference": references[service],
+                "config_hash": config_hash(service, api_id),
+            } for service in services
+        }
+        simulation = self.root / "rollback-runtime.json"
+        simulation.write_text(json.dumps({
+            "base": baseline, "old": before, "current": before,
+            "refs": {v["reference"]: v["image"] for v in before.values()},
+            "calls": [], "data_drift": data_drift,
+        }))
+        docker = self.bin / "docker"
+        docker.rename(self.bin / "docker-original")
+        docker.write_text("#!" + sys.executable + "\n" + textwrap.dedent(r"""
+            import hashlib, json, os, sys
+            from pathlib import Path
+            args = sys.argv[1:]
+            path = Path(os.environ["TEST_ROLLBACK_RUNTIME"])
+            state = json.loads(path.read_text())
+            def digest(value):
+                return hashlib.sha256(value.encode()).hexdigest()
+            def hashes(namespace):
+                return {s: digest(s + ":" + state["base"] + ":" +
+                    (namespace if s in ("ollama", "search-worker") else ""))
+                    for s in state["old"]}
+            def save():
+                path.write_text(json.dumps(state))
+            if args[0] == "ps":
+                service = next(x.rsplit("=", 1)[1] for x in args
+                               if x.startswith("label=com.docker.compose.service="))
+                item = state["current"][service]
+                if item is not None:
+                    print(item["container"])
+                sys.exit(0)
+            if args[:2] == ["inspect", "--format"] and args[2].startswith("{{json .Id}}"):
+                item = next(x for x in state["current"].values()
+                            if x is not None and x["container"] == args[-1])
+                print(" ".join(json.dumps(item[k]) for k in
+                              ("container", "image", "reference", "config_hash")))
+                sys.exit(0)
+            if args[:4] == ["image", "inspect", "--format", "{{.Id}}"]:
+                ref = args[-1]
+                known = set(state["refs"].values()) | {x["image"] for x in state["old"].values()}
+                image = state["refs"].get(ref, ref if ref in known else None)
+                if image is None:
+                    sys.exit(1)
+                print(image)
+                sys.exit(0)
+            if args[:2] == ["image", "tag"]:
+                state["refs"][args[3]] = state["refs"].get(args[2], args[2])
+                save()
+                sys.exit(0)
+            if args[0] == "compose" and "config" in args:
+                assert os.environ["WELTGEWEBE_API_STARTUP_MIGRATIONS"] == "verify-applied"
+                model = json.load(sys.stdin)
+                if "--hash" in args:
+                    for service, value in hashes(model["namespace"]).items():
+                        print(service, value)
+                else:
+                    ns = model["services"]["ollama"]["network_mode"].split(":", 1)[1]
+                    assert model["services"]["search-worker"]["network_mode"] == "container:" + ns
+                    print(json.dumps({"namespace": ns}))
+                sys.exit(0)
+            if args[0] == "compose" and "up" in args:
+                actual = args[args.index("up"):]
+                apps = ["api", "ollama", "search-worker", "schaubild", "caddy"]
+                assert actual == ["up", "-d", "--no-deps", "--no-build", "--pull", "never",
+                    "--force-recreate", "--wait", "--wait-timeout", "120", *apps], actual
+                assert Path.cwd().name == state["base"]
+                assert os.environ["WELTGEWEBE_API_STARTUP_MIGRATIONS"] == "verify-applied"
+                assert all(state["refs"][state["old"][s]["reference"]] == state["old"][s]["image"] for s in apps)
+                namespace = digest("restored-api")
+                for service in apps:
+                    state["current"][service] = {**state["old"][service],
+                        "container": digest("restored-" + service),
+                        "config_hash": hashes(namespace)[service]}
+                state["calls"].append(actual)
+                save()
+                sys.exit(0)
+            original = Path(__file__).with_name("docker-original")
+            os.execvp("bash", ["bash", str(original), *args])
+        """))
+        docker.chmod(0o755)
+        wrapper = self.bin / "partial-failure"
+        wrapper.write_text("#!" + sys.executable + "\n" + textwrap.dedent(r"""
+            import hashlib, json, os, subprocess, sys
+            from pathlib import Path
+            rc = subprocess.run([os.environ["TEST_DEPLOY_SCRIPT"], *sys.argv[1:]],
+                env={**os.environ, "FAIL_FULL_DEPLOY": "1"}).returncode
+            assert rc != 0
+            path = Path(os.environ["TEST_ROLLBACK_RUNTIME"])
+            state = json.loads(path.read_text())
+            # Simulate partial application replacement with a missing API and
+            # the mutable Caddy tag moved to a new image. Data is unchanged
+            # except in the deliberate negative scenario.
+            for service in ("api", "search-worker", "ollama"):
+                state["current"][service] = None
+            changed_image = "sha256:" + hashlib.sha256(b"new caddy").hexdigest()
+            state["current"]["caddy"]["image"] = changed_image
+            state["refs"]["weltgewebe-caddy"] = changed_image
+            if state["data_drift"]:
+                state["current"]["db"]["container"] = hashlib.sha256(b"new database").hexdigest()
+            path.write_text(json.dumps(state))
+            sys.exit(rc)
+        """))
+        wrapper.chmod(0o755)
+        web = self.seed / "apps/web/src"
+        web.mkdir(parents=True)
+        (web / "next.ts").write_text("export const next = true;\n")
+        run(["git", "add", "."], cwd=self.seed)
+        run(["git", "commit", "-m", "failing compatible successor"], cwd=self.seed)
+        run(["git", "push", "origin", "main"], cwd=self.seed)
+        self.commit = run(["git", "rev-parse", "HEAD"], cwd=self.seed).stdout.strip()
+        self.install_root_json(self.hold_file, {**self.hold_data, "commit": self.commit})
+        self.make_artifact()
+        extra = {
+            "PUBLIC_COMMIT": baseline,
+            "TEST_ROLLBACK_RUNTIME": str(simulation),
+            "TEST_DEPLOY_SCRIPT": str(self.test_deploy_script),
+            "WELTGEWEBE_DEPLOY_LOCK_FILE": str(self.root / "compose-rollback.lock"),
+        }
+        result = self.reconcile_stale_public_commit(deploy_helper=wrapper, extra_env=extra)
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        pending = self.state / "reconcile-receipts" / f"{self.commit}.json"
+        proof = run(self.privileged(["cat", str(pending)])).stdout
+        record = json.loads(proof)
+        runtime = json.loads(run(self.privileged(["cat", str(simulation)])).stdout)
+        self.assertIn("rollback_baseline", record, result.stdout + result.stderr)
+        self.assertEqual(record["rollback_baseline"]["runtime"], before)
+        self.assertEqual(runtime["current"]["nats"], before["nats"])
+        if data_drift:
+            self.assertEqual(record["result"], "deployment_failed", result.stdout + result.stderr)
+            self.assertIn("database or message-bus container changed", result.stderr)
+            self.assertEqual(runtime["calls"], [])
+        else:
+            self.assertEqual(record["result"], "rolled_back", result.stdout + result.stderr)
+            self.assertIn("production_reconcile=rolled_back", result.stdout + result.stderr)
+            self.assertEqual(runtime["current"]["db"], before["db"])
+            self.assertEqual(len(runtime["calls"]), 1)
+            self.assertEqual(runtime["refs"]["weltgewebe-caddy"], before["caddy"]["image"])
+            self.assertEqual(Path(run(self.privileged(["readlink", "-f",
+                str(self.state / "current-release")])).stdout.strip()).name, baseline)
+            for service in apps:
+                self.assertEqual(runtime["current"][service]["image"], before[service]["image"])
+                self.assertNotEqual(runtime["current"][service]["container"], before[service]["container"])
+            retry = self.reconcile_stale_public_commit(
+                deploy_helper=self.bin / "forbidden-deploy", extra_env=extra)
+            self.assertNotEqual(retry.returncode, 0)
+            self.assertIn("exact target previously rolled back", retry.stderr)
+            self.assertEqual(run(self.privileged(["cat", str(pending)])).stdout, proof)
+        self.restore_test_ownership()
+
     def test_reconciler_preserves_pending_predecessor_when_main_advances(self) -> None:
         predecessor = self.commit
         grant = {**self.hold_data, "routine_web_releases": True}

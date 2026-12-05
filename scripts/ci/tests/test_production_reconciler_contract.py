@@ -214,7 +214,6 @@ class ProductionReconcilerContractTests(unittest.TestCase):
         self.assertIn("WELTGEWEBE_FRONTEND_BASEMAP_DARK_STYLE_URL", script)
         self.assertIn("WELTGEWEBE_FRONTEND_BASEMAP_PMTILES_URL", script)
         self.assertIn("verify_public_germany_basemap_delivery", script)
-        self.assertEqual(script.count("verify_public_germany_basemap_delivery"), 4)
         self.assertIn('verify_public_germany_basemap_delivery "$base" "$style_sha" "$dark_sha"', script)
         self.assertIn(
             "<< 'PY_PUBLIC_BASEMAP_IDENTITY' || return 1", script
@@ -236,7 +235,12 @@ class ProductionReconcilerContractTests(unittest.TestCase):
         self.assertIn("weltgewebe-schauwerk-runtime-lock.v1", script)
         self.assertIn("ghcr.io/heimgewebe/schauwerk-schaubild", script)
         self.assertIn("verify_public_schauwerk_runtime", script)
-        self.assertEqual(script.count("verify_public_schauwerk_runtime"), 4)
+        rollback = script[script.index("attempt_application_rollback() {"):
+                          script.index("\n}\n\nis_terminal_success_state()", script.index("attempt_application_rollback() {"))]
+        self.assertIn("rollback_compose_runtime restore", rollback)
+        self.assertIn('verify_public_schauwerk_runtime "$image" "$source"', rollback)
+        self.assertIn('verify_public_germany_basemap_delivery "$base" "$style_sha" "$dark_sha"', rollback)
+        self.assertIn("write_state rolled_back", rollback)
         self.assertIn('verify_public_schauwerk_runtime "$image" "$source"', script)
         self.assertIn("org.opencontainers.image.revision", script)
         self.assertIn("org.opencontainers.image.source", script)

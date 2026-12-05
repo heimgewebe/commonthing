@@ -580,7 +580,7 @@ payload = {
     "lock_owner_entrypoint": "reconciler",
     "recorded_at": datetime.now(timezone.utc).isoformat(),
 }
-if payload["result"] in {"deploying", "deployment_failed"}:
+if payload["result"] in {"deploying", "deployment_failed", "rolled_back"}:
     import re
     if (not re.fullmatch(r"[0-9a-f]{40}", payload["target_commit"])
             or not re.fullmatch(r"[0-9a-f]{64}", payload["web_artifact_sha256"] or "")
@@ -589,7 +589,8 @@ if payload["result"] in {"deploying", "deployment_failed"}:
     payload["deploy_invocation_id"] = sys.argv[7]
     if sys.argv[8]:
         base = json.loads(sys.argv[8])
-        if (set(base) != {"commit", "web_artifact_sha256", "archive"}
+        if (set(base) not in ({"commit", "web_artifact_sha256", "archive"},
+                              {"commit", "web_artifact_sha256", "archive", "runtime"})
                 or not re.fullmatch(r"[0-9a-f]{40}", base["commit"])
                 or base["commit"] == payload["target_commit"]
                 or not re.fullmatch(r"[0-9a-f]{64}", base["web_artifact_sha256"])
@@ -639,6 +640,8 @@ if receipt is not None:
             or receipt.get("lock_domain") != "weltgewebe-production-deployment-v1"
             or receipt.get("lock_owner_entrypoint") != "reconciler"):
         raise SystemExit("previous reconcile receipt identity is invalid")
+    if receipt.get("result") == "rolled_back":
+        raise SystemExit("exact target previously rolled back; await a new revision")
     if receipt.get("result") in {"deploying", "deployment_failed"}:
         if (not isinstance(receipt.get("web_artifact_sha256"), str)
                 or not re.fullmatch(r"[0-9a-f]{64}", receipt["web_artifact_sha256"])
@@ -1379,14 +1382,331 @@ PY_ROLLBACK_LOCK
     "$expected_germany_artifact_size" "$expected_germany_range_sha" || return 1
   verify_public_schauwerk_runtime "$image" "$source" || return 1
   # The validation-only branch never rewrites either historical receipt.
-  (target_commit="$base"; repair_observed_deployment_state "$proof" rollback-baseline)
+  local baseline base_tree target_tree
+  baseline="$(target_commit="$base"; repair_observed_deployment_state "$proof" rollback-baseline)" || return 1
+  # Exceptional migration-changing releases have no automatic application
+  # rollback. Retain the web evidence, but do not claim a recovery capability.
+  if base_tree="$(git -C "$SOURCE_CHECKOUT" rev-parse --verify "$base:apps/api/migrations" 2>/dev/null)" &&
+    target_tree="$(git -C "$SOURCE_CHECKOUT" rev-parse --verify "$target_commit:apps/api/migrations" 2>/dev/null)" &&
+    [[ "$base_tree" == "$target_tree" ]]; then
+    rollback_compose_runtime capture "$baseline" || return 1
+  else
+    printf '%s\n' "$baseline"
+  fi
+}
+
+# Use the existing Compose project and previous release, not its full deploy
+# wrapper (which can build, migrate and restart unrelated services).
+rollback_compose_runtime() {
+  run_ops_python "$1" "$2" "$target_commit" "$SOURCE_CHECKOUT" "$RELEASE_ROOT" \
+    "$RUNTIME_ENV" "$ARTIFACT_ROOT" "$ARCHIVE_VALIDATOR" << 'PY_ROLLBACK_RUNTIME'
+import fcntl
+import hashlib
+import json
+import os
+import re
+import stat
+import subprocess
+import sys
+import tarfile
+from pathlib import Path
+
+mode, raw, target, checkout, releases, runtime_env, artifacts, validator = sys.argv[1:]
+base = json.loads(raw)
+commit = base["commit"]
+apps = ("api", "ollama", "search-worker", "schaubild", "caddy")
+data = ("db", "nats")
+services = apps + data
+hex40 = re.compile(r"[0-9a-f]{40}")
+hex64 = re.compile(r"[0-9a-f]{64}")
+image_id = re.compile(r"sha256:[0-9a-f]{64}")
+
+def require(value, message):
+    if not value:
+        raise ValueError(message)
+
+def run(args, *, env=None, input=None, cwd=None, timeout=30):
+    result = subprocess.run(args, env=env, input=input, cwd=cwd,
+                            capture_output=True, text=True, timeout=timeout)
+    if result.returncode:
+        # Compose may include environment values in diagnostics.
+        raise ValueError(f"{args[0]} operation failed (exit {result.returncode})")
+    return result.stdout.strip()
+
+def git(*args):
+    return run(["git", "--no-replace-objects", "-C", checkout, *args])
+
+def docker(*args):
+    return run(["docker", *args])
+
+def trusted(path, directory=False):
+    path = Path(path)
+    meta = path.lstat()
+    require((stat.S_ISDIR(meta.st_mode) if directory else stat.S_ISREG(meta.st_mode))
+            and meta.st_uid == 0 and not meta.st_mode & 0o022,
+            "unsafe rollback source metadata")
+    return path
+
+def snapshot(allow_missing=False):
+    result = {}
+    for service in services:
+        ids = docker("ps", "--filter", "label=com.docker.compose.project=weltgewebe",
+                     "--filter", f"label=com.docker.compose.service={service}",
+                     "--format", "{{.ID}}").splitlines()
+        if allow_missing and service in apps and not ids:
+            result[service] = None
+            continue
+        require(len(ids) == 1, "rollback service identity is ambiguous")
+        fields = docker("inspect", "--format",
+            '{{json .Id}} {{json .Image}} {{json .Config.Image}} '
+            '{{json (index .Config.Labels "com.docker.compose.config-hash")}}',
+            ids[0])
+        decoder = json.JSONDecoder()
+        values = []
+        while fields:
+            item, end = decoder.raw_decode(fields)
+            values.append(item)
+            fields = fields[end:].lstrip()
+        require(len(values) == 4, "rollback service identity fields differ")
+        cid, iid, ref, digest = values
+        require(hex64.fullmatch(cid) and image_id.fullmatch(iid)
+                and isinstance(ref, str) and ref
+                and hex64.fullmatch(digest), "rollback service identity is invalid")
+        result[service] = {"container": cid, "image": iid, "reference": ref,
+                           "config_hash": digest}
+    return result
+
+def verify_archive():
+    root = trusted(artifacts, True)
+    digest = base["web_artifact_sha256"]
+    require(hex64.fullmatch(digest), "invalid rollback archive digest")
+    name = base["archive"]
+    require(name in {f"web-{commit}.tar.gz", f"web-{commit}-{digest}.tar.gz"},
+            "invalid rollback archive name")
+    archive = trusted(root / name)
+    require(archive.stat().st_nlink == 1, "unsafe rollback archive link count")
+    with archive.open("rb") as stream:
+        require(hashlib.file_digest(stream, "sha256").hexdigest() == digest,
+                "rollback archive changed")
+    run([validator, str(archive)])
+    build = trusted(release / "apps/web/build", True)
+    found = set()
+    with tarfile.open(archive, "r:gz") as bundle:
+        for member in bundle:
+            parts = Path(member.name).parts
+            require(parts and parts[0] == "build" and ".." not in parts,
+                    "rollback archive member escaped web root")
+            path = build.joinpath(*parts[1:])
+            if member.isdir():
+                trusted(path, True)
+            else:
+                require(member.isfile(), "rollback archive member is not regular")
+                trusted(path)
+                require(path.stat().st_nlink == 1, "unsafe rollback web file")
+                with path.open("rb") as actual, bundle.extractfile(member) as expected:
+                    require(hashlib.file_digest(actual, "sha256").digest()
+                            == hashlib.file_digest(expected, "sha256").digest(),
+                            "rollback web tree differs from retained archive")
+                found.add(path.relative_to(build))
+    for directory, subdirs, files in os.walk(build, followlinks=False):
+        for name in subdirs:
+            trusted(Path(directory) / name, True)
+        for name in files:
+            path = trusted(Path(directory) / name)
+            require(path.relative_to(build) in found, "rollback web tree has extra files")
+
+try:
+    require(mode in {"capture", "restore"} and hex40.fullmatch(commit)
+            and hex40.fullmatch(target) and commit != target, "invalid rollback request")
+    git("merge-base", "--is-ancestor", commit, target)
+    # No automatic application rollback across any migration tree change.
+    migration_path = "apps/api/migrations"
+    if (git("cat-file", "-t", f"{commit}:{migration_path}") != "tree"
+            or git("cat-file", "-t", f"{target}:{migration_path}") != "tree"
+            or git("rev-parse", f"{commit}:{migration_path}")
+               != git("rev-parse", f"{target}:{migration_path}")):
+        raise ValueError("migration trees differ")
+    release = trusted(trusted(releases, True) / commit, True)
+    require(run(["git", "-C", str(release), "rev-parse", "HEAD"]) == commit,
+            "rollback release identity differs")
+    run(["git", "-C", str(release), "diff", "--quiet", "--no-ext-diff",
+         "--ignore-submodules", "--"])
+    run(["git", "-C", str(release), "diff", "--cached", "--quiet",
+         "--no-ext-diff", "--ignore-submodules", "--"])
+    trusted(runtime_env)
+    # Share the existing weltgewebe-up native Compose lock. The production
+    # lock remains held by the reconciler for the complete transaction.
+    compose_lock = os.environ.get("WELTGEWEBE_DEPLOY_LOCK_FILE",
+                                  "/run/lock/weltgewebe-weltgewebe.deploy.lock")
+    fd = os.open(compose_lock, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    meta = os.fstat(fd)
+    require(stat.S_ISREG(meta.st_mode) and meta.st_uid == 0
+            and meta.st_nlink == 1 and not meta.st_mode & 0o022,
+            "unsafe Compose deployment lock")
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    for name in ("apps", "apps/web", "infra", "infra/compose",
+                 "infra/schauwerk-editor", "scripts", "scripts/ops"):
+        trusted(release / name, True)
+    verify_archive()
+    lock = json.loads(trusted(release / "infra/schauwerk-editor/release-lock.json").read_text())
+    require(lock["image_repository"] == "ghcr.io/heimgewebe/schauwerk-schaubild"
+            and image_id.fullmatch(lock["image_digest"]), "invalid rollback renderer lock")
+    env = os.environ.copy()
+    env.update(REPO_DIR=str(release), COMPOSE_PROJECT_NAME="weltgewebe",
+               WELTGEWEBE_ENV_FILE=runtime_env, API_VERSION=commit[:8],
+               WELTGEWEBE_BUILD=commit[:8], GIT_COMMIT_SHA=commit,
+               BUILD_TIMESTAMP=git("show", "-s", "--format=%cI", commit),
+               WELTGEWEBE_API_STARTUP_MIGRATIONS="verify-applied",
+               SCHAUWERK_SCHAUBILD_IMAGE=lock["image_repository"]+"@"+lock["image_digest"])
+    resolver = trusted(release / "scripts/ops/resolve_vps_public_bind.py")
+    for family, key in (("ipv4", "CADDY_BIND"), ("ipv6", "CADDY_IPV6_BIND")):
+        env[key] = run([sys.executable, "-I", str(resolver), "--family", family]) or "127.0.0.1"
+    files = [str(trusted(release / "infra/compose" / name))
+             for name in ("compose.prod.yml", "compose.vps.override.yml")]
+    compose = ["docker", "compose", "--env-file", runtime_env, "-p", "weltgewebe",
+               "-f", files[0], "-f", files[1]]
+    def projected_hashes(api_id):
+        # Hash the resolved model in memory, including the actual API
+        # namespace; never write or print resolved env_file values.
+        overlay = json.dumps({"services": {
+            service: {"network_mode": "container:" + api_id}
+            for service in ("ollama", "search-worker")}})
+        model = run([*compose, "-f", "-", "config", "--format", "json"],
+                    input=overlay, env=env, cwd=release)
+        hashes = dict(line.split() for line in run(
+            ["docker", "compose", "-p", "weltgewebe", "-f", "-", "config",
+             "--no-interpolate", "--hash", "*"], input=model, env=env,
+            cwd=release).splitlines())
+        require(set(hashes) == set(services)
+                and all(hex64.fullmatch(v) for v in hashes.values()),
+                "rollback Compose service matrix differs")
+        return hashes
+
+    def matches(snapshot_value, expected):
+        if any(snapshot_value[s] is None for s in services):
+            return False
+        hashes = projected_hashes(snapshot_value["api"]["container"])
+        return all(snapshot_value[s]["image"] == expected[s]["image"]
+                   and snapshot_value[s]["reference"] == expected[s]["reference"]
+                   and snapshot_value[s]["config_hash"] == hashes[s]
+                   for s in services)
+
+    current = snapshot(allow_missing=(mode == "restore"))
+    if mode == "capture":
+        require(matches(current, current), "live rollback Compose configuration differs")
+        for service in services:
+            require(docker("image", "inspect", "--format", "{{.Id}}",
+                           current[service]["reference"]) == current[service]["image"],
+                    "live rollback image reference differs")
+        # Retain the mutable local Caddy image even after the next build
+        # reuses its default tag. This one native tag is replaced by the
+        # following distinct release, not an accumulating archive of images.
+        require(current["caddy"]["reference"] in {"weltgewebe-caddy", "weltgewebe-caddy:latest"},
+                "unexpected Caddy image reference")
+        docker("image", "tag", current["caddy"]["image"], "weltgewebe-caddy:rollback")
+        base["runtime"] = current
+        print(json.dumps(base, sort_keys=True))
+    else:
+        expected = base["runtime"]
+        require(set(expected) == set(services), "rollback runtime evidence is incomplete")
+        for service in services:
+            item = expected[service]
+            require(set(item) == {"container", "image", "reference", "config_hash"}
+                    and hex64.fullmatch(item["container"]) and image_id.fullmatch(item["image"])
+                    and hex64.fullmatch(item["config_hash"]), "invalid rollback runtime record")
+        require(projected_hashes(expected["api"]["container"])
+                == {s: expected[s]["config_hash"] for s in services},
+                "rollback configuration changed since capture")
+        require(all(current[s] == expected[s] for s in data),
+                "database or message-bus container changed; refusing automatic rollback")
+        for service in services:
+            require(docker("image", "inspect", "--format", "{{.Id}}",
+                           expected[service]["image"]) == expected[service]["image"],
+                    "retained rollback image is unavailable")
+        if not matches(current, expected):
+            # The original immutable tags are kept; only the project's local
+            # Caddy tag can be restored to its captured, retained image.
+            for service in services:
+                item = expected[service]
+                reference = item["reference"]
+                if service == "caddy" and reference in {"weltgewebe-caddy", "weltgewebe-caddy:latest"}:
+                    require(docker("image", "inspect", "--format", "{{.Id}}",
+                                   "weltgewebe-caddy:rollback") == item["image"],
+                            "retained Caddy rollback tag differs")
+                    docker("image", "tag", item["image"], reference)
+                require(docker("image", "inspect", "--format", "{{.Id}}", reference)
+                        == item["image"], "rollback image reference changed")
+            run([*compose, "up", "-d", "--no-deps", "--no-build", "--pull", "never",
+                 "--force-recreate", "--wait", "--wait-timeout", "120", *apps],
+                env=env, cwd=release, timeout=180)
+        restored = snapshot()
+        require(all(restored[s] == expected[s] for s in data),
+                "data service identity changed during rollback")
+        require(projected_hashes(expected["api"]["container"])
+                == {s: expected[s]["config_hash"] for s in services},
+                "rollback configuration changed during restoration")
+        require(matches(restored, expected), "restored application identity differs")
+        print("rollback_compose_runtime=verified")
+except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+    # Do not echo arbitrary subprocess/config/parser content into the journal.
+    print("rollback Compose operation refused: " +
+          (str(exc) if type(exc) is ValueError and not isinstance(exc, json.JSONDecodeError)
+           else type(exc).__name__), file=sys.stderr)
+    raise SystemExit(1)
+PY_ROLLBACK_RUNTIME
+}
+
+# Called only after the pending failure was durably recorded.
+attempt_application_rollback() {
+  local base style_sha dark_sha runtime_identity image source proof
+  [[ -n "$rollback_baseline" ]] || return 0
+  base="$(run_ops_python "$rollback_baseline" << 'PY_ROLLBACK_BASE'
+import json
+import sys
+record = json.loads(sys.argv[1])
+if "runtime" in record:
+    print(record["commit"])
+PY_ROLLBACK_BASE
+)" || return 1
+  [[ -n "$base" ]] || return 0
+  [[ "$base" =~ ^[0-9a-f]{40}$ && "$base" != "$target_commit" ]] || return 1
+  # Preserve a healthy target for read-only settlement.
+  if [[ -n "$(require_settled_target "$target_commit" settle 2>/dev/null)" ]] &&
+    "$LIVE_VERIFIER" --expected-commit "$target_commit" --frontend-url "$FRONTEND_URL"       --api-url "$API_URL" --output "$RECEIPT_ROOT/rollback-check-$target_commit.json" &&
+    verify_public_germany_basemap_delivery "$target_commit" "$expected_germany_style_sha"       "$expected_germany_dark_style_sha" "$expected_germany_artifact_size" "$expected_germany_range_sha" &&
+    verify_public_schauwerk_runtime "$expected_schauwerk_image_ref" "$expected_schauwerk_source_commit"; then
+    return 0
+  fi
+  python3 -I "$AUTHORIZER" --commit "$target_commit"     --image-digest "${expected_schauwerk_image_ref##*@}" || return 1
+  rollback_compose_runtime restore "$rollback_baseline" || return 1
+  style_sha="$(git -C "$SOURCE_CHECKOUT" show "$base:map-style/style-germany.json" | sha256sum | awk '{print $1}')" || return 1
+  dark_sha="$(git -C "$SOURCE_CHECKOUT" show "$base:map-style/style-germany-dark.json" | sha256sum | awk '{print $1}')" || return 1
+  runtime_identity="$(run_ops_python "$AUTHORIZER" "$SOURCE_CHECKOUT" "$base" << 'PY_ROLLBACK_VERIFY_LOCK'
+import runpy
+import sys
+from pathlib import Path
+reader = runpy.run_path(sys.argv[1])["read_locked_image_identity"]
+lock = reader(Path(sys.argv[2]), sys.argv[3])
+print(lock["image_repository"] + "@" + lock["image_digest"], lock["source_commit"])
+PY_ROLLBACK_VERIFY_LOCK
+)" || return 1
+  read -r image source <<< "$runtime_identity"
+  proof="$RECEIPT_ROOT/rollback-verified-$target_commit.json"
+  "$LIVE_VERIFIER" --expected-commit "$base" --frontend-url "$FRONTEND_URL"     --api-url "$API_URL" --wait-seconds 120 --poll-seconds 5 --output "$proof" || return 1
+  verify_public_germany_basemap_delivery "$base" "$style_sha" "$dark_sha"     "$expected_germany_artifact_size" "$expected_germany_range_sha" || return 1
+  verify_public_schauwerk_runtime "$image" "$source" || return 1
+  (target_commit="$base"; repair_observed_deployment_state "$proof" rollback-baseline) >/dev/null || return 1
+  ln -sfn "$RELEASE_ROOT/$base" "$STATE_ROOT/current-release" || return 1
+  ln -sfn "receipts/$base.json" "$STATE_ROOT/current.json" || return 1
+  write_state rolled_back "$target_commit" "previous application runtime restored and publicly verified" || return 1
+  echo "production_reconcile=rolled_back failed=$target_commit restored=$base"
 }
 
 is_terminal_success_state() {
   case "$1" in
     consistent_observed_unattested | deferred | verified | verified_observed | \
       superseded_after_observe | superseded_after_migration | \
-      superseded_after_deploy | superseded_after_verify)
+      superseded_after_deploy | superseded_after_verify | rolled_back)
       return 0
       ;;
     *)
@@ -1411,7 +1731,10 @@ cleanup() {
     [[ "$state_result" != "settlement_pending" ]] &&
     ! is_terminal_success_state "$state_result"; then
     if [[ "$state_result" == "deploying" ]]; then
-      write_state "deployment_failed" "" "deployment invocation unresolved; reconciler exit code $rc" || true
+      if write_state "deployment_failed" "" "deployment invocation unresolved; reconciler exit code $rc" &&
+        [[ -n "${rollback_baseline:-}" ]]; then
+        attempt_application_rollback || echo "production rollback unresolved; retained exact failure evidence" >&2
+      fi
     else
       write_state "failed" "" "reconciler exit code $rc" || true
     fi
