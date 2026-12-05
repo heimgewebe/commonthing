@@ -1735,14 +1735,16 @@ try:
             and image_id.fullmatch(lock["image_digest"]), "invalid rollback renderer lock")
     env = os.environ.copy()
     env.update(REPO_DIR=str(release), COMPOSE_PROJECT_NAME="weltgewebe",
-               WELTGEWEBE_ENV_FILE=runtime_env, API_VERSION=commit[:8],
-               WELTGEWEBE_BUILD=commit[:8], GIT_COMMIT_SHA=commit,
+               WELTGEWEBE_ENV_FILE=runtime_env, GIT_COMMIT_SHA=commit,
                BUILD_TIMESTAMP=git("show", "-s", "--format=%cI", commit),
                WELTGEWEBE_API_STARTUP_MIGRATIONS="verify-applied",
                SCHAUWERK_SCHAUBILD_IMAGE=lock["image_repository"]+"@"+lock["image_digest"])
     resolver = trusted(release / "scripts/ops/resolve_vps_public_bind.py")
     for family, key in (("ipv4", "CADDY_BIND"), ("ipv6", "CADDY_IPV6_BIND")):
-        env[key] = run([sys.executable, "-I", str(resolver), "--family", family]) or "127.0.0.1"
+        if not env.get(key):
+            address = run([sys.executable, "-I", str(resolver), "--family", family])
+            require(family != "ipv4" or bool(address), "rollback IPv4 binding could not be resolved")
+            env[key] = address or "127.0.0.1"
     files = [str(trusted(release / "infra/compose" / name))
              for name in ("compose.prod.yml", "compose.vps.override.yml")]
     compose = ["docker", "compose", "--env-file", runtime_env, "-p", "weltgewebe",
@@ -1774,6 +1776,22 @@ try:
                    for s in services)
 
     current = snapshot(allow_missing=True)
+    # The normal deploy uses git rev-parse --short, whose length can vary
+    # (and can change as new objects arrive). Preserve the actual prior
+    # API image tag rather than inventing a new abbreviation at rollback.
+    version_source = current if mode == "capture" else base["runtime"]
+    api = version_source["api"]
+    worker = version_source["search-worker"]
+    tag = re.fullmatch(r"weltgewebe-api:([0-9a-f]{4,40})",
+                       api["reference"]) if api is not None else None
+    if (tag is None or not commit.startswith(tag.group(1))
+            or worker is None or worker["reference"] != api["reference"]):
+        if mode == "capture":
+            print("production_rollback_baseline=web_only reason=live_api_version_drift", file=sys.stderr)
+            print(json.dumps(base, sort_keys=True))
+            raise SystemExit(0)
+        raise ValueError("rollback API version identity differs")
+    env.update(API_VERSION=tag.group(1), WELTGEWEBE_BUILD=tag.group(1))
     if mode == "capture":
         if not matches(current, current):
             # Source/archive trust was already checked. A missing application

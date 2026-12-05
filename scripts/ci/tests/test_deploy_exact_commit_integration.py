@@ -2069,10 +2069,17 @@ class DeployExactCommitIntegrationTests(unittest.TestCase):
     def test_reconciler_rolls_forward_after_live_caddy_tag_drift(self) -> None:
         self.exercise_runtime_rollback(data_drift=False, tag_drift=True)
 
+    def test_reconciler_rolls_forward_after_live_api_tag_drift(self) -> None:
+        self.exercise_runtime_rollback(data_drift=False, api_tag_drift=True)
+
+    def test_reconciler_restores_with_explicit_caddy_bind(self) -> None:
+        self.exercise_runtime_rollback(data_drift=False, explicit_bind=True)
+
     def exercise_runtime_rollback(self, *, data_drift: bool, interruption: str = "",
                                   backend_change: bool = False, compose_change: bool = False,
                                   edge_change: bool = False, unsafe_edge_change: bool = False,
-                                  tag_drift: bool = False) -> None:
+                                  tag_drift: bool = False, api_tag_drift: bool = False,
+                                  explicit_bind: bool = False) -> None:
         import hashlib
         import sys
 
@@ -2104,15 +2111,21 @@ class DeployExactCommitIntegrationTests(unittest.TestCase):
         def digest(value):
             return hashlib.sha256(value.encode()).hexdigest()
         api_id = digest("old-api")
+        # Model a deployment with a non-eight-character native Git tag.
+        native_version = run(["git", "-c", "core.abbrev=12", "rev-parse", "--short", baseline],
+                             cwd=self.seed).stdout.strip()
+        self.assertGreaterEqual(len(native_version), 12)
         references = {
-            "api": "weltgewebe-api:" + baseline[:8],
-            "search-worker": "weltgewebe-api:" + baseline[:8],
+            "api": "weltgewebe-api:" + native_version,
+            "search-worker": "weltgewebe-api:" + native_version,
             "caddy": "weltgewebe-caddy",
             "ollama": "fixture/ollama@sha256:" + "1" * 64,
             "schaubild": "ghcr.io/heimgewebe/schauwerk-schaubild@sha256:" + "d" * 64,
             "db": "fixture/db@sha256:" + "2" * 64,
             "nats": "fixture/nats@sha256:" + "3" * 64,
         }
+        if api_tag_drift:
+            references["search-worker"] = "weltgewebe-api:" + native_version[:8]
         def config_hash(service, namespace):
             return digest(service + ":" + baseline + ":" +
                           (namespace if service in ("ollama", "search-worker") else ""))
@@ -2132,6 +2145,7 @@ class DeployExactCommitIntegrationTests(unittest.TestCase):
             "base": baseline, "old": before, "current": before,
             "refs": refs,
             "calls": [], "data_drift": data_drift, "interruption": interruption,
+            "expected_bind": ["192.0.2.1", "[2001:db8::1]"] if explicit_bind else None,
         }))
         docker = self.bin / "docker"
         docker.rename(self.bin / "docker-original")
@@ -2182,6 +2196,11 @@ class DeployExactCommitIntegrationTests(unittest.TestCase):
                     print(files[1].read_text())
                     sys.exit(0)
                 assert os.environ["WELTGEWEBE_API_STARTUP_MIGRATIONS"] == "verify-applied"
+                expected_version = state["old"]["api"]["reference"].split(":", 1)[1]
+                assert os.environ["API_VERSION"] == expected_version
+                assert os.environ["WELTGEWEBE_BUILD"] == expected_version
+                if state["expected_bind"]:
+                    assert [os.environ["CADDY_BIND"], os.environ["CADDY_IPV6_BIND"]] == state["expected_bind"]
                 model = json.load(sys.stdin)
                 if "--hash" in args:
                     for service, value in hashes(model["namespace"]).items():
@@ -2198,6 +2217,11 @@ class DeployExactCommitIntegrationTests(unittest.TestCase):
                     "--force-recreate", "--wait", "--wait-timeout", "120", *apps], actual
                 assert Path.cwd().name == state["base"]
                 assert os.environ["WELTGEWEBE_API_STARTUP_MIGRATIONS"] == "verify-applied"
+                expected_version = state["old"]["api"]["reference"].split(":", 1)[1]
+                assert os.environ["API_VERSION"] == expected_version
+                assert os.environ["WELTGEWEBE_BUILD"] == expected_version
+                if state["expected_bind"]:
+                    assert [os.environ["CADDY_BIND"], os.environ["CADDY_IPV6_BIND"]] == state["expected_bind"]
                 assert all(state["refs"][state["old"][s]["reference"]] == state["old"][s]["image"] for s in apps)
                 if state["interruption"] == "before":
                     state["interruption"] = ""
@@ -2279,10 +2303,13 @@ class DeployExactCommitIntegrationTests(unittest.TestCase):
             "TEST_DEPLOY_SCRIPT": str(self.test_deploy_script),
             "WELTGEWEBE_DEPLOY_LOCK_FILE": str(self.root / "compose-rollback.lock"),
         }
-        if tag_drift:
+        if explicit_bind:
+            extra.update(CADDY_BIND="192.0.2.1", CADDY_IPV6_BIND="[2001:db8::1]")
+        if tag_drift or api_tag_drift:
             result = self.reconcile_stale_public_commit(extra_env=extra)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            self.assertIn("reason=live_image_reference_drift", result.stderr)
+            reason = "live_api_version_drift" if api_tag_drift else "live_image_reference_drift"
+            self.assertIn("reason=" + reason, result.stderr)
             self.assertIn("production_reconcile=verified", result.stdout)
             runtime = json.loads(run(self.privileged(["cat", str(simulation)])).stdout)
             self.assertEqual(runtime["calls"], [])
