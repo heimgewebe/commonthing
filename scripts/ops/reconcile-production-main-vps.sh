@@ -580,7 +580,7 @@ payload = {
     "lock_owner_entrypoint": "reconciler",
     "recorded_at": datetime.now(timezone.utc).isoformat(),
 }
-if payload["result"] in {"deploying", "deployment_failed", "rolled_back"}:
+if payload["result"] in {"deploying", "deployment_failed", "rolled_back", "failed_before_effects"}:
     import re
     if (not re.fullmatch(r"[0-9a-f]{40}", payload["target_commit"])
             or not re.fullmatch(r"[0-9a-f]{64}", payload["web_artifact_sha256"] or "")
@@ -651,7 +651,7 @@ if receipt is not None:
                 or not re.fullmatch(r"[0-9a-f]{64}", receipt["deploy_invocation_id"])):
             raise SystemExit("unsettled deployment receipt identity is invalid")
         blocked = "exact target has an unsettled deployment; recovery or settlement required"
-        if sys.argv[3] != "settle":
+        if sys.argv[3] not in {"settle", "effects"}:
             raise SystemExit(blocked)
         commit = sys.argv[2]
         digest = receipt["web_artifact_sha256"]
@@ -668,6 +668,20 @@ if receipt is not None:
             "result": "verified", "deploy_invocation_id": invocation,
         }
         time_keys = ("started_at", "migration_completed_at", "completed_at")
+        if sys.argv[3] == "effects":
+            # A missing receipt is not a no-effect proof: the helper can
+            # already have changed the web tree. But it is also not proof
+            # that a runtime rollback is appropriate.
+            binding = {key: expected[key] for key in (
+                "schema_version", "environment", "commit", "web_artifact_sha256",
+                "lock_domain", "lock_owner_entrypoint", "lock_handoff", "deploy_invocation_id",
+            )}
+            if (helper is None or set(helper) != set(expected) | set(time_keys)
+                    or any(helper.get(k) != v for k, v in binding.items())
+                    or helper.get("result") not in {"deploying", "failed", "verified"}):
+                raise SystemExit(blocked)
+            print(helper["result"])
+            raise SystemExit(0)
         if (helper is None or set(helper) != set(expected) | set(time_keys)
                 or any(helper.get(k) != v for k, v in expected.items())):
             raise SystemExit(blocked)
@@ -903,6 +917,8 @@ elif (
     and deployment.get("result") == "failed"
 ):
     print("failed_deployment")
+elif isinstance(deployment, dict) and deployment.get("deploy_invocation_id") == invocation_id:
+    print("untrusted_receipt")
 else:
     contention = read_safe(contention_path)
     if contention == "unsafe":
@@ -1970,10 +1986,14 @@ PY_SELECTED_GERMANY_RANGE
 
 # Called only after the pending failure was durably recorded.
 attempt_application_rollback() {
-  local base style_sha dark_sha runtime_identity image source proof
+  local base style_sha dark_sha runtime_identity image source proof effects
+  # Do not claim a rollback for an unbound helper failure. An exact
+  # contention is handled separately as a retryable pre-effect failure.
+  effects="$(require_settled_target "$target_commit" effects)" || return 1
+  [[ -n "$effects" ]] || return 1
   # Preserve a healthy target for read-only settlement.
   if [[ -n "$(require_settled_target "$target_commit" settle 2> /dev/null)" ]] &&
-    "$LIVE_VERIFIER" --expected-commit "$target_commit" --frontend-url "$FRONTEND_URL" --api-url "$API_URL" --output "$RECEIPT_ROOT/rollback-check-$target_commit.json" &&
+    "$LIVE_VERIFIER" --expected-commit "$target_commit" --frontend-url "$FRONTEND_URL" --api-url "$API_URL" --wait-seconds 120 --poll-seconds 5 --output "$RECEIPT_ROOT/rollback-check-$target_commit.json" &&
     verify_public_germany_basemap_delivery "$target_commit" "$expected_germany_style_sha" "$expected_germany_dark_style_sha" "$expected_germany_artifact_size" "$expected_germany_range_sha" &&
     verify_public_schauwerk_runtime "$expected_schauwerk_image_ref" "$expected_schauwerk_source_commit"; then
     return 0
@@ -2099,7 +2119,7 @@ cleanup() {
         [[ -n "${rollback_baseline:-}" ]]; then
         attempt_application_rollback || echo "production rollback unresolved; retained exact failure evidence" >&2
       fi
-    else
+    elif [[ "$state_result" != "failed_before_effects" ]]; then
       write_state "failed" "" "reconciler exit code $rc" || true
     fi
   fi
@@ -2993,6 +3013,7 @@ case "$deploy_rc" in
         fail "deploy helper returned child temporary failure after writing a failed receipt for the current invocation"
         ;;
       lock_contention)
+        write_state "failed_before_effects" "$target_commit" "exact helper lock contention before deployment effects"
         fail "deploy helper reported production lock contention during inherited handoff"
         ;;
       untrusted_receipt)

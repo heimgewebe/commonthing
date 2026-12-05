@@ -2221,9 +2221,17 @@ class DeployExactCommitIntegrationTests(unittest.TestCase):
         wrapper.write_text("#!" + sys.executable + "\n" + textwrap.dedent(r"""
             import hashlib, json, os, subprocess, sys
             from pathlib import Path
-            rc = subprocess.run([os.environ["TEST_DEPLOY_SCRIPT"], *sys.argv[1:]],
-                env={**os.environ, "FAIL_FULL_DEPLOY": "1"}).returncode
-            assert rc != 0
+            child = subprocess.run([os.environ["TEST_DEPLOY_SCRIPT"], *sys.argv[1:]],
+                env={**os.environ, "FAIL_FULL_DEPLOY": "1"},
+                pass_fds=(int(os.environ["WELTGEWEBE_PRODUCTION_LOCK_FD"]),))
+            assert child.returncode != 0
+            commit = sys.argv[sys.argv.index("--commit") + 1]
+            receipt = json.loads((Path(os.environ["WELTGEWEBE_DEPLOY_STATE_ROOT"])
+                / "receipts" / (commit + ".json")).read_text())
+            assert receipt["result"] == "failed"
+            assert receipt["migration_completed_at"]
+            assert receipt["deploy_invocation_id"] == os.environ["WELTGEWEBE_DEPLOY_INVOCATION_ID"]
+            rc = child.returncode
             path = Path(os.environ["TEST_ROLLBACK_RUNTIME"])
             state = json.loads(path.read_text())
             # Simulate partial application replacement with a missing API and
@@ -2677,18 +2685,25 @@ class DeployExactCommitIntegrationTests(unittest.TestCase):
             deploy_helper=self.bin / "lock-contention-deploy",
             extra_env={"TEST_DEPLOY_SCRIPT": str(self.test_deploy_script)},
         )
-        self.restore_test_ownership()
         self.assertNotEqual(result.returncode, 0)
         self.assertIn(
             "production lock contention during inherited handoff",
             result.stderr,
         )
-        receipt = json.loads(
-            (self.state / "receipts" / "last-contention.json").read_text()
-        )
+        receipt = json.loads(run(self.privileged(
+            ["cat", str(self.state / "receipts" / "last-contention.json")])).stdout)
         self.assertEqual(receipt["schema_version"], 2)
         self.assertEqual(receipt["requested_commit"], self.commit)
         self.assertRegex(receipt["deploy_invocation_id"], r"^[0-9a-f]{64}$")
+        reconcile = json.loads(run(self.privileged(
+            ["cat", str(self.state / "reconcile-receipts" / f"{self.commit}.json")])).stdout)
+        self.assertEqual(reconcile["result"], "failed_before_effects")
+        self.assertEqual(reconcile["deploy_invocation_id"], receipt["deploy_invocation_id"])
+        self.assertFalse((self.root / "weltgewebe-up.log").exists())
+        retry = self.reconcile_stale_public_commit()
+        self.assertEqual(retry.returncode, 0, retry.stdout + retry.stderr)
+        self.assertIn("production_reconcile=verified", retry.stdout)
+        self.restore_test_ownership()
 
     def remove_deploy_test_receipts(self) -> None:
         # Independent negative scenarios share a temporary fixture. Reset
