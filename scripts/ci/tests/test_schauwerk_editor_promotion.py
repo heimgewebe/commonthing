@@ -323,3 +323,103 @@ def test_plan_hash_is_required_for_apply(tmp_path: Path) -> None:
     plan = MODULE.build_plan(lock, _workflow(), _packages(), _image_identity())
     with pytest.raises(MODULE.PromotionError, match="plan hash mismatch"):
         MODULE.apply_plan(lock, plan, _workflow(), expected_plan_sha256="0" * 64)
+
+def _inspect_fixture(digest=NEW_DIGEST, **overrides):
+    return {
+        "Name": IMAGE_REPO, "Digest": digest, "Os": "linux",
+        "Architecture": "amd64", "Labels": _image_identity()["labels"],
+        **overrides,
+    }
+
+
+@pytest.mark.parametrize("current", [False, True])
+def test_public_plan_collects_exact_evidence_without_lock_write(tmp_path, monkeypatch, current):
+    lock = _lock(tmp_path, NEW, NEW_DIGEST) if current else _lock(tmp_path)
+    before = lock.read_bytes()
+    calls = []
+
+    def query(argv, *, label):
+        calls.append(argv)
+        return _workflow() if argv[0] == "gh" else _inspect_fixture()
+
+    monkeypatch.setattr(MODULE, "_command_json", query)
+    plan = MODULE.build_public_plan(lock)
+    assert plan["action"] == ("noop" if current else "update")
+    assert plan["source_commit"] == NEW and plan["image_digest"] == NEW_DIGEST
+    assert lock.read_bytes() == before
+    assert calls[0] == calls[3] == ["gh", "api", MODULE.PUBLIC_WORKFLOW_ENDPOINT]
+    assert calls[1][-1] == f"docker://{IMAGE_REPO}:{NEW}"
+    assert calls[2][-1] == f"docker://{IMAGE_REPO}@{NEW_DIGEST}"
+    assert "--no-creds" in calls[1] and "--no-tags" in calls[2]
+
+
+@pytest.mark.parametrize("second", [
+    _inspect_fixture(digest=OLD_DIGEST),
+    _inspect_fixture(Name="ghcr.io/other/image"),
+    _inspect_fixture(Architecture="arm64"),
+    _inspect_fixture(Os="windows"),
+    _inspect_fixture(Labels=_image_identity(revision=OLD)["labels"]),
+    _inspect_fixture(Labels=_image_identity(source="https://github.com/other/repo")["labels"]),
+    _inspect_fixture(Digest="latest"),
+    [],
+])
+def test_public_plan_rejects_bad_immutable_readback(tmp_path, monkeypatch, second):
+    lock = _lock(tmp_path)
+    before = lock.read_bytes()
+    responses = iter([_workflow(), _inspect_fixture(), second])
+    monkeypatch.setattr(MODULE, "_command_json", lambda *a, **k: next(responses))
+    with pytest.raises(MODULE.PromotionError):
+        MODULE.build_public_plan(lock)
+    assert lock.read_bytes() == before
+
+
+def test_public_plan_rejects_release_drift(tmp_path, monkeypatch):
+    lock = _lock(tmp_path)
+    before = lock.read_bytes()
+    responses = iter([_workflow(), _inspect_fixture(), _inspect_fixture(), _newer_workflow()])
+    monkeypatch.setattr(MODULE, "_command_json", lambda *a, **k: next(responses))
+    with pytest.raises(MODULE.PromotionError, match="changed during evidence collection"):
+        MODULE.build_public_plan(lock)
+    assert lock.read_bytes() == before
+
+
+@pytest.mark.parametrize("failure", ["invalid", "oversize", "timeout", "exit"])
+def test_public_query_errors_fail_closed(monkeypatch, failure):
+    def run(*a, **k):
+        if failure == "timeout":
+            raise MODULE.subprocess.TimeoutExpired(a[0], 45)
+        if failure == "exit":
+            raise MODULE.subprocess.CalledProcessError(1, a[0])
+        data = b"not-json" if failure == "invalid" else b"x" * (MODULE.COMMAND_OUTPUT_LIMIT + 1)
+        return MODULE.subprocess.CompletedProcess(a[0], 0, stdout=data, stderr=b"")
+
+    monkeypatch.setattr(MODULE.subprocess, "run", run)
+    with pytest.raises(MODULE.PromotionError):
+        MODULE.public_workflow_runs()
+
+
+def test_public_cli_cannot_overwrite_lock_as_plan_output(tmp_path, monkeypatch):
+    lock = _lock(tmp_path)
+    before = lock.read_bytes()
+    monkeypatch.setattr(MODULE, "build_public_plan", lambda p: {"action": "noop"})
+    monkeypatch.setattr(sys, "argv", ["promotion", "plan-public", "--lock", str(lock),
+                                     "--output", str(lock)])
+    assert MODULE.main() == 1
+    assert lock.read_bytes() == before
+
+
+def test_apply_public_uses_fresh_workflow_and_exact_plan(tmp_path, monkeypatch):
+    lock = _lock(tmp_path)
+    before = lock.read_bytes()
+    plan = MODULE.build_plan(lock, _workflow(), _public_oci_evidence(), _image_identity())
+    path = tmp_path / "plan.json"
+    path.write_text(json.dumps(plan))
+    monkeypatch.setattr(MODULE, "public_workflow_runs", _newer_workflow)
+    monkeypatch.setattr(sys, "argv", ["promotion", "apply-public", "--lock", str(lock),
+                                     "--plan", str(path), "--expected-plan-sha256",
+                                     plan["plan_sha256"]])
+    assert MODULE.main() == 1
+    assert lock.read_bytes() == before
+    monkeypatch.setattr(MODULE, "public_workflow_runs", _workflow)
+    assert MODULE.main() == 0
+    assert json.loads(lock.read_text())["image_digest"] == NEW_DIGEST
