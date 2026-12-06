@@ -52,6 +52,10 @@ name: Production live contract
         description: "Open and close a test alert issue to prove delivery"
         type: boolean
         default: false
+      compatibility_base:
+        description: "Exact ancestor SHA for diagnostic API upgrade/rollback proof (no production effect)"
+        type: string
+        required: false
 
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
@@ -63,12 +67,15 @@ concurrency:
   group: >-
     ${{ github.event_name == 'pull_request'
         && format('production-live-pr-{0}', github.event.pull_request.number)
+        || (github.event_name == 'workflow_dispatch' && inputs.compatibility_base != ''
+            && format('backend-compat-{0}', github.run_id))
         || 'production-live-main' }}
   cancel-in-progress: >-
     ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
 
 jobs:
   contract-tests:
+    if: github.event_name != 'workflow_dispatch' || inputs.compatibility_base == ''
     name: Production reconciler contract tests
     runs-on: ubuntu-latest
     # The full deployment integration suite alone can exceed five minutes.
@@ -196,6 +203,108 @@ jobs:
         run: >-
           python -m unittest -v
           scripts.ci.tests.test_production_receipt_resilience.ProductionReceiptResilienceTests.test_reviewed_resilience_preconditions_are_already_present
+
+
+  # This is diagnostic compatibility evidence, not production admission.
+  # Scheduled production observation must never rebuild the backend.
+  backend-version-switch:
+    name: Backend version switch / ${{ github.event.before || inputs.compatibility_base }}
+    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.compatibility_base != '')
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # tag: v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Bind exact source pair
+        id: pair
+        shell: bash
+        env:
+          BASE: ${{ github.event.before || inputs.compatibility_base }}
+          TARGET: ${{ github.sha }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          [[ "$BASE" =~ ^[0-9a-f]{40}$ && "$TARGET" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$BASE" != "$TARGET" && "$(git rev-parse HEAD)" == "$TARGET" ]]
+          git merge-base --is-ancestor "$BASE" "$TARGET"
+          backend="$(git diff --name-only "$BASE" "$TARGET" -- \
+            apps/api/src apps/api/Cargo.toml apps/api/build.rs Cargo.toml Cargo.lock)"
+          exceptional="$(git diff --name-only "$BASE" "$TARGET" -- \
+            apps/api/migrations configs toolchain.versions.yml)"
+          if [[ -z "$backend" || -n "$exceptional" ]]; then
+            [[ "$EVENT" == push ]]
+            if [[ -n "$exceptional" ]]; then
+              echo 'backend_version_switch=not_applicable reason=changed_migrations_config_or_toolchain' \
+                >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo 'backend_version_switch=not_applicable reason=unchanged_backend_inputs' >> "$GITHUB_STEP_SUMMARY"
+            fi
+            echo 'applicable=false' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          rust_version="$(sed -nE 's/^rust: "([^"]+)"$/\1/p' toolchain.versions.yml)"
+          [[ "$rust_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          printf 'applicable=true\nrust=%s\nbase=%s\ntarget=%s\n' \
+            "$rust_version" "$BASE" "$TARGET" >> "$GITHUB_OUTPUT"
+      - name: Install system dependencies
+        if: steps.pair.outputs.applicable == 'true'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libssl-dev pkg-config
+      - name: Install Rust toolchain
+        if: steps.pair.outputs.applicable == 'true'
+        uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # tag: v1
+        with:
+          toolchain: ${{ steps.pair.outputs.rust }}
+      - name: Build both exact API revisions
+        if: steps.pair.outputs.applicable == 'true'
+        shell: bash
+        env:
+          BASE: ${{ steps.pair.outputs.base }}
+          TARGET: ${{ steps.pair.outputs.target }}
+        run: |
+          set -euo pipefail
+          scratch="$(mktemp -d "${RUNNER_TEMP}/backend-compat.XXXXXXXX")"
+          export CARGO_TARGET_DIR="$scratch/target"
+          export CARGO_BUILD_JOBS=2 CARGO_PROFILE_DEV_DEBUG=0
+          mkdir "$scratch/base"
+          git archive "$BASE" | tar -xf - -C "$scratch/base"
+          export GIT_COMMIT_SHA="$BASE"
+          BUILD_TIMESTAMP="$(git show -s --format=%cI "$BASE")"
+          export BUILD_TIMESTAMP
+          (cd "$scratch/base" && cargo build --locked --bin weltgewebe-api)
+          cp "$CARGO_TARGET_DIR/debug/weltgewebe-api" "$scratch/base-api"
+          export GIT_COMMIT_SHA="$TARGET"
+          BUILD_TIMESTAMP="$(git show -s --format=%cI "$TARGET")"
+          export BUILD_TIMESTAMP
+          cargo build --locked --bin weltgewebe-api
+          cp "$CARGO_TARGET_DIR/debug/weltgewebe-api" "$scratch/target-api"
+          sha256sum "$scratch/base-api" "$scratch/target-api"
+          printf 'WELTGEWEBE_COMPAT_BASE_BINARY=%s\nWELTGEWEBE_COMPAT_TARGET_BINARY=%s\n' \
+            "$scratch/base-api" "$scratch/target-api" >> "$GITHUB_ENV"
+      - name: Prove exact API upgrade and rollback on isolated PostgreSQL
+        if: steps.pair.outputs.applicable == 'true'
+        env:
+          WELTGEWEBE_BACKEND_COMPAT_PROOF: "1"
+          WELTGEWEBE_COMPAT_ENGINE: docker
+          WELTGEWEBE_COMPAT_BASE_COMMIT: ${{ steps.pair.outputs.base }}
+          WELTGEWEBE_COMPAT_TARGET_COMMIT: ${{ steps.pair.outputs.target }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          proof_log="$(mktemp "${RUNNER_TEMP}/backend-version-switch.XXXXXXXX")"
+          python3 -m unittest -v \
+            scripts.ci.tests.test_deploy_exact_commit_integration.BackendVersionSwitchProofTests \
+            2>&1 | tee "$proof_log"
+          expected="backend_version_switch=pass base=$WELTGEWEBE_COMPAT_BASE_COMMIT"
+          expected+=" target=$WELTGEWEBE_COMPAT_TARGET_COMMIT"
+          expected+=" scope=synthetic_circle_session_migration_compatibility"
+          [[ "$(grep -Fxc "$expected" "$proof_log")" == 1 ]]
 
   review-diff:
     name: Exact review diff artifact
@@ -372,7 +481,8 @@ jobs:
   alert:
     name: Deliver production alert
     # always() would also run on a cancelled (superseded) run and report stale state.
-    if: ${{ !cancelled() && github.event_name != 'pull_request' }}
+    if: ${{ !cancelled() && github.event_name != 'pull_request'
+        && (github.event_name != 'workflow_dispatch' || inputs.compatibility_base == '') }}
     needs: verify-live-commit
     runs-on: ubuntu-latest
     timeout-minutes: 5
