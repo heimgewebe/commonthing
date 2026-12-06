@@ -14,6 +14,7 @@ config gate existed, silently served a broken rate limiter.
 from __future__ import annotations
 
 from pathlib import Path
+import re
 
 import pytest
 import yaml
@@ -140,23 +141,34 @@ def test_api_refuses_undeclared_proxy_trust_under_ip_rate_limits() -> None:
 @pytest.mark.parametrize("caddyfile", (CADDY_VPS, CADDY_HEIM), ids=lambda path: path.name)
 def test_trusted_caddy_hops_overwrite_client_ip_headers(caddyfile: Path) -> None:
     text = caddyfile.read_text(encoding="utf-8")
-    trusted_upstream_count = (
-        text.count("reverse_proxy api:8080")
-        + text.count("reverse_proxy schaubild:8765")
+    # Include every upstream for which this edge owns the client-IP chain.
+    # Check each block instead of comparing global counts: an extra header
+    # on one proxy must never hide a missing header on a different proxy.
+    upstreams = (
+        "api:8080",
+        "schaubild:8765",
+        "unix//run/forgejo-frontdoor/http.sock",
     )
-    forwarded_removal_count = text.count("header_up -Forwarded")
-    xff_overwrite_count = text.count("header_up X-Forwarded-For {remote_host}")
-
-    assert trusted_upstream_count > 0
-    assert forwarded_removal_count == trusted_upstream_count, (
-        f"{caddyfile.name} has {trusted_upstream_count} trusted proxy hops but only "
-        f"{forwarded_removal_count} Forwarded removals"
+    upstream_pattern = "|".join(re.escape(upstream) for upstream in upstreams)
+    targets = re.findall(
+        rf"(?m)^[ \t]*reverse_proxy ({upstream_pattern})(?=[ \t]|$)", text
     )
-    assert xff_overwrite_count == trusted_upstream_count, (
-        f"{caddyfile.name} has {trusted_upstream_count} trusted proxy hops but only "
-        f"{xff_overwrite_count} X-Forwarded-For overwrites; Caddy would append "
-        "the real peer to a client-supplied chain and leave the left-most value spoofable"
+    blocks = re.findall(
+        rf"(?ms)^([ \t]*)reverse_proxy ({upstream_pattern}) \{{\n"
+        rf"(.*?)^\1\}}[ \t]*$",
+        text,
     )
+    assert targets
+    assert [upstream for _, upstream, _ in blocks] == targets, (
+        f"{caddyfile.name}: each trusted proxy must have an explicit block"
+    )
+    for _, upstream, block in blocks:
+        assert block.count("header_up -Forwarded") == 1, (
+            f"{caddyfile.name}: {upstream} must remove client Forwarded"
+        )
+        assert block.count("header_up X-Forwarded-For {remote_host}") == 1, (
+            f"{caddyfile.name}: {upstream} must overwrite X-Forwarded-For"
+        )
 
 
 def test_deploy_vps_shim_keeps_vps_caddy_and_static_web_guards() -> None:

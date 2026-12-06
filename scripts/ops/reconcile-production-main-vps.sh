@@ -46,6 +46,7 @@ target_commit=""
 artifact_sha=""
 state_result=""
 deploy_invocation_id=""
+rollback_baseline=""
 
 fail() {
   echo "ERROR: $*" >&2
@@ -556,7 +557,7 @@ write_state() {
   local detail="${3:-}"
   [[ -n "$target_commit" ]] || return 0
   local receipt="$RECEIPT_ROOT/$target_commit.json"
-  run_ops_python "$receipt" "$target_commit" "$result" "$artifact_sha" "$observed_main" "$detail" << 'PY'
+  run_ops_python "$receipt" "$target_commit" "$result" "$artifact_sha" "$observed_main" "$detail" "${deploy_invocation_id:-}" "${rollback_baseline:-}" << 'PY' || return 1
 import json
 import os
 import secrets
@@ -579,9 +580,238 @@ payload = {
     "lock_owner_entrypoint": "reconciler",
     "recorded_at": datetime.now(timezone.utc).isoformat(),
 }
+if payload["result"] in {"deploying", "deployment_failed", "rolled_back", "failed_before_effects"}:
+    import re
+    if (not re.fullmatch(r"[0-9a-f]{40}", payload["target_commit"])
+            or not re.fullmatch(r"[0-9a-f]{64}", payload["web_artifact_sha256"] or "")
+            or not re.fullmatch(r"[0-9a-f]{64}", sys.argv[7])):
+        raise SystemExit("unsettled deployment state lacks exact invocation identity")
+    payload["deploy_invocation_id"] = sys.argv[7]
+    if sys.argv[8]:
+        base = json.loads(sys.argv[8])
+        if (set(base) not in ({"commit", "web_artifact_sha256", "archive"},
+                              {"commit", "web_artifact_sha256", "archive", "runtime"})
+                or not re.fullmatch(r"[0-9a-f]{40}", base["commit"])
+                or base["commit"] == payload["target_commit"]
+                or not re.fullmatch(r"[0-9a-f]{64}", base["web_artifact_sha256"])
+                or base["archive"] not in {
+                    f"web-{base['commit']}.tar.gz",
+                    f"web-{base['commit']}-{base['web_artifact_sha256']}.tar.gz",
+                }):
+            raise SystemExit("rollback baseline identity is invalid")
+        payload["rollback_baseline"] = base
+# The per-commit receipt is mutable progress, including on a later no-op.
+# Preserve the last fully verified deployment separately. An observation
+# of matching version strings is not a verified deployment.
+if payload["result"] == "verified":
+    import re
+    if (payload["observed_main"] != payload["target_commit"]
+            or not re.fullmatch(r"[0-9a-f]{40}", payload["target_commit"])
+            or not re.fullmatch(r"[0-9a-f]{64}", payload["web_artifact_sha256"] or "")):
+        raise SystemExit("verified deployment state lacks exact source/artifact identity")
+    write_secure_json(path.with_name("last-verified.json"), payload)
 write_secure_json(path, payload)
 PY
   state_result="$result"
+}
+
+# A process may die after the helper has begun to change production, including
+# before its own receipt is written. Never overwrite this evidence with a new
+# observation/build of the same target. Settlement/rollback must resolve it.
+require_settled_target() {
+  local commit="$1"
+  run_ops_python "$RECEIPT_ROOT/$commit.json" "$commit" "${2:-refuse}" \
+    "${DEPLOY_RECEIPT_ROOT:-}" "${ARTIFACT_ROOT:-}" << 'PY_UNSETTLED_DEPLOY'
+import hashlib
+import os
+import re
+import stat
+import sys
+from datetime import datetime
+from pathlib import Path
+sys.path.insert(0, os.environ["WELTGEWEBE_OPS_SCRIPT_DIR"])
+from weltgewebe_secure_receipt_io import read_secure_json
+
+receipt = read_secure_json(sys.argv[1], missing_ok=True)
+if receipt is not None:
+    if (type(receipt.get("schema_version")) is not int
+            or receipt["schema_version"] != 3
+            or receipt.get("target_commit") != sys.argv[2]
+            or receipt.get("lock_domain") != "weltgewebe-production-deployment-v1"
+            or receipt.get("lock_owner_entrypoint") != "reconciler"):
+        raise SystemExit("previous reconcile receipt identity is invalid")
+    if receipt.get("result") == "rolled_back":
+        raise SystemExit("exact target previously rolled back; await a new revision or explicitly authorized direct recovery")
+    if receipt.get("result") == "direct_recovery_pending":
+        raise SystemExit("explicit direct recovery remains unresolved")
+    if receipt.get("result") in {"deploying", "deployment_failed"}:
+        if (not isinstance(receipt.get("web_artifact_sha256"), str)
+                or not re.fullmatch(r"[0-9a-f]{64}", receipt["web_artifact_sha256"])
+                or not isinstance(receipt.get("deploy_invocation_id"), str)
+                or not re.fullmatch(r"[0-9a-f]{64}", receipt["deploy_invocation_id"])):
+            raise SystemExit("unsettled deployment receipt identity is invalid")
+        blocked = "exact target has an unsettled deployment; recovery or settlement required"
+        if sys.argv[3] not in {"settle", "effects"}:
+            raise SystemExit(blocked)
+        commit = sys.argv[2]
+        digest = receipt["web_artifact_sha256"]
+        invocation = receipt["deploy_invocation_id"]
+        # Require the original helper's terminal success, not version labels.
+        helper = read_secure_json(Path(sys.argv[4]) / f"{commit}.json", missing_ok=True)
+        expected = {
+            "schema_version": 5, "environment": "production",
+            "commit": commit, "web_artifact_sha256": digest,
+            "api_commit": commit, "frontend_commit": commit,
+            "observed_main_after_deploy": commit,
+            "lock_domain": "weltgewebe-production-deployment-v1",
+            "lock_owner_entrypoint": "reconciler", "lock_handoff": "inherited",
+            "result": "verified", "deploy_invocation_id": invocation,
+        }
+        time_keys = ("started_at", "migration_completed_at", "completed_at")
+        if sys.argv[3] == "effects":
+            # A missing receipt is not a no-effect proof: the helper can
+            # already have changed the web tree. But it is also not proof
+            # that a runtime rollback is appropriate.
+            binding = {key: expected[key] for key in (
+                "schema_version", "environment", "commit", "web_artifact_sha256",
+                "lock_domain", "lock_owner_entrypoint", "lock_handoff", "deploy_invocation_id",
+            )}
+            if (helper is None or set(helper) != set(expected) | set(time_keys)
+                    or any(helper.get(k) != v for k, v in binding.items())
+                    or helper.get("result") not in {"deploying", "failed", "verified"}):
+                raise SystemExit(blocked)
+            print(helper["result"])
+            raise SystemExit(0)
+        if (helper is None or set(helper) != set(expected) | set(time_keys)
+                or any(helper.get(k) != v for k, v in expected.items())):
+            raise SystemExit(blocked)
+        try:
+            times = [datetime.fromisoformat(helper[k].replace("Z", "+00:00"))
+                     for k in time_keys]
+            if any(t.utcoffset() is None for t in times) or not times[0] <= times[1] <= times[2]:
+                raise ValueError("invalid timestamps")
+        except (ValueError, TypeError, AttributeError, OverflowError):
+            raise SystemExit(blocked)
+        archive = Path(sys.argv[5]) / f"web-{commit}-{digest}.tar.gz"
+        def identity(s):
+            return (s.st_dev, s.st_ino, s.st_size, s.st_mode, s.st_uid,
+                    s.st_nlink, s.st_mtime_ns, s.st_ctime_ns)
+        try:
+            fd = os.open(archive, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(fd, "rb") as stream:
+                before = os.fstat(stream.fileno())
+                if (not stat.S_ISREG(before.st_mode) or before.st_uid != 0
+                        or before.st_nlink != 1 or before.st_mode & 0o022):
+                    raise ValueError("unsafe archive metadata")
+                actual = hashlib.file_digest(stream, "sha256").hexdigest()
+                after = os.fstat(stream.fileno())
+                current = archive.lstat()
+                if (actual != digest or identity(before) != identity(after)
+                        or identity(current) != identity(before)):
+                    raise ValueError("archive identity changed")
+        except (OSError, ValueError):
+            raise SystemExit(blocked)
+        print(digest, invocation)
+PY_UNSETTLED_DEPLOY
+}
+
+# An unresolved invocation survives advancement of main. Check before
+# admitting a successor: the single current routine grant must not be
+# replaced while the preceding production effects remain unsettled.
+require_no_other_unsettled_target() {
+  local commit="$1"
+  run_ops_python "$RECEIPT_ROOT" "$commit" << 'PY_OTHER_UNSETTLED'
+import os
+import re
+import sys
+from pathlib import Path
+sys.path.insert(0, os.environ["WELTGEWEBE_OPS_SCRIPT_DIR"])
+from weltgewebe_secure_receipt_io import read_secure_json, validate_secure_directory
+
+directory = Path(sys.argv[1])
+commit = sys.argv[2]
+if not re.fullmatch(r"[0-9a-f]{40}", commit):
+    raise SystemExit("successor commit is invalid")
+if not directory.exists() and not directory.is_symlink():
+    raise SystemExit(0)  # initial deployment has no receipt directory
+validate_secure_directory(directory)
+for path in sorted(directory.iterdir()):
+    if not re.fullmatch(r"[0-9a-f]{40}\.json", path.name) or path.stem == commit:
+        continue
+    receipt = read_secure_json(path)
+    if receipt.get("result") == "direct_recovery_pending":
+        raise SystemExit("explicit direct recovery remains unresolved")
+    if receipt.get("result") not in {"deploying", "deployment_failed"}:
+        continue
+    if (type(receipt.get("schema_version")) is not int
+            or receipt["schema_version"] != 3
+            or receipt.get("target_commit") != path.stem
+            or receipt.get("lock_domain") != "weltgewebe-production-deployment-v1"
+            or receipt.get("lock_owner_entrypoint") != "reconciler"
+            or not isinstance(receipt.get("web_artifact_sha256"), str)
+            or not re.fullmatch(r"[0-9a-f]{64}", receipt["web_artifact_sha256"])
+            or not isinstance(receipt.get("deploy_invocation_id"), str)
+            or not re.fullmatch(r"[0-9a-f]{64}", receipt["deploy_invocation_id"])):
+        raise SystemExit("unsettled predecessor receipt identity is invalid")
+    raise SystemExit(f"unsettled predecessor {path.stem}; recovery or settlement required")
+PY_OTHER_UNSETTLED
+}
+
+pending_runtime_rollback() {
+  local pending commit runtime record settled
+  pending="$(
+    run_ops_python "$RECEIPT_ROOT" << 'PY_PENDING_RUNTIME_ROLLBACK'
+import json
+import os
+import re
+import sys
+from pathlib import Path
+sys.path.insert(0, os.environ["WELTGEWEBE_OPS_SCRIPT_DIR"])
+from weltgewebe_secure_receipt_io import read_secure_json, validate_secure_directory
+directory = Path(sys.argv[1])
+if not directory.exists() and not directory.is_symlink():
+    raise SystemExit(0)
+validate_secure_directory(directory)
+pending = []
+for path in sorted(directory.iterdir()):
+    if not re.fullmatch(r"[0-9a-f]{40}\.json", path.name):
+        continue
+    record = read_secure_json(path)
+    if record.get("result") == "direct_recovery_pending":
+        raise SystemExit("explicit direct recovery remains unresolved; use the authorized direct recovery path")
+    if record.get("result") not in {"deploying", "deployment_failed"}:
+        continue
+    if (type(record.get("schema_version")) is not int
+            or record["schema_version"] != 3
+            or record.get("target_commit") != path.stem
+            or record.get("lock_domain") != "weltgewebe-production-deployment-v1"
+            or record.get("lock_owner_entrypoint") != "reconciler"
+            or not isinstance(record.get("web_artifact_sha256"), str)
+            or not re.fullmatch(r"[0-9a-f]{64}", record["web_artifact_sha256"])
+            or not isinstance(record.get("deploy_invocation_id"), str)
+            or not re.fullmatch(r"[0-9a-f]{64}", record["deploy_invocation_id"])):
+        raise SystemExit("unsettled predecessor receipt identity is invalid")
+    pending.append(record)
+if len(pending) > 1:
+    raise SystemExit("multiple unsettled deployments; cannot select a recovery target")
+if pending:
+    record = pending[0]
+    baseline = record.get("rollback_baseline")
+    if baseline is not None and not isinstance(baseline, dict):
+        raise SystemExit("unsettled rollback baseline is invalid")
+    print(record["target_commit"], int(isinstance(baseline, dict) and "runtime" in baseline),
+          json.dumps(record, sort_keys=True, separators=(",", ":")), sep="\t")
+PY_PENDING_RUNTIME_ROLLBACK
+  )" || return 1
+  [[ -n "$pending" ]] || return 0
+  IFS=$'\t' read -r commit runtime record <<< "$pending"
+  if [[ "$runtime" == 1 ]]; then
+    printf '%s\n' "$record"
+  elif settled="$(require_settled_target "$commit" settle 2> /dev/null)" &&
+    [[ -n "$settled" ]]; then
+    # Successful helper evidence can settle even without a rollback baseline.
+    printf '%s\n' "$record"
+  fi
 }
 
 read_deploy_terminal_result() {
@@ -687,6 +917,8 @@ elif (
     and deployment.get("result") == "failed"
 ):
     print("failed_deployment")
+elif isinstance(deployment, dict) and deployment.get("deploy_invocation_id") == invocation_id:
+    print("untrusted_receipt")
 else:
     contention = read_safe(contention_path)
     if contention == "unsafe":
@@ -710,9 +942,11 @@ PY
 
 repair_observed_deployment_state() {
   local verification_receipt="$1"
-  local deployment_receipt="$DEPLOY_RECEIPT_ROOT/$target_commit.json"
+  local receipt_commit="${3:-$target_commit}"
+  local deployment_receipt="$DEPLOY_RECEIPT_ROOT/$receipt_commit.json"
+  local verification_mode="${2:-repair}"
 
-  run_ops_python "$verification_receipt" "$deployment_receipt" "$target_commit" << 'PY'
+  run_ops_python "$verification_receipt" "$deployment_receipt" "$receipt_commit" "$verification_mode" "${ARTIFACT_ROOT:-}" << 'PY' || return 1
 import json
 import os
 import secrets
@@ -721,21 +955,26 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 sys.path.insert(0, os.environ["WELTGEWEBE_OPS_SCRIPT_DIR"])
-from weltgewebe_secure_receipt_io import (SecureMetadataError, SecurePayloadError, read_secure_json, write_secure_json)
+from weltgewebe_secure_receipt_io import (SecureMetadataError, SecurePayloadError, read_secure_json, validate_secure_directory, write_secure_json)
 
 MAX_RECEIPT_BYTES = 1048576
 verification_path = Path(sys.argv[1])
 deployment_path = Path(sys.argv[2])
 commit = sys.argv[3]
+verification_mode = sys.argv[4]
 
 
-try:
-    verification = read_secure_json(verification_path)
-except (OSError, SecureMetadataError, SecurePayloadError) as exc:
-    raise SystemExit(f"public verification receipt evidence is unsafe: {exc}") from exc
+verification = None
+if verification_mode != "reuse-verified-archive":
+    try:
+        verification = read_secure_json(verification_path)
+    except (OSError, SecureMetadataError, SecurePayloadError) as exc:
+        raise SystemExit(f"public verification receipt evidence is unsafe: {exc}") from exc
 try:
     existing = read_secure_json(deployment_path, missing_ok=True)
 except SecurePayloadError:
+    if verification_mode in {"rollback-baseline", "reuse-verified-archive"}:
+        raise SystemExit("existing deployment receipt is malformed; archive identity unavailable")
     existing = None
 except (OSError, SecureMetadataError) as exc:
     raise SystemExit(f"deployment receipt evidence is unsafe: {exc}") from exc
@@ -1057,6 +1296,53 @@ def migrate_schema4_verified_receipt(payload: object) -> dict[str, object] | Non
     return migrated
 
 
+if verification_mode in {"rollback-baseline", "reuse-verified-archive"}:
+    if verification_mode == "rollback-baseline":
+        validate_limited_public_verification(verification)
+    # Absence is not corruption. Never infer archive identity from
+    # observed version labels, but let authorized successors proceed.
+    if existing is None or existing.get("result") != "verified":
+        raise SystemExit(0)
+    if not is_current_verified_receipt(existing):
+        # Validate legacy direct receipts in memory in both modes. Capture
+        # and reuse must not rewrite the historical receipt.
+        existing = migrate_schema4_verified_receipt(existing)
+    if not is_current_verified_receipt(existing) or existing["result"] != "verified":
+        raise SystemExit("retained archive lacks verified deployment receipt")
+    import hashlib
+    digest = existing["web_artifact_sha256"]
+    root = Path(sys.argv[5])
+    validate_secure_directory(root)
+    archive = root / f"web-{commit}-{digest}.tar.gz"
+    if not archive.exists() and not archive.is_symlink():
+        archive = root / f"web-{commit}.tar.gz"
+    try:
+        archive.lstat()
+    except FileNotFoundError:
+        # Either capture no rollback promise or rebuild the authorized
+        # exact target. Existing unsafe or corrupt bytes remain fatal.
+        raise SystemExit(0)
+    def identity(metadata):
+        return (metadata.st_dev, metadata.st_ino, metadata.st_size,
+                metadata.st_mode, metadata.st_uid, metadata.st_nlink,
+                metadata.st_mtime_ns, metadata.st_ctime_ns)
+    try:
+        fd = os.open(archive, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            before = os.fstat(stream.fileno())
+            if (not stat.S_ISREG(before.st_mode) or before.st_uid != 0
+                    or before.st_nlink != 1 or before.st_mode & 0o022):
+                raise ValueError("unsafe archive metadata")
+            if (hashlib.file_digest(stream, "sha256").hexdigest() != digest
+                    or identity(os.fstat(stream.fileno())) != identity(before)
+                    or identity(archive.lstat()) != identity(before)):
+                raise ValueError("archive bytes or identity differ")
+    except (OSError, ValueError) as exc:
+        raise SystemExit(f"rollback baseline archive is invalid: {exc}") from exc
+    print(json.dumps({"commit": commit, "web_artifact_sha256": digest,
+                      "archive": archive.name}, sort_keys=True))
+    raise SystemExit(0)
+
 artifact_tree = validate_limited_public_verification(verification)
 assert isinstance(verification, dict)
 frontend = verification["frontend"]
@@ -1107,10 +1393,11 @@ payload = {
 }
 write_secure_json(deployment_path, payload)
 PY
+  [[ "$verification_mode" == "rollback-baseline" || "$verification_mode" == "reuse-verified-archive" ]] && return 0
 
-  ln -sfn "receipts/$target_commit.json" "$STATE_ROOT/current.json"
+  ln -sfn "receipts/$receipt_commit.json" "$STATE_ROOT/current.json"
 
-  local candidate_release="$RELEASE_ROOT/$target_commit"
+  local candidate_release="$RELEASE_ROOT/$receipt_commit"
   if [[ -e "$candidate_release" ]]; then
     [[ -d "$candidate_release" && ! -L "$candidate_release" ]] ||
       fail "observed release path is unsafe: $candidate_release"
@@ -1130,7 +1417,7 @@ PY
     (((8#$candidate_mode & 022) == 0)) ||
       fail "observed release is group- or world-writable"
     candidate_head="$(git -C "$candidate_real" rev-parse HEAD)"
-    [[ "$candidate_head" == "$target_commit" ]] ||
+    [[ "$candidate_head" == "$receipt_commit" ]] ||
       fail "observed release does not match the public commit"
     if [[ -L "$STATE_ROOT/current-release" ]]; then
       local previous_release
@@ -1149,11 +1436,679 @@ PY
   fi
 }
 
+# Bind the previous release before modifying the new one. Legacy deployments
+# need no synthetic last-verified record: their real helper receipt plus
+# fresh complete readback and the retained exact archive are sufficient.
+capture_verified_rollback_baseline() {
+  local marker="$STATE_ROOT/current-release"
+  local release root base mode style_sha dark_sha runtime_identity image source proof
+  if [[ ! -e "$marker" && ! -L "$marker" ]]; then
+    return 0 # first deployment has no previous application release
+  fi
+  [[ -L "$marker" ]] || return 1
+  root="$(realpath -e -- "$RELEASE_ROOT")" || return 1
+  release="$(realpath -e -- "$marker")" || return 1
+  base="${release##*/}"
+  [[ "${release%/*}" == "$root" && "$base" =~ ^[0-9a-f]{40}$ &&
+    -d "$release" && ! -L "$release" ]] || return 1
+  [[ "$base" != "$target_commit" ]] || return 0
+  [[ "$(stat --format=%u "$release")" == 0 ]] || return 1
+  mode="$(stat --format=%a "$release")" || return 1
+  (((8#$mode & 022) == 0)) || return 1
+  [[ "$(git -C "$release" rev-parse HEAD)" == "$base" ]] || return 1
+  local rc
+  if git -C "$release" diff --quiet --no-ext-diff --ignore-submodules --; then
+    :
+  else
+    rc=$?
+    ((rc == 1)) || return 1
+    echo "production_rollback_baseline=unavailable reason=previous_release_dirty" >&2
+    return 0
+  fi
+  if git -C "$release" diff --cached --quiet --no-ext-diff --ignore-submodules --; then
+    :
+  else
+    rc=$?
+    ((rc == 1)) || return 1
+    echo "production_rollback_baseline=unavailable reason=previous_release_dirty" >&2
+    return 0
+  fi
+  if git -C "$SOURCE_CHECKOUT" merge-base --is-ancestor "$base" "$target_commit"; then
+    :
+  else
+    rc=$?
+    ((rc == 1)) || return 1
+    echo "production_rollback_baseline=unavailable reason=previous_release_not_ancestor" >&2
+    return 0
+  fi
+  style_sha="$(git -C "$SOURCE_CHECKOUT" show "$base:map-style/style-germany.json" | sha256sum | awk '{print $1}')" || return 1
+  dark_sha="$(git -C "$SOURCE_CHECKOUT" show "$base:map-style/style-germany-dark.json" | sha256sum | awk '{print $1}')" || return 1
+  runtime_identity="$(
+    run_ops_python "$AUTHORIZER" "$SOURCE_CHECKOUT" "$base" << 'PY_ROLLBACK_LOCK'
+import runpy
+import sys
+from pathlib import Path
+reader = runpy.run_path(sys.argv[1])["read_locked_image_identity"]
+lock = reader(Path(sys.argv[2]), sys.argv[3])
+print(lock["image_repository"] + "@" + lock["image_digest"], lock["source_commit"])
+PY_ROLLBACK_LOCK
+  )" || return 1
+  read -r image source <<< "$runtime_identity"
+  proof="$RECEIPT_ROOT/rollback-observed-$base.json"
+  # A degraded previous release is not a verified rollback baseline.
+  # Do not make its health a prerequisite for an authorized roll-forward.
+  if ! "$LIVE_VERIFIER" --expected-commit "$base" --frontend-url "$FRONTEND_URL" \
+    --api-url "$API_URL" --output "$proof" ||
+    ! verify_public_germany_basemap_delivery "$base" "$style_sha" "$dark_sha" \
+      "$expected_germany_artifact_size" "$expected_germany_range_sha" ||
+    ! verify_public_schauwerk_runtime "$image" "$source"; then
+    echo "production_rollback_baseline=unavailable reason=previous_public_readback_failed" >&2
+    return 0
+  fi
+  # The validation-only branch never rewrites either historical receipt.
+  local baseline
+  baseline="$(repair_observed_deployment_state "$proof" rollback-baseline "$base")" || return 1
+  if [[ -z "$baseline" ]]; then
+    echo "production_rollback_baseline=unavailable reason=missing_verified_archive_evidence" >&2
+    return 0
+  fi
+  rollback_compose_runtime capture "$baseline" || return 1
+}
+
+# Use the existing Compose project and previous release, not its full deploy
+# wrapper (which can build, migrate and restart unrelated services).
+rollback_compose_runtime() {
+  run_ops_python "$1" "$2" "$target_commit" "$SOURCE_CHECKOUT" "$RELEASE_ROOT" \
+    "$RUNTIME_ENV" "$ARTIFACT_ROOT" "$ARCHIVE_VALIDATOR" << 'PY_ROLLBACK_RUNTIME'
+import fcntl
+import hashlib
+import json
+import os
+import re
+import stat
+import subprocess
+import sys
+import tarfile
+import tempfile
+from pathlib import Path
+
+mode, raw, target, checkout, releases, runtime_env, artifacts, validator = sys.argv[1:]
+base = json.loads(raw)
+commit = base["commit"]
+apps = ("api", "ollama", "search-worker", "schaubild", "caddy")
+data = ("db", "nats")
+services = apps + data
+hex40 = re.compile(r"[0-9a-f]{40}")
+hex64 = re.compile(r"[0-9a-f]{64}")
+image_id = re.compile(r"sha256:[0-9a-f]{64}")
+
+def require(value, message):
+    if not value:
+        raise ValueError(message)
+
+def run(args, *, env=None, input=None, cwd=None, timeout=30):
+    result = subprocess.run(args, env=env, input=input, cwd=cwd,
+                            capture_output=True, text=True, timeout=timeout)
+    if result.returncode:
+        # Compose may include environment values in diagnostics.
+        raise ValueError(f"{args[0]} operation failed (exit {result.returncode})")
+    return result.stdout.strip()
+
+def git(*args):
+    return run(["git", "--no-replace-objects", "-C", checkout, *args])
+
+def docker(*args):
+    return run(["docker", *args])
+
+def trusted(path, directory=False):
+    path = Path(path)
+    meta = path.lstat()
+    require((stat.S_ISDIR(meta.st_mode) if directory else stat.S_ISREG(meta.st_mode))
+            and meta.st_uid == 0 and not meta.st_mode & 0o022,
+            "unsafe rollback source metadata")
+    return path
+
+def snapshot(allow_missing=False):
+    result = {}
+    for service in services:
+        ids = docker("ps", "--filter", "label=com.docker.compose.project=weltgewebe",
+                     "--filter", f"label=com.docker.compose.service={service}",
+                     "--format", "{{.ID}}").splitlines()
+        if allow_missing and service in apps and not ids:
+            result[service] = None
+            continue
+        require(len(ids) == 1, "rollback service identity is ambiguous")
+        fields = docker("inspect", "--format",
+            '{{json .Id}} {{json .Image}} {{json .Config.Image}} '
+            '{{json (index .Config.Labels "com.docker.compose.config-hash")}}',
+            ids[0])
+        decoder = json.JSONDecoder()
+        values = []
+        while fields:
+            item, end = decoder.raw_decode(fields)
+            values.append(item)
+            fields = fields[end:].lstrip()
+        require(len(values) == 4, "rollback service identity fields differ")
+        cid, iid, ref, digest = values
+        require(hex64.fullmatch(cid) and image_id.fullmatch(iid)
+                and isinstance(ref, str) and ref
+                and hex64.fullmatch(digest), "rollback service identity is invalid")
+        result[service] = {"container": cid, "image": iid, "reference": ref,
+                           "config_hash": digest}
+    return result
+
+def verify_archive():
+    root = trusted(artifacts, True)
+    digest = base["web_artifact_sha256"]
+    require(hex64.fullmatch(digest), "invalid rollback archive digest")
+    name = base["archive"]
+    require(name in {f"web-{commit}.tar.gz", f"web-{commit}-{digest}.tar.gz"},
+            "invalid rollback archive name")
+    archive = trusted(root / name)
+    require(archive.stat().st_nlink == 1, "unsafe rollback archive link count")
+    with archive.open("rb") as stream:
+        require(hashlib.file_digest(stream, "sha256").hexdigest() == digest,
+                "rollback archive changed")
+    run([validator, str(archive)])
+    build = trusted(release / "apps/web/build", True)
+    found = set()
+    with tarfile.open(archive, "r:gz") as bundle:
+        for member in bundle:
+            parts = Path(member.name).parts
+            require(parts and parts[0] == "build" and ".." not in parts,
+                    "rollback archive member escaped web root")
+            path = build.joinpath(*parts[1:])
+            if member.isdir():
+                trusted(path, True)
+            else:
+                require(member.isfile(), "rollback archive member is not regular")
+                trusted(path)
+                require(path.stat().st_nlink == 1, "unsafe rollback web file")
+                with path.open("rb") as actual, bundle.extractfile(member) as expected:
+                    require(hashlib.file_digest(actual, "sha256").digest()
+                            == hashlib.file_digest(expected, "sha256").digest(),
+                            "rollback web tree differs from retained archive")
+                found.add(path.relative_to(build))
+    for directory, subdirs, files in os.walk(build, followlinks=False):
+        for name in subdirs:
+            trusted(Path(directory) / name, True)
+        for name in files:
+            path = trusted(Path(directory) / name)
+            require(path.relative_to(build) in found, "rollback web tree has extra files")
+
+try:
+    require(mode in {"capture", "restore"} and hex40.fullmatch(commit)
+            and hex40.fullmatch(target) and commit != target, "invalid rollback request")
+    git("merge-base", "--is-ancestor", commit, target)
+    def compatible_edge_compose():
+        changed = git("diff", "--name-only", "--no-ext-diff", "--no-renames",
+                      "--ignore-submodules=none", commit, target, "--", "infra/compose")
+        if not changed:
+            return True
+        if changed != "infra/compose/compose.vps.override.yml":
+            return False
+        # The first rollout adds a dedicated Forgejo frontdoor socket only.
+        # Compare native normalized models, not indentation or a path-level
+        # assumption. No host environment file is resolved or printed.
+        names = ("compose.prod.yml", "compose.vps.override.yml")
+        mount = {"type": "bind", "source": "/var/lib/forgejo-course/frontdoor",
+                 "target": "/run/forgejo-frontdoor", "read_only": True,
+                 "bind": {"create_host_path": True}}
+        try:
+            with tempfile.TemporaryDirectory(prefix="weltgewebe-edge-model-") as raw_dir:
+                directory = Path(raw_dir)
+                models = []
+                for revision in (commit, target):
+                    for name in names:
+                        path = "infra/compose/" + name
+                        require(git("ls-tree", revision, "--", path).startswith("100644 blob "),
+                                "unsafe Compose model source")
+                        (directory / name).write_text(git("show", f"{revision}:{path}") + "\n")
+                    models.append(json.loads(run([
+                        "docker", "compose", "-p", "weltgewebe-edge-model",
+                        "-f", str(directory / names[0]), "-f", str(directory / names[1]),
+                        "config", "--no-interpolate", "--no-env-resolution",
+                        "--no-path-resolution", "--format", "json",
+                    ], cwd=directory)))
+            before, after = models
+            old_edge = before["services"].pop("caddy")
+            new_edge = after["services"].pop("caddy")
+            old_volumes = old_edge.pop("volumes", [])
+            new_volumes = new_edge.pop("volumes", [])
+            return (before == after and old_edge == new_edge
+                    and mount not in old_volumes and new_volumes.count(mount) == 1
+                    and [item for item in new_volumes if item != mount] == old_volumes)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError,
+                subprocess.SubprocessError):
+            return False
+
+    # Until a real cross-version compatibility proof exists, allow automatic
+    # restoration only for unchanged backend build and persistence inputs.
+    # This is a conservative eligibility boundary, not a semantic proof of
+    # compatibility for arbitrary backend changes. Check again on restore.
+    backend_inputs = (
+        "apps/api", "Cargo.toml", "Cargo.lock", ".cargo", ".dockerignore",
+        "configs", "contracts", "policies", "toolchain.versions.yml",
+        "scripts/dev/generate-demo-data.sh", "scripts/dev/bootstrap-first-account.sh",
+        "scripts/ops/search-worker-loop.sh", "scripts/weltgewebe-up",
+    )
+    migration_path = "apps/api/migrations"
+    has_migrations = all(
+        git("ls-tree", revision, "--", migration_path).startswith("040000 tree ")
+        for revision in (commit, target)
+    )
+    compatible_inputs = has_migrations and not git(
+        "diff", "--name-only", "--no-ext-diff", "--no-renames",
+        "--ignore-submodules=none", commit, target, "--", *backend_inputs,
+    ) and compatible_edge_compose()
+    if not compatible_inputs:
+        if mode == "capture":
+            # Preserve the verified web evidence without claiming runtime
+            # rollback authority for an exceptional release.
+            print(json.dumps(base, sort_keys=True))
+            raise SystemExit(0)
+        raise ValueError("backend inputs differ; refusing automatic rollback")
+    release = trusted(trusted(releases, True) / commit, True)
+    require(run(["git", "-C", str(release), "rev-parse", "HEAD"]) == commit,
+            "rollback release identity differs")
+    run(["git", "-C", str(release), "diff", "--quiet", "--no-ext-diff",
+         "--ignore-submodules", "--"])
+    run(["git", "-C", str(release), "diff", "--cached", "--quiet",
+         "--no-ext-diff", "--ignore-submodules", "--"])
+    trusted(runtime_env)
+    # Share the existing weltgewebe-up native Compose lock. The production
+    # lock remains held by the reconciler for the complete transaction.
+    compose_lock = os.environ.get("WELTGEWEBE_DEPLOY_LOCK_FILE",
+                                  "/run/lock/weltgewebe-weltgewebe.deploy.lock")
+    fd = os.open(compose_lock, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    meta = os.fstat(fd)
+    require(stat.S_ISREG(meta.st_mode) and meta.st_uid == 0
+            and meta.st_nlink == 1 and not meta.st_mode & 0o022,
+            "unsafe Compose deployment lock")
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    for name in ("apps", "apps/web", "infra", "infra/compose",
+                 "infra/schauwerk-editor", "scripts", "scripts/ops"):
+        trusted(release / name, True)
+    verify_archive()
+    lock = json.loads(trusted(release / "infra/schauwerk-editor/release-lock.json").read_text())
+    require(lock["image_repository"] == "ghcr.io/heimgewebe/schauwerk-schaubild"
+            and image_id.fullmatch(lock["image_digest"]), "invalid rollback renderer lock")
+    env = os.environ.copy()
+    env.update(REPO_DIR=str(release), COMPOSE_PROJECT_NAME="weltgewebe",
+               WELTGEWEBE_ENV_FILE=runtime_env, GIT_COMMIT_SHA=commit,
+               BUILD_TIMESTAMP=git("show", "-s", "--format=%cI", commit),
+               WELTGEWEBE_API_STARTUP_MIGRATIONS="verify-applied",
+               SCHAUWERK_SCHAUBILD_IMAGE=lock["image_repository"]+"@"+lock["image_digest"])
+    resolver = trusted(release / "scripts/ops/resolve_vps_public_bind.py")
+    for family, key in (("ipv4", "CADDY_BIND"), ("ipv6", "CADDY_IPV6_BIND")):
+        if not env.get(key):
+            address = run([sys.executable, "-I", str(resolver), "--family", family])
+            require(family != "ipv4" or bool(address), "rollback IPv4 binding could not be resolved")
+            env[key] = address or "127.0.0.1"
+    files = [str(trusted(release / "infra/compose" / name))
+             for name in ("compose.prod.yml", "compose.vps.override.yml")]
+    compose = ["docker", "compose", "--env-file", runtime_env, "-p", "weltgewebe",
+               "-f", files[0], "-f", files[1]]
+    def projected_hashes(api_id):
+        # Hash the resolved model in memory, including the actual API
+        # namespace; never write or print resolved env_file values.
+        overlay = json.dumps({"services": {
+            service: {"network_mode": "container:" + api_id}
+            for service in ("ollama", "search-worker")}})
+        model = run([*compose, "-f", "-", "config", "--format", "json"],
+                    input=overlay, env=env, cwd=release)
+        hashes = dict(line.split() for line in run(
+            ["docker", "compose", "-p", "weltgewebe", "-f", "-", "config",
+             "--no-interpolate", "--hash", "*"], input=model, env=env,
+            cwd=release).splitlines())
+        require(set(hashes) == set(services)
+                and all(hex64.fullmatch(v) for v in hashes.values()),
+                "rollback Compose service matrix differs")
+        return hashes
+
+    def matches(snapshot_value, expected):
+        if any(snapshot_value[s] is None for s in services):
+            return False
+        hashes = projected_hashes(snapshot_value["api"]["container"])
+        return all(snapshot_value[s]["image"] == expected[s]["image"]
+                   and snapshot_value[s]["reference"] == expected[s]["reference"]
+                   and snapshot_value[s]["config_hash"] == hashes[s]
+                   for s in services)
+
+    current = snapshot(allow_missing=True)
+    # The normal deploy uses git rev-parse --short, whose length can vary
+    # (and can change as new objects arrive). Preserve the actual prior
+    # API image tag rather than inventing a new abbreviation at rollback.
+    version_source = current if mode == "capture" else base["runtime"]
+    api = version_source["api"]
+    worker = version_source["search-worker"]
+    tag = re.fullmatch(r"weltgewebe-api:([0-9a-f]{4,40})",
+                       api["reference"]) if api is not None else None
+    if (tag is None or not commit.startswith(tag.group(1))
+            or worker is None or worker["reference"] != api["reference"]):
+        if mode == "capture":
+            print("production_rollback_baseline=web_only reason=live_api_version_drift", file=sys.stderr)
+            print(json.dumps(base, sort_keys=True))
+            raise SystemExit(0)
+        raise ValueError("rollback API version identity differs")
+    env.update(API_VERSION=tag.group(1), WELTGEWEBE_BUILD=tag.group(1))
+    if mode == "capture":
+        if not matches(current, current):
+            # Source/archive trust was already checked. A missing application
+            # container or configuration drift removes the runtime rollback
+            # promise, not the existing authorized roll-forward path.
+            print("production_rollback_baseline=web_only reason=live_runtime_drift", file=sys.stderr)
+            print(json.dumps(base, sort_keys=True))
+            raise SystemExit(0)
+        for service in services:
+            if docker("image", "inspect", "--format", "{{.Id}}",
+                      current[service]["reference"]) != current[service]["image"]:
+                print("production_rollback_baseline=web_only reason=live_image_reference_drift", file=sys.stderr)
+                print(json.dumps(base, sort_keys=True))
+                raise SystemExit(0)
+        # Retain the mutable local Caddy image even after the next build
+        # reuses its default tag. This one native tag is replaced by the
+        # following distinct release, not an accumulating archive of images.
+        if current["caddy"]["reference"] not in {"weltgewebe-caddy", "weltgewebe-caddy:latest"}:
+            print("production_rollback_baseline=web_only reason=unexpected_caddy_reference", file=sys.stderr)
+            print(json.dumps(base, sort_keys=True))
+            raise SystemExit(0)
+        docker("image", "tag", current["caddy"]["image"], "weltgewebe-caddy:rollback")
+        base["runtime"] = current
+        print(json.dumps(base, sort_keys=True))
+    else:
+        expected = base["runtime"]
+        require(set(expected) == set(services), "rollback runtime evidence is incomplete")
+        for service in services:
+            item = expected[service]
+            require(set(item) == {"container", "image", "reference", "config_hash"}
+                    and hex64.fullmatch(item["container"]) and image_id.fullmatch(item["image"])
+                    and hex64.fullmatch(item["config_hash"]), "invalid rollback runtime record")
+        require(projected_hashes(expected["api"]["container"])
+                == {s: expected[s]["config_hash"] for s in services},
+                "rollback configuration changed since capture")
+        require(all(current[s] == expected[s] for s in data),
+                "database or message-bus container changed; refusing automatic rollback")
+        for service in services:
+            require(docker("image", "inspect", "--format", "{{.Id}}",
+                           expected[service]["image"]) == expected[service]["image"],
+                    "retained rollback image is unavailable")
+        if not matches(current, expected):
+            # The original immutable tags are kept; only the project's local
+            # Caddy tag can be restored to its captured, retained image.
+            for service in services:
+                item = expected[service]
+                reference = item["reference"]
+                if service == "caddy" and reference in {"weltgewebe-caddy", "weltgewebe-caddy:latest"}:
+                    require(docker("image", "inspect", "--format", "{{.Id}}",
+                                   "weltgewebe-caddy:rollback") == item["image"],
+                            "retained Caddy rollback tag differs")
+                    docker("image", "tag", item["image"], reference)
+                require(docker("image", "inspect", "--format", "{{.Id}}", reference)
+                        == item["image"], "rollback image reference changed")
+            run([*compose, "up", "-d", "--no-deps", "--no-build", "--pull", "never",
+                 "--force-recreate", "--wait", "--wait-timeout", "120", *apps],
+                env=env, cwd=release, timeout=180)
+        restored = snapshot()
+        require(all(restored[s] == expected[s] for s in data),
+                "data service identity changed during rollback")
+        require(projected_hashes(expected["api"]["container"])
+                == {s: expected[s]["config_hash"] for s in services},
+                "rollback configuration changed during restoration")
+        require(matches(restored, expected), "restored application identity differs")
+        print("rollback_compose_runtime=verified")
+except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+    # Do not echo arbitrary subprocess/config/parser content into the journal.
+    print("rollback Compose operation refused: " +
+          (str(exc) if type(exc) is ValueError and not isinstance(exc, json.JSONDecodeError)
+           else type(exc).__name__), file=sys.stderr)
+    raise SystemExit(1)
+PY_ROLLBACK_RUNTIME
+}
+
+load_target_readback_expectations() {
+  # Schaubild is a separately versioned native runtime served by this edge.
+  # A same-commit no-op therefore needs the exact reviewed OCI digest from this
+  # repository commit plus live runtime/public-manifest readback.
+  schauwerk_runtime_lock_json="$(
+    git -C "$SOURCE_CHECKOUT" show "$target_commit:infra/schauwerk-editor/release-lock.json"
+  )" || fail "target commit is missing the Schaubild runtime lock"
+  IFS=$'\t' read -r expected_schauwerk_image_ref expected_schauwerk_source_commit <<< "$(
+    SCHAUWERK_RUNTIME_LOCK_JSON="$schauwerk_runtime_lock_json" run_ops_python << 'PY_SCHAUWERK_RUNTIME_LOCK'
+import json
+import os
+import re
+
+try:
+    payload = json.loads(os.environ["SCHAUWERK_RUNTIME_LOCK_JSON"])
+except (KeyError, json.JSONDecodeError) as exc:
+    raise SystemExit(f"invalid Schaubild runtime lock JSON: {exc}")
+expected_keys = {
+    "schema_version",
+    "source_repository",
+    "source_commit",
+    "image_repository",
+    "image_digest",
+    "public_base_path",
+}
+if not isinstance(payload, dict) or set(payload) != expected_keys:
+    raise SystemExit("Schaubild runtime lock field matrix is invalid")
+if payload.get("schema_version") != "weltgewebe-schauwerk-runtime-lock.v1":
+    raise SystemExit("Schaubild runtime lock schema is invalid")
+if payload.get("source_repository") != "heimgewebe/schauwerk":
+    raise SystemExit("Schaubild runtime lock repository is invalid")
+if payload.get("image_repository") != "ghcr.io/heimgewebe/schauwerk-schaubild":
+    raise SystemExit("Schaubild runtime image repository is invalid")
+if payload.get("public_base_path") != "/schaubild":
+    raise SystemExit("Schaubild runtime public base path is invalid")
+source_commit = payload.get("source_commit")
+image_digest = payload.get("image_digest")
+if not isinstance(source_commit, str) or re.fullmatch(r"[0-9a-f]{40}", source_commit) is None:
+    raise SystemExit("Schaubild source commit is invalid")
+if not isinstance(image_digest, str) or re.fullmatch(r"sha256:[0-9a-f]{64}", image_digest) is None:
+    raise SystemExit("Schaubild image digest is invalid")
+print(
+    f"ghcr.io/heimgewebe/schauwerk-schaubild@{image_digest}\t{source_commit}"
+)
+PY_SCHAUWERK_RUNTIME_LOCK
+  )" || fail "target Schaubild runtime lock is invalid"
+  [[ "$expected_schauwerk_image_ref" =~ ^ghcr\.io/heimgewebe/schauwerk-schaubild@sha256:[0-9a-f]{64}$ ]] ||
+    fail "target Schaubild image reference is invalid"
+  [[ "$expected_schauwerk_source_commit" =~ ^[0-9a-f]{40}$ ]] ||
+    fail "target Schaubild source commit is invalid"
+  python3 -I "$AUTHORIZER" --commit "$target_commit" \
+    --image-digest "${expected_schauwerk_image_ref##*@}" ||
+    fail "target OCI digest is not authorized by the production HOLD release"
+
+  # Nationwide Germany is the production sovereign contract. Bind the no-op
+  # decision to the exact Germany style in this commit before public readback.
+  for germany_style in map-style/style-germany.json map-style/style-germany-dark.json; do
+    git -C "$SOURCE_CHECKOUT" cat-file -e "$target_commit:$germany_style" ||
+      fail "target commit is missing required nationwide Germany style: $germany_style"
+  done
+  expected_germany_style_sha="$(
+    git -C "$SOURCE_CHECKOUT" show "$target_commit:map-style/style-germany.json" |
+      sha256sum | awk '{print $1}'
+  )" || return 1
+  [[ "$expected_germany_style_sha" =~ ^[0-9a-f]{64}$ ]] ||
+    fail "target nationwide Germany style hash is invalid"
+  expected_germany_dark_style_sha="$(
+    git -C "$SOURCE_CHECKOUT" show "$target_commit:map-style/style-germany-dark.json" |
+      sha256sum | awk '{print $1}'
+  )" || return 1
+  [[ "$expected_germany_dark_style_sha" =~ ^[0-9a-f]{64}$ ]] ||
+    fail "target nationwide Germany dark style hash is invalid"
+
+  # The public build label alone is insufficient: the local data aliases that
+  # serve nationwide Germany must also be intact before any same-commit no-op.
+  germany_basemap_root="$SOURCE_CHECKOUT/build/basemap"
+  [[ -d "$germany_basemap_root" && ! -L "$germany_basemap_root" ]] ||
+    fail "nationwide Germany basemap artifact root is missing or unsafe"
+  germany_basemap_real="$(realpath -e "$germany_basemap_root")" ||
+    fail "nationwide Germany basemap artifact root cannot be resolved"
+  source_real="$(realpath -e "$SOURCE_CHECKOUT")" || fail "source checkout cannot be resolved"
+  [[ "$germany_basemap_real" == "$source_real/build/basemap" ]] ||
+    fail "nationwide Germany basemap artifact root escaped the production checkout"
+  [[ "$(stat --format=%u "$germany_basemap_real")" == "0" ]] ||
+    fail "nationwide Germany basemap artifact root is not root-owned"
+  germany_basemap_mode="$(stat --format=%a "$germany_basemap_real")"
+  (((8#$germany_basemap_mode & 022) == 0)) ||
+    fail "nationwide Germany basemap artifact root is group- or world-writable"
+  germany_artifact_target=""
+  for germany_alias in basemap-germany.pmtiles basemap-germany.meta.json; do
+    germany_path="$germany_basemap_real/$germany_alias"
+    [[ -e "$germany_path" || -L "$germany_path" ]] ||
+      fail "required nationwide Germany basemap alias is missing: $germany_alias"
+    germany_target="$(realpath -e "$germany_path")" ||
+      fail "required nationwide Germany basemap alias is broken: $germany_alias"
+    case "$germany_target" in
+      "$germany_basemap_real"/*) ;;
+      *) fail "nationwide Germany basemap alias escapes canonical data root: $germany_alias" ;;
+    esac
+    [[ -f "$germany_target" && -s "$germany_target" ]] ||
+      fail "nationwide Germany basemap alias is not a non-empty regular file: $germany_alias"
+    [[ "$(stat --format=%u "$germany_target")" == "0" ]] ||
+      fail "nationwide Germany basemap target is not root-owned: $germany_alias"
+    germany_target_mode="$(stat --format=%a "$germany_target")"
+    (((8#$germany_target_mode & 022) == 0)) ||
+      fail "nationwide Germany basemap target is group- or world-writable: $germany_alias"
+    if [[ "$germany_alias" == "basemap-germany.pmtiles" ]]; then
+      germany_artifact_target="$germany_target"
+    fi
+  done
+  [[ -n "$germany_artifact_target" ]] ||
+    fail "nationwide Germany PMTiles target was not selected"
+  expected_germany_artifact_size="$(stat --format=%s "$germany_artifact_target")"
+  [[ "$expected_germany_artifact_size" =~ ^[0-9]+$ ]] ||
+    fail "selected nationwide Germany PMTiles size is invalid"
+  ((expected_germany_artifact_size >= 127)) ||
+    fail "selected nationwide Germany PMTiles artifact is too small for the range proof"
+  expected_germany_range_sha="$(
+    run_ops_python "$germany_artifact_target" << 'PY_SELECTED_GERMANY_RANGE'
+import hashlib
+import sys
+from pathlib import Path
+
+artifact_path = Path(sys.argv[1])
+with artifact_path.open("rb") as artifact:
+    payload = artifact.read(127)
+if len(payload) != 127:
+    raise SystemExit("selected Germany PMTiles artifact has fewer than 127 bytes")
+print(hashlib.sha256(payload).hexdigest())
+PY_SELECTED_GERMANY_RANGE
+  )" || fail "could not hash the selected nationwide Germany PMTiles range"
+  [[ "$expected_germany_range_sha" =~ ^[0-9a-f]{64}$ ]] ||
+    fail "selected nationwide Germany PMTiles range hash is invalid"
+
+}
+
+# Called only after the pending failure was durably recorded.
+attempt_application_rollback() {
+  local base style_sha dark_sha runtime_identity image source proof effects
+  # Do not claim a rollback for an unbound helper failure. An exact
+  # contention is handled separately as a retryable pre-effect failure.
+  effects="$(require_settled_target "$target_commit" effects)" || return 1
+  [[ -n "$effects" ]] || return 1
+  # Preserve a healthy target for read-only settlement.
+  if [[ -n "$(require_settled_target "$target_commit" settle 2> /dev/null)" ]] &&
+    "$LIVE_VERIFIER" --expected-commit "$target_commit" --frontend-url "$FRONTEND_URL" --api-url "$API_URL" --wait-seconds 120 --poll-seconds 5 --output "$RECEIPT_ROOT/rollback-check-$target_commit.json" &&
+    verify_public_germany_basemap_delivery "$target_commit" "$expected_germany_style_sha" "$expected_germany_dark_style_sha" "$expected_germany_artifact_size" "$expected_germany_range_sha" &&
+    verify_public_schauwerk_runtime "$expected_schauwerk_image_ref" "$expected_schauwerk_source_commit"; then
+    return 0
+  fi
+  [[ -n "$rollback_baseline" ]] || return 1
+  base="$(
+    run_ops_python "$rollback_baseline" << 'PY_ROLLBACK_BASE'
+import json
+import sys
+record = json.loads(sys.argv[1])
+if "runtime" in record:
+    print(record["commit"])
+PY_ROLLBACK_BASE
+  )" || return 1
+  [[ -n "$base" ]] || return 1
+  [[ "$base" =~ ^[0-9a-f]{40}$ && "$base" != "$target_commit" ]] || return 1
+  python3 -I "$AUTHORIZER" --commit "$target_commit" --image-digest "${expected_schauwerk_image_ref##*@}" || return 1
+  rollback_compose_runtime restore "$rollback_baseline" || return 1
+  style_sha="$(git -C "$SOURCE_CHECKOUT" show "$base:map-style/style-germany.json" | sha256sum | awk '{print $1}')" || return 1
+  dark_sha="$(git -C "$SOURCE_CHECKOUT" show "$base:map-style/style-germany-dark.json" | sha256sum | awk '{print $1}')" || return 1
+  runtime_identity="$(
+    run_ops_python "$AUTHORIZER" "$SOURCE_CHECKOUT" "$base" << 'PY_ROLLBACK_VERIFY_LOCK'
+import runpy
+import sys
+from pathlib import Path
+reader = runpy.run_path(sys.argv[1])["read_locked_image_identity"]
+lock = reader(Path(sys.argv[2]), sys.argv[3])
+print(lock["image_repository"] + "@" + lock["image_digest"], lock["source_commit"])
+PY_ROLLBACK_VERIFY_LOCK
+  )" || return 1
+  read -r image source <<< "$runtime_identity"
+  proof="$RECEIPT_ROOT/rollback-verified-$target_commit.json"
+  "$LIVE_VERIFIER" --expected-commit "$base" --frontend-url "$FRONTEND_URL" --api-url "$API_URL" --wait-seconds 120 --poll-seconds 5 --output "$proof" || return 1
+  verify_public_germany_basemap_delivery "$base" "$style_sha" "$dark_sha" "$expected_germany_artifact_size" "$expected_germany_range_sha" || return 1
+  verify_public_schauwerk_runtime "$image" "$source" || return 1
+  local verified_archive
+  verified_archive="$(repair_observed_deployment_state "$proof" rollback-baseline "$base")" || return 1
+  [[ -n "$verified_archive" ]] || return 1
+  ln -sfn "$RELEASE_ROOT/$base" "$STATE_ROOT/current-release" || return 1
+  ln -sfn "receipts/$base.json" "$STATE_ROOT/current.json" || return 1
+  write_state rolled_back "$target_commit" "previous application runtime restored and publicly verified" || return 1
+  echo "production_reconcile=rolled_back failed=$target_commit restored=$base"
+}
+
+# Resume a previous mutation before fetching or admitting a successor.
+# A successful original helper takes precedence over rollback.
+resume_pending_runtime_rollback() {
+  local record="$1" projection
+  state_result="settlement_pending"
+  projection="$(
+    run_ops_python "$record" << 'PY_RESUME_ROLLBACK'
+import json
+import sys
+record = json.loads(sys.argv[1])
+print(record["target_commit"])
+print(record["web_artifact_sha256"])
+print(record["deploy_invocation_id"])
+print(json.dumps(record["rollback_baseline"], separators=(",", ":"), sort_keys=True) if record.get("rollback_baseline") else "")
+PY_RESUME_ROLLBACK
+  )" || return 1
+  {
+    read -r target_commit
+    read -r artifact_sha
+    read -r deploy_invocation_id
+    read -r rollback_baseline
+  } <<< "$projection"
+  python3 -I "$AUTHORIZER" --commit "$target_commit" \
+    --source-repository "$SOURCE_CHECKOUT" || return 1
+  load_target_readback_expectations || return 1
+  attempt_application_rollback || return 1
+  if [[ "$state_result" == "rolled_back" ]]; then
+    echo "production_reconcile=recovered_interrupted_rollback"
+    return 0
+  fi
+  local settled observed proof
+  settled="$(require_settled_target "$target_commit" settle)" || return 1
+  [[ "$settled" == "$artifact_sha $deploy_invocation_id" ]] || return 1
+  proof="$RECEIPT_ROOT/rollback-check-$target_commit.json"
+  observed="$(fetch_main)" || return 1
+  python3 -I "$AUTHORIZER" --commit "$target_commit" \
+    --image-digest "${expected_schauwerk_image_ref##*@}" || return 1
+  repair_observed_deployment_state "$proof" || return 1
+  if [[ "$observed" == "$target_commit" ]]; then
+    write_state verified "$target_commit" "original helper invocation and fresh public readback verified" || return 1
+  else
+    [[ "$observed" =~ ^[0-9a-f]{40}$ ]] || return 1
+    write_state superseded_after_verify "$observed" "original helper invocation verified after main advanced" || return 1
+  fi
+  ln -sfn "reconcile-receipts/$target_commit.json" "$STATE_ROOT/reconcile-current.json" || return 1
+  echo "production_reconcile=settled_verified commit=$target_commit artifact_sha256=$artifact_sha"
+}
+
 is_terminal_success_state() {
   case "$1" in
     consistent_observed_unattested | deferred | verified | verified_observed | \
       superseded_after_observe | superseded_after_migration | \
-      superseded_after_deploy | superseded_after_verify)
+      superseded_after_deploy | superseded_after_verify | rolled_back)
       return 0
       ;;
     *)
@@ -1175,26 +2130,116 @@ cleanup() {
     rm -f -- "$source_archive"
   fi
   if ((rc != 0)) && [[ -n "$target_commit" ]] &&
+    [[ "$state_result" != "settlement_pending" ]] &&
     ! is_terminal_success_state "$state_result"; then
-    write_state "failed" "" "reconciler exit code $rc" || true
+    if [[ "$state_result" == "deploying" ]]; then
+      if write_state "deployment_failed" "" "deployment invocation unresolved; reconciler exit code $rc" &&
+        [[ -n "${rollback_baseline:-}" ]]; then
+        attempt_application_rollback || echo "production rollback unresolved; retained exact failure evidence" >&2
+      fi
+    elif [[ "$state_result" != "failed_before_effects" ]]; then
+      write_state "failed" "" "reconciler exit code $rc" || true
+    fi
   fi
   exit "$rc"
 }
 trap cleanup EXIT
 
+# A commit is not a byte identity: retries can produce different archives.
+# Publish by commit AND content hash, never overwrite a verified archive.
+publish_web_artifact() {
+  local existing_sha mode
+  [[ "$target_commit" =~ ^[0-9a-f]{40}$ ]] || fail "frontend artifact commit is invalid"
+  [[ -f "$temporary_artifact" && -s "$temporary_artifact" && ! -L "$temporary_artifact" ]] ||
+    fail "frontend artifact stream is missing or unsafe"
+  [[ "$(stat --format=%u "$temporary_artifact")" == "0" &&
+  "$(stat --format=%h "$temporary_artifact")" == "1" ]] ||
+    fail "frontend artifact staging ownership is unsafe"
+  chmod 0600 "$temporary_artifact"
+  artifact_sha="$(sha256sum "$temporary_artifact" | awk '{print $1}')"
+  [[ "$artifact_sha" =~ ^[0-9a-f]{64}$ ]] || fail "frontend artifact hash is invalid"
+  artifact="$ARTIFACT_ROOT/web-$target_commit-$artifact_sha.tar.gz"
+  if [[ -e "$artifact" || -L "$artifact" ]]; then
+    [[ -f "$artifact" && ! -L "$artifact" &&
+      "$(stat --format=%u "$artifact")" == "0" &&
+      "$(stat --format=%h "$artifact")" == "1" ]] ||
+      fail "existing content-addressed frontend artifact is unsafe"
+    mode="$(stat --format=%a "$artifact")"
+    (((8#$mode & 022) == 0)) || fail "existing frontend artifact is writable by other users"
+    existing_sha="$(sha256sum "$artifact" | awk '{print $1}')"
+    [[ "$existing_sha" == "$artifact_sha" ]] ||
+      fail "existing content-addressed frontend artifact is corrupt"
+    rm -f -- "$temporary_artifact"
+  else
+    # The existing production lock serializes publishers. No copy or hardlink
+    # is needed, and an unexpected destination must never be overwritten.
+    mv -T --no-clobber -- "$temporary_artifact" "$artifact"
+    [[ ! -e "$temporary_artifact" ]] || fail "frontend artifact publication conflicted"
+  fi
+  temporary_artifact=""
+  # Make archive and directory entry durable before any verified receipt.
+  sync "$artifact" "$ARTIFACT_ROOT"
+}
+
 prune_artifacts() {
-  local old_artifact
-  local -a web_artifacts=()
+  local old_artifact protected_commits last_verified verified_commit verified_sha retained_commit candidate
+  local -a web_artifacts=() retained_paths=()
   find "$ARTIFACT_ROOT" -maxdepth 1 -type f -name 'source-*.tar' -delete
+
+  # Deferred builds and failed deployments must not evict a usable
+  # previous web bundle. Invalid release markers inhibit web pruning.
+  if ! protected_commits="$(protected_release_commits)"; then
+    echo "skipping web artifact pruning: protected release identity unavailable" >&2
+    return 0
+  fi
+  protected_commits+=$'\n'"$target_commit"
+
+  # Pin the exact last verified bytes, not every retry of the same commit.
+  # Legacy commit-only bundles remain retained for pre-upgrade installations.
+  if ! last_verified="$(last_verified_identity)"; then
+    echo "skipping web artifact pruning: last verified identity unavailable" >&2
+    return 0
+  fi
+  if [[ -n "$last_verified" ]]; then
+    read -r verified_commit verified_sha <<< "$last_verified"
+    retained_paths+=("$ARTIFACT_ROOT/web-$verified_commit-$verified_sha.tar.gz")
+  fi
+  if [[ "${artifact_sha:-}" =~ ^[0-9a-f]{64}$ ]]; then
+    retained_paths+=("$ARTIFACT_ROOT/web-$target_commit-$artifact_sha.tar.gz")
+  fi
+
+  mapfile -t web_artifacts < <(find "$ARTIFACT_ROOT" -maxdepth 1 -type f -name 'web-*.tar.gz' -printf '%T@ %p\n' | sort -nr | cut -d' ' -f2-)
+  while IFS= read -r retained_commit; do
+    [[ "$retained_commit" =~ ^[0-9a-f]{40}$ ]] || continue
+    retained_paths+=("$ARTIFACT_ROOT/web-$retained_commit.tar.gz")
+    # Keep one newest content-addressed archive for each ordinary marker.
+    # Older failed retry variants remain subject to normal age/count pruning.
+    for candidate in "${web_artifacts[@]}"; do
+      if [[ "$candidate" == "$ARTIFACT_ROOT/web-$retained_commit-"* &&
+        "${candidate##*/}" =~ ^web-[0-9a-f]{40}-[0-9a-f]{64}\.tar\.gz$ ]]; then
+        retained_paths+=("$candidate")
+        break
+      fi
+    done
+  done <<< "$protected_commits"
+
+  is_retained_web_artifact() {
+    local candidate="$1" retained_path
+    for retained_path in "${retained_paths[@]}"; do
+      [[ "$candidate" == "$retained_path" ]] && return 0
+    done
+    return 1
+  }
+
   while IFS= read -r old_artifact; do
-    [[ "$old_artifact" == "$ARTIFACT_ROOT/web-$target_commit.tar.gz" ]] && continue
+    is_retained_web_artifact "$old_artifact" && continue
     rm -f -- "$old_artifact"
   done < <(find "$ARTIFACT_ROOT" -maxdepth 1 -type f -name 'web-*.tar.gz' -mtime +7 -print)
 
   mapfile -t web_artifacts < <(find "$ARTIFACT_ROOT" -maxdepth 1 -type f -name 'web-*.tar.gz' -printf '%T@ %p\n' | sort -nr | cut -d' ' -f2-)
   if ((${#web_artifacts[@]} > 20)); then
     for old_artifact in "${web_artifacts[@]:20}"; do
-      [[ "$old_artifact" == "$ARTIFACT_ROOT/web-$target_commit.tar.gz" ]] && continue
+      is_retained_web_artifact "$old_artifact" && continue
       rm -f -- "$old_artifact"
     done
   fi
@@ -1395,80 +2440,96 @@ cleanup_release_runtime_paths() {
   rmdir "$release_dir/build" 2> /dev/null || true
 }
 
+# Retention is not authorization: these markers identify artifacts that must
+# survive pruning, not proof that a release is currently safe to deploy.
+protected_release_commits() {
+  local release_root_real marker release commit mode
+  release_root_real="$(realpath -e -- "$RELEASE_ROOT")" || return 1
+  for marker in current-release previous-release; do
+    if [[ ! -e "$STATE_ROOT/$marker" && ! -L "$STATE_ROOT/$marker" ]]; then
+      if [[ "$marker" == current-release ]]; then
+        echo "current release marker is unavailable" >&2
+        return 1
+      fi
+      continue
+    fi
+    [[ -L "$STATE_ROOT/$marker" ]] || return 1
+    release="$(readlink -f -- "$STATE_ROOT/$marker")" || return 1
+    commit="${release##*/}"
+    [[ "${release%/*}" == "$release_root_real" &&
+      "$commit" =~ ^[0-9a-f]{40}$ && -d "$release" && ! -L "$release" ]] || return 1
+    [[ "$(stat --format=%u "$release")" == "0" ]] || return 1
+    mode="$(stat --format=%a "$release")" || return 1
+    (((8#$mode & 022) == 0)) || return 1
+    printf '%s\n' "$commit"
+  done
+
+  # The deployment helper advances current-release after its own public
+  # readback, before the reconciler's additional basemap/renderer checks.
+  # Retain the last reconciled candidate even if subsequent attempts have
+  # moved both deployment markers. Do not equate this pointer with approval.
+  marker="$STATE_ROOT/reconcile-current.json"
+  if [[ -e "$marker" || -L "$marker" ]]; then
+    [[ -L "$marker" ]] || return 1
+    release="$(readlink -- "$marker")" || return 1
+    [[ "$release" =~ ^reconcile-receipts/([0-9a-f]{40})\.json$ ]] || return 1
+    commit="${BASH_REMATCH[1]}"
+    [[ -f "$STATE_ROOT/$release" && ! -L "$STATE_ROOT/$release" ]] || return 1
+    [[ "$(stat --format=%u "$STATE_ROOT/$release")" == "0" ]] || return 1
+    mode="$(stat --format=%a "$STATE_ROOT/$release")" || return 1
+    (((8#$mode & 022) == 0)) || return 1
+    printf '%s\n' "$commit"
+  fi
+
+  # A newer no-op or partial deploy may move every ordinary marker.
+  # Keep the last fully verified release even then; this historical
+  # receipt is retention evidence, never automatic rollback authority.
+  local last_verified
+  last_verified="$(last_verified_identity)" || return 1
+  if [[ -n "$last_verified" ]]; then
+    printf '%s\n' "${last_verified%% *}"
+  fi
+}
+
+last_verified_identity() {
+  local marker
+  marker="$STATE_ROOT/reconcile-receipts/last-verified.json"
+  if [[ -e "$marker" || -L "$marker" ]]; then
+    run_ops_python "$marker" << 'PY_LAST_VERIFIED'
+import os
+import re
+import sys
+sys.path.insert(0, os.environ["WELTGEWEBE_OPS_SCRIPT_DIR"])
+from weltgewebe_secure_receipt_io import read_secure_json
+
+receipt = read_secure_json(sys.argv[1])
+commit = receipt.get("target_commit")
+digest = receipt.get("web_artifact_sha256")
+if (type(receipt.get("schema_version")) is not int
+        or receipt["schema_version"] != 3
+        or receipt.get("result") != "verified"
+        or not isinstance(commit, str) or not re.fullmatch(r"[0-9a-f]{40}", commit)
+        or receipt.get("observed_main") != commit
+        or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)
+        or receipt.get("lock_domain") != "weltgewebe-production-deployment-v1"
+        or receipt.get("lock_owner_entrypoint") != "reconciler"):
+    raise SystemExit("last verified deployment receipt is invalid")
+print(commit, digest)
+PY_LAST_VERIFIED
+  fi
+}
+
 prune_releases() {
-  local release_root_real
-  local current_release=""
-  local previous_release=""
-  local current_name
-  local previous_name
-  local release_candidates
-  local release_dir
-  local release_name
-  local release_head
-  local release_status
-  local release_mode
+  local release_root_real protected_commits
+  local release_candidates release_dir release_name release_head release_status
 
   release_root_real="$(realpath -e -- "$RELEASE_ROOT")" || {
     echo "skipping release pruning: release root is unavailable" >&2
     return 0
   }
-  if [[ -e "$STATE_ROOT/current-release" || -L "$STATE_ROOT/current-release" ]]; then
-    [[ -L "$STATE_ROOT/current-release" ]] || {
-      echo "skipping release pruning: current release marker is unsafe" >&2
-      return 0
-    }
-    current_release="$(readlink -f "$STATE_ROOT/current-release" 2> /dev/null || true)"
-  fi
-  if [[ -e "$STATE_ROOT/previous-release" || -L "$STATE_ROOT/previous-release" ]]; then
-    [[ -L "$STATE_ROOT/previous-release" ]] || {
-      echo "skipping release pruning: previous release marker is unsafe" >&2
-      return 0
-    }
-    previous_release="$(readlink -f "$STATE_ROOT/previous-release" 2> /dev/null || true)"
-    if [[ -z "$previous_release" ]]; then
-      echo "skipping release pruning: previous release marker is broken" >&2
-      return 0
-    fi
-  fi
-  if [[ -z "$current_release" ]]; then
-    echo "skipping release pruning: current release marker is unavailable" >&2
+  if ! protected_commits="$(protected_release_commits)"; then
+    echo "skipping release pruning: protected release identity unavailable" >&2
     return 0
-  fi
-
-  current_name="${current_release##*/}"
-  if [[ "${current_release%/*}" != "$release_root_real" ||
-    ! "$current_name" =~ ^[0-9a-f]{40}$ ||
-    ! -d "$current_release" || -L "$current_release" ]]; then
-    echo "skipping release pruning: current release marker is not a canonical release" >&2
-    return 0
-  fi
-  [[ "$(stat --format=%u "$current_release")" == "0" ]] || {
-    echo "skipping release pruning: current release is not root-owned" >&2
-    return 0
-  }
-  release_mode="$(stat --format=%a "$current_release")"
-  (((8#$release_mode & 022) == 0)) || {
-    echo "skipping release pruning: current release is group- or world-writable" >&2
-    return 0
-  }
-
-  if [[ -n "$previous_release" ]]; then
-    previous_name="${previous_release##*/}"
-    if [[ "${previous_release%/*}" != "$release_root_real" ||
-      ! "$previous_name" =~ ^[0-9a-f]{40}$ ||
-      ! -d "$previous_release" || -L "$previous_release" ]]; then
-      echo "skipping release pruning: previous release marker is not a canonical release" >&2
-      return 0
-    fi
-    [[ "$(stat --format=%u "$previous_release")" == "0" ]] || {
-      echo "skipping release pruning: previous release is not root-owned" >&2
-      return 0
-    }
-    release_mode="$(stat --format=%a "$previous_release")"
-    (((8#$release_mode & 022) == 0)) || {
-      echo "skipping release pruning: previous release is group- or world-writable" >&2
-      return 0
-    }
   fi
 
   if ! release_candidates="$(
@@ -1482,7 +2543,7 @@ prune_releases() {
     [[ -n "$release_name" ]] || continue
     [[ "$release_name" =~ ^[0-9a-f]{40}$ ]] || continue
     release_dir="$release_root_real/$release_name"
-    [[ "$release_dir" == "$current_release" || "$release_dir" == "$previous_release" ]] && continue
+    grep -Fxq -- "$release_name" <<< "$protected_commits" && continue
     [[ -d "$release_dir" && ! -L "$release_dir" ]] || continue
     [[ "$(stat --format=%u "$release_dir")" == "0" ]] || continue
     release_head="$(git -C "$release_dir" rev-parse HEAD 2> /dev/null || true)"
@@ -1597,6 +2658,24 @@ unsafe_git_path="$(find "$git_common_dir" -xdev \( ! -user root -o -perm /022 \)
 [[ -z "$(find "$git_common_dir/objects" -xdev -type l -print -quit)" ]] ||
   fail "Git object store contains a symlink outside the trust boundary"
 
+# Existing pending runtime evidence is not a request for a new release.
+# The unlocked scan is only a hint; authoritative selection is lock-held.
+if [[ -d "$RECEIPT_ROOT" || -L "$RECEIPT_ROOT" ]]; then
+  pending_runtime="$(pending_runtime_rollback)" || fail "pending deployment evidence is unsafe"
+  if [[ -n "$pending_runtime" ]]; then
+    [[ -f "$PRODUCTION_LOCK_FILE" && ! -L "$PRODUCTION_LOCK_FILE" ]] ||
+      fail "pending rollback lacks existing production lock"
+    acquire_production_lock
+    pending_runtime="$(pending_runtime_rollback)" || fail "pending deployment evidence is unsafe"
+    if [[ -n "$pending_runtime" ]]; then
+      resume_pending_runtime_rollback "$pending_runtime" ||
+        fail "previous deployment is not settled; recovery remains pending"
+      exit 0
+    fi
+    exec 9>&-
+  fi
+fi
+
 # Read-only remote identity check BEFORE creating state directories or locks.
 # The later, lock-held fetch must agree and still match this root decision.
 preflight_main="$(git -C "$SOURCE_CHECKOUT" ls-remote --exit-code origin refs/heads/main | awk 'NR==1 {print $1}')" ||
@@ -1610,6 +2689,7 @@ preflight_main="$(git -C "$SOURCE_CHECKOUT" ls-remote --exit-code origin refs/he
 # Any malformed/withdrawn HOLD remains fatal through the preceding --preflight.
 approval_error=""
 routine_lock_held=false
+admitted_routine_commit=""
 if ! approval_error="$(python3 -I "$AUTHORIZER" --commit "$preflight_main" 2>&1)"; then
   approved_commit="$(python3 -I "$AUTHORIZER" --approved-commit)" ||
     fail "production HOLD approval could not be revalidated"
@@ -1620,7 +2700,7 @@ if ! approval_error="$(python3 -I "$AUTHORIZER" --commit "$preflight_main" 2>&1)
     fail "production HOLD rejected its own approved commit"
   fi
   if ! python3 -I "$AUTHORIZER" --routine-enabled; then
-    echo "production_reconcile=awaiting_approval approved=$approved_commit remote=$preflight_main no_deploy_effects=true"
+    echo "production_reconcile=awaiting_approval reason=routine_not_enabled approved=$approved_commit remote=$preflight_main no_deploy_effects=true"
     exit "$EXIT_APPROVAL_PENDING"
   fi
   # Routine admission is only available on an initialized production instance.
@@ -1629,6 +2709,8 @@ if ! approval_error="$(python3 -I "$AUTHORIZER" --commit "$preflight_main" 2>&1)
     fail "routine admission requires the existing production deployment lock"
   acquire_production_lock
   routine_lock_held=true
+  require_no_other_unsettled_target "$preflight_main" ||
+    fail "previous deployment is not settled; no successor admission"
   if ! git -C "$SOURCE_CHECKOUT" cat-file -e "$preflight_main^{commit}" 2> /dev/null; then
     git -C "$SOURCE_CHECKOUT" fetch --no-write-fetch-head --no-tags \
       --no-auto-gc --no-recurse-submodules origin "$preflight_main" ||
@@ -1636,9 +2718,10 @@ if ! approval_error="$(python3 -I "$AUTHORIZER" --commit "$preflight_main" 2>&1)
   fi
   if ! python3 -I "$AUTHORIZER" --admit-routine "$preflight_main" \
     --source-repository "$SOURCE_CHECKOUT" --production-lock-file "$PRODUCTION_LOCK_FILE"; then
-    echo "production_reconcile=awaiting_approval approved=$approved_commit remote=$preflight_main no_deploy_effects=true"
+    echo "production_reconcile=awaiting_approval reason=routine_admission_rejected approved=$approved_commit remote=$preflight_main no_deploy_effects=true"
     exit "$EXIT_APPROVAL_PENDING"
   fi
+  admitted_routine_commit="$preflight_main"
 fi
 # Admission must bind the OCI digest from immutable source bytes before
 # shared state directories, tracking refs, timers, locks or Docker effects.
@@ -1660,6 +2743,8 @@ install -d -o root -g root -m 0700 "$DEPLOY_RECEIPT_ROOT/contention"
 install -d -o root -g root -m 0755 "$RELEASE_ROOT"
 if [[ "$routine_lock_held" != true ]]; then
   acquire_production_lock
+  require_no_other_unsettled_target "$preflight_main" ||
+    fail "previous deployment is not settled; no successor attempt"
 fi
 prune_deploy_contention_receipts
 
@@ -1669,142 +2754,30 @@ available_kib="$(df -Pk "$ARTIFACT_ROOT" | awk 'NR==2 {print $4}')"
 
 target_commit="$(fetch_main)"
 [[ "$target_commit" =~ ^[0-9a-f]{40}$ ]] || fail "origin/main did not resolve to a full commit"
+# Main may advance between the preflight and lock-held fetch.
+if [[ "$target_commit" != "$preflight_main" ]] && ! require_no_other_unsettled_target "$target_commit"; then
+  target_commit=""
+  fail "previous deployment is not settled; no successor attempt"
+fi
+if ! settlement_identity="$(require_settled_target "$target_commit" settle)"; then
+  # The EXIT trap must not replace the very evidence that stopped the retry.
+  target_commit=""
+  fail "previous deployment is not settled; no new deployment attempt"
+fi
+if [[ -n "$settlement_identity" ]]; then
+  # Preserve original intent until every readback passes.
+  state_result="settlement_pending"
+  read -r artifact_sha deploy_invocation_id <<< "$settlement_identity"
+  [[ "$artifact_sha" =~ ^[0-9a-f]{64}$ && "$deploy_invocation_id" =~ ^[0-9a-f]{64}$ ]] ||
+    fail "settlement identity projection is invalid"
+fi
 python3 -I "$AUTHORIZER" --commit "$target_commit" ||
   fail "origin/main does not equal the authorized production release"
-write_state "observed" "$target_commit" "reconcile started"
+if [[ "$state_result" != "settlement_pending" ]]; then
+  write_state "observed" "$target_commit" "reconcile started"
+fi
 
-# Schaubild is a separately versioned native runtime served by this edge.
-# A same-commit no-op therefore needs the exact reviewed OCI digest from this
-# repository commit plus live runtime/public-manifest readback.
-schauwerk_runtime_lock_json="$(
-  git -C "$SOURCE_CHECKOUT" show "$target_commit:infra/schauwerk-editor/release-lock.json"
-)" || fail "target commit is missing the Schaubild runtime lock"
-IFS=$'\t' read -r expected_schauwerk_image_ref expected_schauwerk_source_commit <<< "$(
-  SCHAUWERK_RUNTIME_LOCK_JSON="$schauwerk_runtime_lock_json" run_ops_python << 'PY_SCHAUWERK_RUNTIME_LOCK'
-import json
-import os
-import re
-
-try:
-    payload = json.loads(os.environ["SCHAUWERK_RUNTIME_LOCK_JSON"])
-except (KeyError, json.JSONDecodeError) as exc:
-    raise SystemExit(f"invalid Schaubild runtime lock JSON: {exc}")
-expected_keys = {
-    "schema_version",
-    "source_repository",
-    "source_commit",
-    "image_repository",
-    "image_digest",
-    "public_base_path",
-}
-if not isinstance(payload, dict) or set(payload) != expected_keys:
-    raise SystemExit("Schaubild runtime lock field matrix is invalid")
-if payload.get("schema_version") != "weltgewebe-schauwerk-runtime-lock.v1":
-    raise SystemExit("Schaubild runtime lock schema is invalid")
-if payload.get("source_repository") != "heimgewebe/schauwerk":
-    raise SystemExit("Schaubild runtime lock repository is invalid")
-if payload.get("image_repository") != "ghcr.io/heimgewebe/schauwerk-schaubild":
-    raise SystemExit("Schaubild runtime image repository is invalid")
-if payload.get("public_base_path") != "/schaubild":
-    raise SystemExit("Schaubild runtime public base path is invalid")
-source_commit = payload.get("source_commit")
-image_digest = payload.get("image_digest")
-if not isinstance(source_commit, str) or re.fullmatch(r"[0-9a-f]{40}", source_commit) is None:
-    raise SystemExit("Schaubild source commit is invalid")
-if not isinstance(image_digest, str) or re.fullmatch(r"sha256:[0-9a-f]{64}", image_digest) is None:
-    raise SystemExit("Schaubild image digest is invalid")
-print(
-    f"ghcr.io/heimgewebe/schauwerk-schaubild@{image_digest}\t{source_commit}"
-)
-PY_SCHAUWERK_RUNTIME_LOCK
-)" || fail "target Schaubild runtime lock is invalid"
-[[ "$expected_schauwerk_image_ref" =~ ^ghcr\.io/heimgewebe/schauwerk-schaubild@sha256:[0-9a-f]{64}$ ]] ||
-  fail "target Schaubild image reference is invalid"
-[[ "$expected_schauwerk_source_commit" =~ ^[0-9a-f]{40}$ ]] ||
-  fail "target Schaubild source commit is invalid"
-python3 -I "$AUTHORIZER" --commit "$target_commit" \
-  --image-digest "${expected_schauwerk_image_ref##*@}" ||
-  fail "target OCI digest is not authorized by the production HOLD release"
-
-# Nationwide Germany is the production sovereign contract. Bind the no-op
-# decision to the exact Germany style in this commit before public readback.
-for germany_style in map-style/style-germany.json map-style/style-germany-dark.json; do
-  git -C "$SOURCE_CHECKOUT" cat-file -e "$target_commit:$germany_style" ||
-    fail "target commit is missing required nationwide Germany style: $germany_style"
-done
-expected_germany_style_sha="$(
-  git -C "$SOURCE_CHECKOUT" show "$target_commit:map-style/style-germany.json" |
-    sha256sum | awk '{print $1}'
-)"
-[[ "$expected_germany_style_sha" =~ ^[0-9a-f]{64}$ ]] ||
-  fail "target nationwide Germany style hash is invalid"
-expected_germany_dark_style_sha="$(
-  git -C "$SOURCE_CHECKOUT" show "$target_commit:map-style/style-germany-dark.json" |
-    sha256sum | awk '{print $1}'
-)"
-[[ "$expected_germany_dark_style_sha" =~ ^[0-9a-f]{64}$ ]] ||
-  fail "target nationwide Germany dark style hash is invalid"
-
-# The public build label alone is insufficient: the local data aliases that
-# serve nationwide Germany must also be intact before any same-commit no-op.
-germany_basemap_root="$SOURCE_CHECKOUT/build/basemap"
-[[ -d "$germany_basemap_root" && ! -L "$germany_basemap_root" ]] ||
-  fail "nationwide Germany basemap artifact root is missing or unsafe"
-germany_basemap_real="$(realpath -e "$germany_basemap_root")" ||
-  fail "nationwide Germany basemap artifact root cannot be resolved"
-source_real="$(realpath -e "$SOURCE_CHECKOUT")" || fail "source checkout cannot be resolved"
-[[ "$germany_basemap_real" == "$source_real/build/basemap" ]] ||
-  fail "nationwide Germany basemap artifact root escaped the production checkout"
-[[ "$(stat --format=%u "$germany_basemap_real")" == "0" ]] ||
-  fail "nationwide Germany basemap artifact root is not root-owned"
-germany_basemap_mode="$(stat --format=%a "$germany_basemap_real")"
-(((8#$germany_basemap_mode & 022) == 0)) ||
-  fail "nationwide Germany basemap artifact root is group- or world-writable"
-germany_artifact_target=""
-for germany_alias in basemap-germany.pmtiles basemap-germany.meta.json; do
-  germany_path="$germany_basemap_real/$germany_alias"
-  [[ -e "$germany_path" || -L "$germany_path" ]] ||
-    fail "required nationwide Germany basemap alias is missing: $germany_alias"
-  germany_target="$(realpath -e "$germany_path")" ||
-    fail "required nationwide Germany basemap alias is broken: $germany_alias"
-  case "$germany_target" in
-    "$germany_basemap_real"/*) ;;
-    *) fail "nationwide Germany basemap alias escapes canonical data root: $germany_alias" ;;
-  esac
-  [[ -f "$germany_target" && -s "$germany_target" ]] ||
-    fail "nationwide Germany basemap alias is not a non-empty regular file: $germany_alias"
-  [[ "$(stat --format=%u "$germany_target")" == "0" ]] ||
-    fail "nationwide Germany basemap target is not root-owned: $germany_alias"
-  germany_target_mode="$(stat --format=%a "$germany_target")"
-  (((8#$germany_target_mode & 022) == 0)) ||
-    fail "nationwide Germany basemap target is group- or world-writable: $germany_alias"
-  if [[ "$germany_alias" == "basemap-germany.pmtiles" ]]; then
-    germany_artifact_target="$germany_target"
-  fi
-done
-[[ -n "$germany_artifact_target" ]] ||
-  fail "nationwide Germany PMTiles target was not selected"
-expected_germany_artifact_size="$(stat --format=%s "$germany_artifact_target")"
-[[ "$expected_germany_artifact_size" =~ ^[0-9]+$ ]] ||
-  fail "selected nationwide Germany PMTiles size is invalid"
-((expected_germany_artifact_size >= 127)) ||
-  fail "selected nationwide Germany PMTiles artifact is too small for the range proof"
-expected_germany_range_sha="$(
-  run_ops_python "$germany_artifact_target" << 'PY_SELECTED_GERMANY_RANGE'
-import hashlib
-import sys
-from pathlib import Path
-
-artifact_path = Path(sys.argv[1])
-with artifact_path.open("rb") as artifact:
-    payload = artifact.read(127)
-if len(payload) != 127:
-    raise SystemExit("selected Germany PMTiles artifact has fewer than 127 bytes")
-print(hashlib.sha256(payload).hexdigest())
-PY_SELECTED_GERMANY_RANGE
-)" || fail "could not hash the selected nationwide Germany PMTiles range"
-[[ "$expected_germany_range_sha" =~ ^[0-9a-f]{64}$ ]] ||
-  fail "selected nationwide Germany PMTiles range hash is invalid"
+load_target_readback_expectations
 
 initial_receipt="$RECEIPT_ROOT/observed-$target_commit.json"
 if "$LIVE_VERIFIER" \
@@ -1824,11 +2797,25 @@ if "$LIVE_VERIFIER" \
   fi
   observed_main="$(fetch_main)"
   if [[ "$observed_main" != "$target_commit" ]]; then
+    [[ "$state_result" != "settlement_pending" ]] ||
+      fail "unsettled deployment: main advanced during readback"
     write_state "superseded_after_observe" "$observed_main" "main advanced after public readback"
     echo "production_reconcile=superseded observed=$target_commit current=$observed_main"
     exit 0
   fi
   if [[ "$basemap_identity_matches" == "1" && "$schauwerk_identity_matches" == "1" ]]; then
+    if [[ "$state_result" == "settlement_pending" ]]; then
+      python3 -I "$AUTHORIZER" --commit "$target_commit" \
+        --image-digest "${expected_schauwerk_image_ref##*@}" ||
+        fail "production HOLD was withdrawn during settlement"
+      [[ "$(require_settled_target "$target_commit" settle)" == "$settlement_identity" ]] ||
+        fail "settlement evidence changed during readback"
+      repair_observed_deployment_state "$initial_receipt"
+      write_state "verified" "$target_commit" "original helper invocation and fresh public readback verified"
+      ln -sfn "reconcile-receipts/$target_commit.json" "$STATE_ROOT/reconcile-current.json"
+      echo "production_reconcile=settled_verified commit=$target_commit artifact_sha256=$artifact_sha"
+      exit 0
+    fi
     repair_observed_deployment_state "$initial_receipt"
     write_state "consistent_observed_unattested" "$target_commit" \
       "public identity, artifact declaration, Germany basemap delivery, and reviewed Schauwerk release matched; provenance remains unattested"
@@ -1838,6 +2825,8 @@ if "$LIVE_VERIFIER" \
     echo "production_reconcile=noop commit=$target_commit state=consistent_observed_unattested basemap_variant=germany schauwerk_release=verified"
     exit 0
   fi
+  [[ "$state_result" != "settlement_pending" ]] ||
+    fail "unsettled deployment: public basemap or Schaubild verification failed"
   if [[ "$schauwerk_identity_matches" != "1" ]]; then
     write_state "schauwerk_release_identity_drift" "$target_commit" \
       "public commit matched but the public Schaubild runtime did not match the reviewed OCI digest; redeploy required"
@@ -1849,59 +2838,103 @@ if "$LIVE_VERIFIER" \
   fi
 fi
 
+[[ "$state_result" != "settlement_pending" ]] ||
+  fail "unsettled deployment: public release verification failed"
+
+# An already-admitted target may have failed on a previous invocation.
+# Refresh exact CI and recovery before trying to change the live release again.
+# The healthy no-op path above never spends additional GitHub API calls.
+approved_commit="$(python3 -I "$AUTHORIZER" --approved-commit)" ||
+  fail "production HOLD approval could not be revalidated before mutation"
+[[ "$approved_commit" =~ ^[0-9a-f]{40}$ ]] ||
+  fail "production HOLD approved commit projection is invalid"
+if [[ "$target_commit" != "$approved_commit" && "$target_commit" != "$admitted_routine_commit" ]]; then
+  if ! python3 -I "$AUTHORIZER" --admit-routine "$target_commit" \
+    --source-repository "$SOURCE_CHECKOUT" --production-lock-file "$PRODUCTION_LOCK_FILE"; then
+    write_state "deferred" "$target_commit" "routine admission refresh rejected before mutation"
+    echo "production_reconcile=awaiting_approval reason=routine_refresh_rejected approved=$approved_commit remote=$target_commit no_deploy_effects=true"
+    exit "$EXIT_APPROVAL_PENDING"
+  fi
+fi
 python3 -I "$AUTHORIZER" --commit "$target_commit" \
   --image-digest "${expected_schauwerk_image_ref##*@}" ||
   fail "production HOLD was withdrawn before build-cache or release mutation"
-ensure_production_build_disk_headroom "$target_commit"
+rollback_baseline="$(capture_verified_rollback_baseline)" ||
+  fail "previous live release cannot establish an exact rollback baseline"
+# A verified historical deployment already has an exact archive. Reuse it
+# rather than generating different bytes for the same source revision.
+retained_archive="$(repair_observed_deployment_state /dev/null reuse-verified-archive)" ||
+  fail "verified web artifact cannot be reused"
+if [[ -n "$retained_archive" ]]; then
+  read -r artifact_sha archive_name <<< "$(
+    run_ops_python "$retained_archive" << 'PY_REUSE_ARCHIVE'
+import json
+import sys
+record = json.loads(sys.argv[1])
+print(record["web_artifact_sha256"], record["archive"])
+PY_REUSE_ARCHIVE
+  )"
+  [[ "$artifact_sha" =~ ^[0-9a-f]{64}$ ]] || fail "retained archive hash is invalid"
+  artifact="$ARTIFACT_ROOT/$archive_name"
+  # Normalize a legacy archive name to the existing content-addressed
+  # publisher, preserving the original bytes and legacy file.
+  temporary_artifact="$ARTIFACT_ROOT/.web-$target_commit.$$.tmp"
+  install -m 0600 "$artifact" "$temporary_artifact"
+  [[ "$(sha256sum "$temporary_artifact" | awk '{print $1}')" == "$artifact_sha" ]] ||
+    fail "retained archive changed during staging"
+  echo "production_reconcile=reuse_verified_artifact commit=$target_commit artifact_sha256=$artifact_sha"
+else
+  ensure_production_build_disk_headroom "$target_commit"
 
-build_uid="$(id -u "$BUILD_USER")"
-build_gid="$(id -g "$BUILD_USER")"
-[[ "$build_uid" =~ ^[0-9]+$ && "$build_gid" =~ ^[0-9]+$ ]] || fail "build user IDs are invalid"
-commit_epoch="$(git -C "$SOURCE_CHECKOUT" show -s --format=%ct "$target_commit")"
-[[ "$commit_epoch" =~ ^[0-9]+$ ]] || fail "target commit timestamp is invalid"
+  build_uid="$(id -u "$BUILD_USER")"
+  build_gid="$(id -g "$BUILD_USER")"
+  [[ "$build_uid" =~ ^[0-9]+$ && "$build_gid" =~ ^[0-9]+$ ]] || fail "build user IDs are invalid"
+  commit_epoch="$(git -C "$SOURCE_CHECKOUT" show -s --format=%ct "$target_commit")"
+  [[ "$commit_epoch" =~ ^[0-9]+$ ]] || fail "target commit timestamp is invalid"
 
-# The nationwide Germany styles and persistent data aliases were validated
-# before the public no-op decision; reuse that proof for the build path.
-write_state "building" "$target_commit" "nationwide Germany basemap pre-build guard passed"
+  # The nationwide Germany styles and persistent data aliases were validated
+  # before the public no-op decision; reuse that proof for the build path.
+  write_state "building" "$target_commit" "nationwide Germany basemap pre-build guard passed"
 
-source_archive="$ARTIFACT_ROOT/source-$target_commit.tar"
-temporary_source="$source_archive.tmp.$$"
-git -C "$SOURCE_CHECKOUT" archive --format=tar --output="$temporary_source" "$target_commit"
-mv "$temporary_source" "$source_archive"
-temporary_source=""
-chmod 0444 "$source_archive"
-write_state "building" "$target_commit" "source archive exported"
+  source_archive="$ARTIFACT_ROOT/source-$target_commit.tar"
+  temporary_source="$source_archive.tmp.$$"
+  git -C "$SOURCE_CHECKOUT" archive --format=tar --output="$temporary_source" "$target_commit"
+  mv "$temporary_source" "$source_archive"
+  temporary_source=""
+  chmod 0444 "$source_archive"
+  write_state "building" "$target_commit" "source archive exported"
 
-temporary_artifact="$ARTIFACT_ROOT/.web-$target_commit.$$.tmp"
-(
-  ulimit -f 262144
-  docker run --rm \
-    --platform linux/amd64 \
-    --user "$build_uid:$build_gid" \
-    --cap-drop ALL \
-    --security-opt no-new-privileges \
-    --pids-limit 512 \
-    --memory 2g \
-    --cpus 2 \
-    --read-only \
-    --tmpfs /tmp:rw,exec,nosuid,nodev,size=1g,mode=1777 \
-    --tmpfs /workspace:rw,exec,nosuid,nodev,size=3g,mode=1777 \
-    --network bridge \
-    --mount "type=bind,src=$source_archive,dst=/source.tar,readonly" \
-    --workdir /workspace \
-    --env HOME=/tmp/home \
-    --env COREPACK_HOME=/tmp/corepack \
-    --env npm_config_cache=/tmp/npm-cache \
-    --env CI=true \
-    --env SOURCE_DATE_EPOCH="$commit_epoch" \
-    --env GIT_COMMIT_SHA="$target_commit" \
-    --env PUBLIC_BASEMAP_MODE=local-sovereign \
-    --env PUBLIC_BASEMAP_VARIANT=germany \
-    "$NODE_BUILD_IMAGE" \
-    sh -lc '{ actual_node="$(node --version)" && echo "production_node_version=$actual_node" && test "$actual_node" = v24.22.3 && /usr/bin/tar -xf /source.tar -C /workspace && cd /workspace/apps/web && mkdir -p "$HOME" "$COREPACK_HOME" "$npm_config_cache" /tmp/bin && corepack enable --install-directory /tmp/bin pnpm && export PATH="/tmp/bin:$PATH" && pnpm install --frozen-lockfile && pnpm build; } >&2 && exec /usr/bin/tar --sort=name --mtime="@$SOURCE_DATE_EPOCH" --owner=0 --group=0 --numeric-owner -czf - build'
-) > "$temporary_artifact"
-rm -f -- "$source_archive"
-source_archive=""
+  temporary_artifact="$ARTIFACT_ROOT/.web-$target_commit.$$.tmp"
+  (
+    ulimit -f 262144
+    docker run --rm \
+      --platform linux/amd64 \
+      --user "$build_uid:$build_gid" \
+      --cap-drop ALL \
+      --security-opt no-new-privileges \
+      --pids-limit 512 \
+      --memory 2g \
+      --cpus 2 \
+      --read-only \
+      --tmpfs /tmp:rw,exec,nosuid,nodev,size=1g,mode=1777 \
+      --tmpfs /workspace:rw,exec,nosuid,nodev,size=3g,mode=1777 \
+      --network bridge \
+      --mount "type=bind,src=$source_archive,dst=/source.tar,readonly" \
+      --workdir /workspace \
+      --env HOME=/tmp/home \
+      --env COREPACK_HOME=/tmp/corepack \
+      --env npm_config_cache=/tmp/npm-cache \
+      --env CI=true \
+      --env SOURCE_DATE_EPOCH="$commit_epoch" \
+      --env GIT_COMMIT_SHA="$target_commit" \
+      --env PUBLIC_BASEMAP_MODE=local-sovereign \
+      --env PUBLIC_BASEMAP_VARIANT=germany \
+      "$NODE_BUILD_IMAGE" \
+      sh -lc '{ actual_node="$(node --version)" && echo "production_node_version=$actual_node" && test "$actual_node" = v24.22.3 && /usr/bin/tar -xf /source.tar -C /workspace && cd /workspace/apps/web && mkdir -p "$HOME" "$COREPACK_HOME" "$npm_config_cache" /tmp/bin && corepack enable --install-directory /tmp/bin pnpm && export PATH="/tmp/bin:$PATH" && pnpm install --frozen-lockfile && pnpm build; } >&2 && exec /usr/bin/tar --sort=name --mtime="@$SOURCE_DATE_EPOCH" --owner=0 --group=0 --numeric-owner -czf - build'
+  ) > "$temporary_artifact"
+  rm -f -- "$source_archive"
+  source_archive=""
+fi
 
 [[ -s "$temporary_artifact" && ! -L "$temporary_artifact" ]] || fail "frontend build stream is missing or unsafe"
 "$ARCHIVE_VALIDATOR" "$temporary_artifact"
@@ -1946,12 +2979,7 @@ PY_BASEMAP_IDENTITY
   fail "frontend basemap build identity mismatch"
 fi
 
-artifact="$ARTIFACT_ROOT/web-$target_commit.tar.gz"
-mv "$temporary_artifact" "$artifact"
-temporary_artifact=""
-chmod 0600 "$artifact"
-artifact_sha="$(sha256sum "$artifact" | awk '{print $1}')"
-[[ "$artifact_sha" =~ ^[0-9a-f]{64}$ ]] || fail "frontend artifact hash is invalid"
+publish_web_artifact
 write_state "artifact_validated" "$target_commit" "frontend artifact ready"
 
 current_main="$(fetch_main)"
@@ -1965,11 +2993,13 @@ fi
 deploy_invocation_id="$(new_deploy_invocation_id)"
 [[ "$deploy_invocation_id" =~ ^[0-9a-f]{64}$ ]] ||
   fail "deploy invocation identity generation failed"
-set +e
 python3 -I "$AUTHORIZER" --commit "$target_commit" \
   --image-digest "${expected_schauwerk_image_ref##*@}" ||
   fail "production HOLD was withdrawn before deploy and migrations"
-
+# Persist intent before the first potentially mutating helper invocation.
+# An interrupted process must leave the exact source/artifact/invocation.
+write_state "deploying" "$target_commit" "deployment helper invocation starting"
+set +e
 WELTGEWEBE_PRODUCTION_LOCK_FD="$PRODUCTION_LOCK_FD" \
   WELTGEWEBE_PRODUCTION_LOCK_DOMAIN="$PRODUCTION_LOCK_DOMAIN" \
   WELTGEWEBE_PRODUCTION_LOCK_OWNER_ENTRYPOINT="reconciler" \
@@ -2001,6 +3031,7 @@ case "$deploy_rc" in
         fail "deploy helper returned child temporary failure after writing a failed receipt for the current invocation"
         ;;
       lock_contention)
+        write_state "failed_before_effects" "$target_commit" "exact helper lock contention before deployment effects"
         fail "deploy helper reported production lock contention during inherited handoff"
         ;;
       untrusted_receipt)

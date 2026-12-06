@@ -196,6 +196,13 @@ class BasemapRequiredMergeGateTests(unittest.TestCase):
             docs_changes.group(1),
         )
 
+    def test_native_merge_group_uses_existing_required_proofs(self) -> None:
+        ci = CI.read_text(encoding="utf-8")
+        self.assertIn("  merge_group:\n    types: [checks_requested]\n    branches: [main]", ci)
+        self.assertIn("name: Required merge gate", ci)
+        self.assertIn("needs.api-runtime-proof.result", ci)
+        self.assertIn("needs.basemap-proofs.result", ci)
+
     def test_same_run_proofs_are_required_by_global_gate(self) -> None:
         ci = CI.read_text(encoding="utf-8")
         bm = BASEMAP.read_text(encoding="utf-8")
