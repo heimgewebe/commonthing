@@ -461,8 +461,10 @@ separat zwingend. Das Ergebnis enthält ausdrücklich
 
 Der bestehende Workflow `Production live contract` baut bei einem Main-Push
 mit geändertem API-Quellcode, Build-Skript oder Cargo-Manifest/Lockfile
-(bei unveränderten Migrationen, Konfiguration und Toolchain) zwei getrennte API-Binaries aus dem vorherigen und dem neuen
-exakten Git-Commit. Ein gezielter Workflow-Dispatch mit
+(bei unveränderten Migrationen, Konfiguration und Toolchain) zwei getrennte
+API-Container-Images aus dem vorherigen und dem neuen exakten Git-Commit
+mit dem jeweiligen Produktions-Dockerfile. Beide werden einmal gebaut und
+anschließend über ihre vollständige, unveränderliche lokale Image-ID gestartet. Ein gezielter Workflow-Dispatch mit
 `compatibility_base` (vollständige Vorfahren-SHA) verwendet den gewählten
 exakten Workflow-Commit als Ziel; er löst weder Produktionsabnahme noch
 Alarm- oder Deployment-Mutationen aus. Der reguläre Zeitplan startet keine
@@ -474,13 +476,20 @@ mit denselben Sitzungen und derselben Datenbank aus, prüft Commit und
 Build-Zeit jedes Prozesses, Einladungen und Mitgliedschaften, private
 persönliche Ereignisse und das unveränderte Migrationsledger. Die neue
 Version schreibt tatsächlich Daten, die die alte Version anschließend lesen
-und weiterverarbeiten muss. Der Test verwendet keine Produktionsdaten oder
-Produktions-Credentials. Container und Prozesse werden aufgeräumt.
+und weiterverarbeiten muss. Im OCI-Modus kontrolliert er zusätzlich bei
+jedem Start die tatsächliche Container-Image-ID. PostgreSQL und API nutzen
+ein eigenes internes Container-Netz und eine temporäre Datenablage. Der
+HTTP-Client verwendet per Container-Exec ausschließlich den Loopback-Socket
+der API; weder Datenbank noch API veröffentlichen Host-Ports. Der Dev-Login
+bleibt auf Loopback und synthetische Testkonten beschränkt. Der Test
+verwendet keine Produktionsdaten oder Produktions-Credentials. Container,
+Netz und temporäre Daten werden aufgeräumt. Für lokale Diagnose bleibt der
+bisherige Binärmodus verfügbar; die CI baut nicht zusätzlich Debug-Binaries.
 
 Nur ein wirklich ausgeführter, erfolgreicher Schritt
 `Prove exact API upgrade and rollback on isolated PostgreSQL` ist ein
-positiver Testnachweis; zusätzlich wird genau eine Pass-Zeile mit beiden
-exakten SHAs erzwungen. Ein wegen unveränderter Backend-Eingaben oder besonderer
+positiver Testnachweis; zusätzlich wird genau eine OCI-Pass-Zeile mit beiden
+exakten Commit-SHAs und beiden vollständigen Image-IDs erzwungen. Ein wegen unveränderter Backend-Eingaben oder besonderer
 Quellgrenzen übersprungener Schritt ist keiner. Der vorherige Main-Commit
 kann von der letzten gesunden Produktion abweichen; ein solches Paar reicht
 nicht zur automatischen Zulassung. Das getestete Paar muss mit der
@@ -488,8 +497,12 @@ gesunden Produktionsbaseline und dem Ziel übereinstimmen.
 
 Dieser erste Funktionsnachweis deckt den konkret getesteten Domänen- und
 Session-Vertrag ab, nicht alle möglichen Backend-Schreiboperationen,
-Worker, Passkeys, externe Effekte, Abhängigkeitsänderungen oder
-Produktions-OCI-Artefakte. Die Test- und Workflow-Quellen dürfen für eine
+Worker, Passkeys, externe Effekte oder beliebige Abhängigkeitsänderungen ab.
+Die lokal bzw. in CI gebauten Images sind noch nicht die auf dem VPS
+bereitgestellten Image-Bytes; ein erneuter Build desselben Commits kann
+andere Bytes erzeugen. Erst die Identität des tatsächlich auszuliefernden
+Artefakts und der gesunden Produktionsbaseline kann die Bindung herstellen.
+Die Test- und Workflow-Quellen dürfen für eine
 spätere automatische Zulassung nicht durch den Zielcommit unbemerkt
 abgeschwächt werden. Die bestehende Freigabe und Rückrollsperre für
 geänderten Backend-Code bleiben bis zum vollständigen Nachweis unverändert.

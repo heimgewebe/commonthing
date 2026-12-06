@@ -247,21 +247,8 @@ jobs:
             echo 'applicable=false' >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          rust_version="$(sed -nE 's/^rust: "([^"]+)"$/\1/p' toolchain.versions.yml)"
-          [[ "$rust_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          printf 'applicable=true\nrust=%s\nbase=%s\ntarget=%s\n' \
-            "$rust_version" "$BASE" "$TARGET" >> "$GITHUB_OUTPUT"
-      - name: Install system dependencies
-        if: steps.pair.outputs.applicable == 'true'
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends libssl-dev pkg-config
-      - name: Install Rust toolchain
-        if: steps.pair.outputs.applicable == 'true'
-        uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # tag: v1
-        with:
-          toolchain: ${{ steps.pair.outputs.rust }}
-      - name: Build both exact API revisions
+          printf 'applicable=true\nbase=%s\ntarget=%s\n' "$BASE" "$TARGET" >> "$GITHUB_OUTPUT"
+      - name: Build both exact production API images
         if: steps.pair.outputs.applicable == 'true'
         shell: bash
         env:
@@ -270,23 +257,25 @@ jobs:
         run: |
           set -euo pipefail
           scratch="$(mktemp -d "${RUNNER_TEMP}/backend-compat.XXXXXXXX")"
-          export CARGO_TARGET_DIR="$scratch/target"
-          export CARGO_BUILD_JOBS=2 CARGO_PROFILE_DEV_DEBUG=0
-          mkdir "$scratch/base"
-          git archive "$BASE" | tar -xf - -C "$scratch/base"
-          export GIT_COMMIT_SHA="$BASE"
-          BUILD_TIMESTAMP="$(git show -s --format=%cI "$BASE")"
-          export BUILD_TIMESTAMP
-          (cd "$scratch/base" && cargo build --locked --bin weltgewebe-api)
-          cp "$CARGO_TARGET_DIR/debug/weltgewebe-api" "$scratch/base-api"
-          export GIT_COMMIT_SHA="$TARGET"
-          BUILD_TIMESTAMP="$(git show -s --format=%cI "$TARGET")"
-          export BUILD_TIMESTAMP
-          cargo build --locked --bin weltgewebe-api
-          cp "$CARGO_TARGET_DIR/debug/weltgewebe-api" "$scratch/target-api"
-          sha256sum "$scratch/base-api" "$scratch/target-api"
-          printf 'WELTGEWEBE_COMPAT_BASE_BINARY=%s\nWELTGEWEBE_COMPAT_TARGET_BINARY=%s\n' \
-            "$scratch/base-api" "$scratch/target-api" >> "$GITHUB_ENV"
+          trap 'rm -rf -- "$scratch"' EXIT
+          for variant in BASE TARGET; do
+            commit="${!variant}"
+            mkdir "$scratch/$variant"
+            git archive "$commit" | tar -xf - -C "$scratch/$variant"
+            timestamp="$(git show -s --format=%cI "$commit")"
+            docker build \
+              --file "$scratch/$variant/apps/api/Dockerfile" \
+              --build-arg "GIT_COMMIT_SHA=$commit" \
+              --build-arg "BUILD_TIMESTAMP=$timestamp" \
+              --build-arg CARGO_BUILD_JOBS=2 \
+              --label "org.opencontainers.image.revision=$commit" \
+              --iidfile "$scratch/$variant.iid" \
+              "$scratch/$variant"
+            image_id="$(cat "$scratch/$variant.iid")"
+            [[ "$image_id" =~ ^sha256:[0-9a-f]{64}$ ]]
+            [[ "$(docker image inspect --format '{{.Id}}' "$image_id")" == "$image_id" ]]
+            printf 'WELTGEWEBE_COMPAT_%s_IMAGE=%s\n' "$variant" "$image_id" >> "$GITHUB_ENV"
+          done
       - name: Prove exact API upgrade and rollback on isolated PostgreSQL
         if: steps.pair.outputs.applicable == 'true'
         env:
@@ -301,8 +290,10 @@ jobs:
           python3 -m unittest -v \
             scripts.ci.tests.test_deploy_exact_commit_integration.BackendVersionSwitchProofTests \
             2>&1 | tee "$proof_log"
-          expected="backend_version_switch=pass base=$WELTGEWEBE_COMPAT_BASE_COMMIT"
+          expected="backend_oci_version_switch=pass base=$WELTGEWEBE_COMPAT_BASE_COMMIT"
           expected+=" target=$WELTGEWEBE_COMPAT_TARGET_COMMIT"
+          expected+=" base_image=$WELTGEWEBE_COMPAT_BASE_IMAGE"
+          expected+=" target_image=$WELTGEWEBE_COMPAT_TARGET_IMAGE"
           expected+=" scope=synthetic_circle_session_migration_compatibility"
           [[ "$(grep -Fxc "$expected" "$proof_log")" == 1 ]]
 
