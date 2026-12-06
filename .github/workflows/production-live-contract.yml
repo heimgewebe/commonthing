@@ -466,7 +466,9 @@ jobs:
   alert:
     name: Deliver production alert
     # always() would also run on a cancelled (superseded) run and report stale state.
-    if: ${{ !cancelled() && github.event_name != 'pull_request' && (github.event_name != 'workflow_dispatch' || inputs.compatibility_base == '') }}
+    if: >-
+      ${{ !cancelled() && github.event_name != 'pull_request'
+          && (github.event_name != 'workflow_dispatch' || inputs.compatibility_base == '') }}
     needs: verify-live-commit
     runs-on: ubuntu-latest
     timeout-minutes: 5
