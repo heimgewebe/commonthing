@@ -3514,16 +3514,29 @@ class BackendVersionSwitchProofTests(unittest.TestCase):
             os.environ["WELTGEWEBE_COMPAT_" + key + "_COMMIT"]
             for key in ("BASE", "TARGET")
         )
-        binaries = [
-            Path(os.environ["WELTGEWEBE_COMPAT_" + key + "_BINARY"]).resolve(strict=True)
-            for key in ("BASE", "TARGET")
-        ]
+        image_ids = [os.environ.get("WELTGEWEBE_COMPAT_" + key + "_IMAGE", "")
+                     for key in ("BASE", "TARGET")]
+        binary_paths = [os.environ.get("WELTGEWEBE_COMPAT_" + key + "_BINARY", "")
+                        for key in ("BASE", "TARGET")]
+        image_mode = all(image_ids)
+        self.assertTrue(
+            (image_mode and not any(binary_paths))
+            or (all(binary_paths) and not any(image_ids)),
+            "provide exactly one complete pair of image IDs or binary paths",
+        )
         self.assertRegex(base, r"^[0-9a-f]{40}$")
         self.assertRegex(target, r"^[0-9a-f]{40}$")
         self.assertNotEqual(base, target)
-        with binaries[0].open('rb') as previous, binaries[1].open('rb') as successor:
-            self.assertNotEqual(hashlib.file_digest(previous, 'sha256').digest(),
-                                hashlib.file_digest(successor, 'sha256').digest())
+        binaries = []
+        if image_mode:
+            for image in image_ids:
+                self.assertRegex(image, r"^sha256:[0-9a-f]{64}$")
+            self.assertNotEqual(*image_ids)
+        else:
+            binaries = [Path(path).resolve(strict=True) for path in binary_paths]
+            with binaries[0].open('rb') as previous, binaries[1].open('rb') as successor:
+                self.assertNotEqual(hashlib.file_digest(previous, 'sha256').digest(),
+                                    hashlib.file_digest(successor, 'sha256').digest())
         run(["git", "merge-base", "--is-ancestor", base, target], cwd=ROOT)
         # This first compatibility probe is intentionally limited to unchanged
         # migrations/configuration, not arbitrary source or schema changes.
@@ -3544,11 +3557,32 @@ class BackendVersionSwitchProofTests(unittest.TestCase):
             self.assertIn(engine_name, ("podman", "docker"))
             engine = (["podman", "--remote=false"] if engine_name == "podman"
                       else ["docker", "--host", "unix:///var/run/docker.sock"])
+            if engine_name == "docker":
+                version = run(engine + ["version", "--format", "{{.Server.Version}}"]).stdout.strip()
+                major = version.split(".", 1)[0]
+                self.assertTrue(major.isdecimal() and int(major) >= 28,
+                                "Docker >=28 required for safe loopback-only publication")
             db_env = {**os.environ, "POSTGRES_PASSWORD": password}
+            network, volume, api_name = (name + suffix for suffix in ("-net", "-data", "-api"))
+            db_args = ["--publish", "127.0.0.1::5432"]
+            def canonical_id(value):
+                return "sha256:" + value.strip().removeprefix("sha256:")
+
+            if image_mode:
+                for image in image_ids:
+                    self.assertEqual(canonical_id(run(
+                        engine + ["image", "inspect", "--format", "{{.Id}}", image]
+                    ).stdout), image)
+                db_args = ["--network", network, "--network-alias", "db"]
             try:
+                if image_mode:
+                    run(engine + ["network", "create", "--internal", network])
+                    self.addCleanup(run, engine + ["network", "rm", network])
+                    run(engine + ["volume", "create", volume])
+                    self.addCleanup(run, engine + ["volume", "rm", volume])
                 run(engine + [
                     "run", "--rm", "--detach", "--name", name,
-                    "--publish", "127.0.0.1::5432",
+                    *db_args,
                     "--env", "POSTGRES_DB=" + database,
                     "--env", "POSTGRES_PASSWORD",
                     "docker.io/library/postgres:16.15@sha256:5db6dac2ef5dcff512f4f00a009c3c332b9f2f28f24277175bf3e4a3d02ef83a",
@@ -3563,8 +3597,11 @@ class BackendVersionSwitchProofTests(unittest.TestCase):
                     time.sleep(0.5)
                 else:
                     self.fail("disposable PostgreSQL did not become ready")
-                mapping = run(engine + ["port", name, "5432/tcp"]).stdout.strip()
-                self.assertRegex(mapping, r"^127\.0\.0\.1:[0-9]+$")
+                if image_mode:
+                    mapping = "db:5432"
+                else:
+                    mapping = run(engine + ["port", name, "5432/tcp"]).stdout.strip()
+                    self.assertRegex(mapping, r"^127\.0\.0\.1:[0-9]+$")
                 db_url = "postgres://postgres:" + password + "@" + mapping + "/" + database
 
                 def sql(statement: str) -> str:
@@ -3595,15 +3632,23 @@ class BackendVersionSwitchProofTests(unittest.TestCase):
                         with clients[account].open(req, timeout=5) as response:
                             actual, raw = response.status, response.read()
                     except urllib.error.HTTPError as error:
-                        actual, raw = error.code, error.read()
+                        with error:
+                            actual, raw = error.code, error.read()
                     self.assertIn(actual, (status,) if isinstance(status, int) else status,
                                   f"{method} {path}: {raw[:300]!r}")
                     return json.loads(raw) if raw else None
 
                 proc = None
                 log = None
+                container_id = None
                 def stop():
-                    nonlocal proc, log
+                    nonlocal proc, log, container_id
+                    if container_id is not None:
+                        try:
+                            run(engine + ["stop", "--time", "10", container_id])
+                        finally:
+                            run(engine + ["rm", "-f", container_id])
+                            container_id = None
                     if proc is not None:
                         if proc.poll() is None:
                             proc.terminate()
@@ -3618,10 +3663,9 @@ class BackendVersionSwitchProofTests(unittest.TestCase):
                         log = None
 
                 def start(index, revision, migrate):
-                    nonlocal proc, log
+                    nonlocal proc, log, container_id
                     stop()
                     log_path = scratch / f"api-{revision}.log"
-                    log = log_path.open("ab")
                     env = {
                         "PATH": os.environ.get("PATH", ""),
                         "HOME": str(scratch),
@@ -3643,12 +3687,51 @@ class BackendVersionSwitchProofTests(unittest.TestCase):
                         "AUTH_COOKIE_SECURE": "0",
                         "CSRF_ALLOWED_ORIGINS": origin,
                     }
-                    proc = subprocess.Popen(
-                        [str(binaries[index])], cwd=scratch, env=env,
-                        stdout=log, stderr=subprocess.STDOUT,
-                    )
+                    if image_mode:
+                        for key in ("PATH", "HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME",
+                                    "XDG_STATE_HOME", "APP_CONFIG_PATH"):
+                            del env[key]
+                        # The host loopback publish is a bridge peer inside
+                        # this disposable, internal network. Permit synthetic
+                        # dev logins here only; never use production credentials.
+                        env.update(API_BIND="0.0.0.0:8080", GEWEBE_IN_DIR="/data",
+                                   GEWEBE_SEED_REAL="false", GEWEBE_SEED_DEMO="false",
+                                   AUTH_DEV_LOGIN_ALLOW_REMOTE="1")
+                        command = engine + [
+                            "run", "--detach", "--pull=never", "--name", api_name,
+                            "--network", network, "--publish", f"127.0.0.1:{port}:8080",
+                            "--volume", f"{volume}:/data",
+                        ]
+                        for key in sorted(env):
+                            command.extend(("--env", key))
+                        try:
+                            container_id = run(
+                                command + [image_ids[index]], env={**os.environ, **env}
+                            ).stdout.strip()
+                        except BaseException:
+                            run(engine + ["rm", "-f", api_name], check=False)
+                            raise
+                        self.assertRegex(container_id, r"^[0-9a-f]{64}$")
+                        observed_image = run(engine + [
+                            "container", "inspect", "--format", "{{.Image}}", container_id,
+                        ]).stdout
+                        self.assertEqual(canonical_id(observed_image), image_ids[index])
+                    else:
+                        log = log_path.open("ab")
+                        proc = subprocess.Popen(
+                            [str(binaries[index])], cwd=scratch, env=env,
+                            stdout=log, stderr=subprocess.STDOUT,
+                        )
                     for _ in range(200):
-                        if proc.poll() is not None:
+                        if image_mode:
+                            running = run(engine + [
+                                "container", "inspect", "--format", "{{.State.Running}}", container_id,
+                            ]).stdout.strip()
+                            if running != "true":
+                                output = run(engine + ["logs", container_id], check=False)
+                                self.fail(f"API container {revision} exited: "
+                                          f"{(output.stdout + output.stderr)[-2000:]}")
+                        elif proc.poll() is not None:
                             self.fail(f"API {revision} exited: {log_path.read_text()[-2000:]}")
                         try:
                             with clients["compat-a"].open(origin + "/health/live", timeout=1) as resp:
@@ -3714,12 +3797,17 @@ class BackendVersionSwitchProofTests(unittest.TestCase):
                     self.assertEqual(sql(
                         "SELECT version,checksum,success FROM _sqlx_migrations ORDER BY version"
                     ), ledger)
-                    print(f"backend_version_switch=pass base={base} target={target} "
-                          "scope=synthetic_circle_session_migration_compatibility")
                 finally:
                     stop()
             finally:
                 run(engine + ["rm", "-f", name], check=False)
+
+        scope = "scope=synthetic_circle_session_migration_compatibility"
+        if image_mode:
+            print(f"backend_oci_version_switch=pass base={base} target={target} "
+                  f"base_image={image_ids[0]} target_image={image_ids[1]} {scope}")
+        else:
+            print(f"backend_version_switch=pass base={base} target={target} {scope}")
 
 
 if __name__ == "__main__":
