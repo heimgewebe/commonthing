@@ -3492,5 +3492,231 @@ class DeployExactCommitIntegrationTests(unittest.TestCase):
         self.assertEqual(reconcile_receipt["result"], "consistent_observed_unattested")
 
 
+
+class BackendVersionSwitchProofTests(unittest.TestCase):
+    """Diagnostic, not release authority: real A -> B -> A on synthetic PostgreSQL."""
+
+    @unittest.skipUnless(
+        os.environ.get("WELTGEWEBE_BACKEND_COMPAT_PROOF") == "1",
+        "requires two explicitly built API revisions and disposable local PostgreSQL",
+    )
+    def test_persistent_circle_and_session_across_exact_versions(self) -> None:
+        import http.cookiejar
+        import secrets
+        import socket
+        import time
+        import urllib.error
+        import urllib.request
+        import uuid
+
+        base, target = (
+            os.environ["WELTGEWEBE_COMPAT_" + key + "_COMMIT"]
+            for key in ("BASE", "TARGET")
+        )
+        binaries = [
+            Path(os.environ["WELTGEWEBE_COMPAT_" + key + "_BINARY"]).resolve(strict=True)
+            for key in ("BASE", "TARGET")
+        ]
+        self.assertRegex(base, r"^[0-9a-f]{40}$")
+        self.assertRegex(target, r"^[0-9a-f]{40}$")
+        self.assertNotEqual(base, target)
+        self.assertNotEqual(*binaries)
+        run(["git", "merge-base", "--is-ancestor", base, target], cwd=ROOT)
+        # This first compatibility probe is intentionally limited to unchanged
+        # migrations/configuration, not arbitrary source or schema changes.
+        run(["git", "diff", "--quiet", base, target, "--",
+             "apps/api/migrations", "configs"], cwd=ROOT)
+        self.assertTrue(run(
+            ["git", "diff", "--name-only", base, target, "--", "apps/api/src"],
+            cwd=ROOT,
+        ).stdout.strip(), "must exercise different application source")
+
+        with tempfile.TemporaryDirectory(prefix="backend-version-proof-") as directory:
+            scratch = Path(directory)
+            name = "weltgewebe-compat-" + uuid.uuid4().hex
+            database = "weltgewebe_compatibility_proof"
+            password = secrets.token_hex(24)
+            engine_name = os.environ.get("WELTGEWEBE_COMPAT_ENGINE", "podman")
+            self.assertIn(engine_name, ("podman", "docker"))
+            engine = (["podman", "--remote=false"] if engine_name == "podman"
+                      else ["docker", "--host", "unix:///var/run/docker.sock"])
+            db_env = {**os.environ, "POSTGRES_PASSWORD": password}
+            try:
+                run(engine + [
+                    "run", "--rm", "--detach", "--name", name,
+                    "--publish", "127.0.0.1::5432",
+                    "--env", "POSTGRES_DB=" + database,
+                    "--env", "POSTGRES_PASSWORD",
+                    "docker.io/library/postgres:16.15@sha256:5db6dac2ef5dcff512f4f00a009c3c332b9f2f28f24277175bf3e4a3d02ef83a",
+                ], env=db_env)
+                for _ in range(120):
+                    ready = run(engine + [
+                        "exec", name, "pg_isready", "-h", "127.0.0.1",
+                        "-U", "postgres", "-d", database,
+                    ], check=False)
+                    if ready.returncode == 0:
+                        break
+                    time.sleep(0.5)
+                else:
+                    self.fail("disposable PostgreSQL did not become ready")
+                mapping = run(engine + ["port", name, "5432/tcp"]).stdout.strip()
+                self.assertRegex(mapping, r"^127\.0\.0\.1:[0-9]+$")
+                db_url = "postgres://postgres:" + password + "@" + mapping + "/" + database
+
+                def sql(statement: str) -> str:
+                    return run(engine + [
+                        "exec", name, "psql", "-X", "-U", "postgres", "-d", database,
+                        "-v", "ON_ERROR_STOP=1", "-Atc", statement,
+                    ]).stdout.strip()
+
+                with socket.socket() as listener:
+                    listener.bind(("127.0.0.1", 0))
+                    port = listener.getsockname()[1]
+                origin = f"http://127.0.0.1:{port}"
+                clients = {
+                    account: urllib.request.build_opener(
+                        urllib.request.ProxyHandler({}),
+                        urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()),
+                    )
+                    for account in ("compat-a", "compat-b", "compat-c", "compat-guest")
+                }
+
+                def request(account, method, path, status, data=None):
+                    payload = None if data is None else json.dumps(data).encode()
+                    req = urllib.request.Request(
+                        origin + path, data=payload, method=method,
+                        headers={"Origin": origin, "Content-Type": "application/json"},
+                    )
+                    try:
+                        with clients[account].open(req, timeout=5) as response:
+                            actual, raw = response.status, response.read()
+                    except urllib.error.HTTPError as error:
+                        actual, raw = error.code, error.read()
+                    self.assertIn(actual, (status,) if isinstance(status, int) else status,
+                                  f"{method} {path}: {raw[:300]!r}")
+                    return json.loads(raw) if raw else None
+
+                proc = None
+                log = None
+                def stop():
+                    nonlocal proc, log
+                    if proc is not None:
+                        if proc.poll() is None:
+                            proc.terminate()
+                            try:
+                                proc.wait(timeout=10)
+                            except subprocess.TimeoutExpired:
+                                proc.kill()
+                                proc.wait(timeout=10)
+                        proc = None
+                    if log is not None:
+                        log.close()
+                        log = None
+
+                def start(index, revision, migrate):
+                    nonlocal proc, log
+                    stop()
+                    log_path = scratch / f"api-{revision}.log"
+                    log = log_path.open("ab")
+                    env = {
+                        "PATH": os.environ.get("PATH", ""),
+                        "HOME": str(scratch),
+                        "XDG_CONFIG_HOME": str(scratch / "config"),
+                        "XDG_DATA_HOME": str(scratch / "data"),
+                        "XDG_STATE_HOME": str(scratch / "state"),
+                        "GEWEBE_IN_DIR": str(scratch / "gewebe"),
+                        "APP_CONFIG_PATH": str(ROOT / "configs/app.defaults.yml"),
+                        "DATABASE_URL": db_url,
+                        "API_BIND": f"127.0.0.1:{port}",
+                        "APP_BASE_URL": origin,
+                        "WELTGEWEBE_API_STARTUP_MIGRATIONS": migrate,
+                        "WELTGEWEBE_DOMAIN_READ_SOURCE": "postgres",
+                        "WELTGEWEBE_DOMAIN_ACCOUNT_WRITE_SOURCE": "postgres",
+                        "WELTGEWEBE_DOMAIN_NODE_WRITE_SOURCE": "postgres",
+                        "WELTGEWEBE_DOMAIN_EDGE_WRITE_SOURCE": "postgres",
+                        "WELTGEWEBE_SEARCH_OLLAMA_URL": "http://127.0.0.1:9/",
+                        "AUTH_DEV_LOGIN": "1",
+                        "AUTH_COOKIE_SECURE": "0",
+                        "CSRF_ALLOWED_ORIGINS": origin,
+                    }
+                    proc = subprocess.Popen(
+                        [str(binaries[index])], cwd=scratch, env=env,
+                        stdout=log, stderr=subprocess.STDOUT,
+                    )
+                    for _ in range(200):
+                        if proc.poll() is not None:
+                            self.fail(f"API {revision} exited: {log_path.read_text()[-2000:]}")
+                        try:
+                            with clients["compat-a"].open(origin + "/health/live", timeout=1) as resp:
+                                if resp.status == 200:
+                                    break
+                        except (OSError, urllib.error.URLError):
+                            pass
+                        time.sleep(0.25)
+                    else:
+                        self.fail(f"API {revision} did not start")
+                    version = request("compat-a", "GET", "/version", 200)
+                    self.assertEqual(version["commit"], revision)
+                    expected = run(["git", "show", "-s", "--format=%cI", revision],
+                                   cwd=ROOT).stdout.strip()
+                    self.assertEqual(datetime.fromisoformat(version["build_timestamp"]),
+                                     datetime.fromisoformat(expected))
+
+                def verify_sessions():
+                    for account in clients:
+                        self.assertEqual(request(account, "GET", "/auth/me", 200)["account_id"],
+                                         account)
+
+                def events(account):
+                    return request(account, "GET", "/personal-events", 200)["items"]
+
+                try:
+                    start(0, base, "run")
+                    for account in clients:
+                        role = "gast" if account == "compat-guest" else "weber"
+                        sql("INSERT INTO domain_accounts(id,title,kind,role,map_state,location_lat,location_lon) "
+                            f"VALUES ('{account}','{account}','garnrolle','{role}','not_on_map',53.555,10.055)")
+                        request(account, "POST", "/auth/dev/login", 200, {"account_id": account})
+                    verify_sessions()
+                    ledger = sql("SELECT version,checksum,success FROM _sqlx_migrations ORDER BY version")
+                    self.assertTrue(ledger)
+                    circle = request("compat-a", "POST", "/circles", 201, {
+                        "kind": "household", "name": "Version-switch proof",
+                        "invitee_account_id": "compat-b",
+                    })["id"]
+                    self.assertRegex(circle, r"^[0-9a-f-]{36}$")
+                    self.assertIn("circle_invited", [e["event_kind"] for e in events("compat-b")])
+                    self.assertEqual(events("compat-guest"), [])
+
+                    start(1, target, "verify-applied")
+                    verify_sessions()
+                    self.assertIn("circle_invited", [e["event_kind"] for e in events("compat-b")])
+                    request("compat-b", "POST", f"/circles/{circle}/accept", (200, 204))
+                    request("compat-a", "POST", f"/circles/{circle}/invitations", 204,
+                            {"account_id": "compat-c"})
+                    self.assertEqual(events("compat-guest"), [])
+
+                    start(0, base, "verify-applied")
+                    verify_sessions()
+                    self.assertIn("circle_joined", [e["event_kind"] for e in events("compat-a")])
+                    self.assertIn("circle_invited", [e["event_kind"] for e in events("compat-c")])
+                    self.assertEqual(events("compat-guest"), [])
+                    request("compat-c", "POST", f"/circles/{circle}/accept", (200, 204))
+                    self.assertEqual(
+                        sql("SELECT account_id,status FROM domain_audience_circle_members "
+                            f"WHERE circle_id='{circle}' ORDER BY account_id"),
+                        "compat-a|active\ncompat-b|active\ncompat-c|active",
+                    )
+                    self.assertEqual(sql(
+                        "SELECT version,checksum,success FROM _sqlx_migrations ORDER BY version"
+                    ), ledger)
+                    print(f"backend_version_switch=pass base={base} target={target} "
+                          "scope=synthetic_circle_session_migration_compatibility")
+                finally:
+                    stop()
+            finally:
+                run(engine + ["rm", "-f", name], check=False)
+
+
 if __name__ == "__main__":
     unittest.main()
