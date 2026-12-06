@@ -232,13 +232,18 @@ jobs:
           [[ "$BASE" =~ ^[0-9a-f]{40}$ && "$TARGET" =~ ^[0-9a-f]{40}$ ]]
           [[ "$BASE" != "$TARGET" && "$(git rev-parse HEAD)" == "$TARGET" ]]
           git merge-base --is-ancestor "$BASE" "$TARGET"
-          if git diff --quiet "$BASE" "$TARGET" -- apps/api/src; then
+          backend="$(git diff --name-only "$BASE" "$TARGET" -- \
+            apps/api/src apps/api/Cargo.toml apps/api/build.rs Cargo.toml Cargo.lock)"
+          exceptional="$(git diff --name-only "$BASE" "$TARGET" -- \
+            apps/api/migrations configs toolchain.versions.yml)"
+          if [[ -z "$backend" || -n "$exceptional" ]]; then
             [[ "$EVENT" == push ]]
-            echo 'applicable=false' >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          if ! git diff --quiet "$BASE" "$TARGET" -- apps/api/migrations configs toolchain.versions.yml; then
-            [[ "$EVENT" == push ]]
+            if [[ -n "$exceptional" ]]; then
+              echo 'backend_version_switch=not_applicable reason=changed_migrations_config_or_toolchain' \
+                >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo 'backend_version_switch=not_applicable reason=unchanged_backend_inputs' >> "$GITHUB_STEP_SUMMARY"
+            fi
             echo 'applicable=false' >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -270,11 +275,13 @@ jobs:
           mkdir "$scratch/base"
           git archive "$BASE" | tar -xf - -C "$scratch/base"
           export GIT_COMMIT_SHA="$BASE"
-          export BUILD_TIMESTAMP="$(git show -s --format=%cI "$BASE")"
+          BUILD_TIMESTAMP="$(git show -s --format=%cI "$BASE")"
+          export BUILD_TIMESTAMP
           (cd "$scratch/base" && cargo build --locked --bin weltgewebe-api)
           cp "$CARGO_TARGET_DIR/debug/weltgewebe-api" "$scratch/base-api"
           export GIT_COMMIT_SHA="$TARGET"
-          export BUILD_TIMESTAMP="$(git show -s --format=%cI "$TARGET")"
+          BUILD_TIMESTAMP="$(git show -s --format=%cI "$TARGET")"
+          export BUILD_TIMESTAMP
           cargo build --locked --bin weltgewebe-api
           cp "$CARGO_TARGET_DIR/debug/weltgewebe-api" "$scratch/target-api"
           sha256sum "$scratch/base-api" "$scratch/target-api"
@@ -287,9 +294,17 @@ jobs:
           WELTGEWEBE_COMPAT_ENGINE: docker
           WELTGEWEBE_COMPAT_BASE_COMMIT: ${{ steps.pair.outputs.base }}
           WELTGEWEBE_COMPAT_TARGET_COMMIT: ${{ steps.pair.outputs.target }}
-        run: >-
-          python3 -m unittest -v
-          scripts.ci.tests.test_deploy_exact_commit_integration.BackendVersionSwitchProofTests
+        shell: bash
+        run: |
+          set -euo pipefail
+          proof_log="$(mktemp "${RUNNER_TEMP}/backend-version-switch.XXXXXXXX")"
+          python3 -m unittest -v \
+            scripts.ci.tests.test_deploy_exact_commit_integration.BackendVersionSwitchProofTests \
+            2>&1 | tee "$proof_log"
+          expected="backend_version_switch=pass base=$WELTGEWEBE_COMPAT_BASE_COMMIT"
+          expected+=" target=$WELTGEWEBE_COMPAT_TARGET_COMMIT"
+          expected+=" scope=synthetic_circle_session_migration_compatibility"
+          [[ "$(grep -Fxc "$expected" "$proof_log")" == 1 ]]
 
   review-diff:
     name: Exact review diff artifact
@@ -466,9 +481,8 @@ jobs:
   alert:
     name: Deliver production alert
     # always() would also run on a cancelled (superseded) run and report stale state.
-    if: >-
-      ${{ !cancelled() && github.event_name != 'pull_request'
-          && (github.event_name != 'workflow_dispatch' || inputs.compatibility_base == '') }}
+    if: ${{ !cancelled() && github.event_name != 'pull_request'
+        && (github.event_name != 'workflow_dispatch' || inputs.compatibility_base == '') }}
     needs: verify-live-commit
     runs-on: ubuntu-latest
     timeout-minutes: 5

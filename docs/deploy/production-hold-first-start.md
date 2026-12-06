@@ -460,8 +460,8 @@ separat zwingend. Das Ergebnis enthält ausdrücklich
 ### Echte Backend-Versionswechselprobe
 
 Der bestehende Workflow `Production live contract` baut bei einem Main-Push
-mit geändertem API-Quellcode (bei unveränderten Migrationen, Konfiguration und
-Toolchain) zwei getrennte API-Binaries aus dem vorherigen und dem neuen
+mit geändertem API-Quellcode, Build-Skript oder Cargo-Manifest/Lockfile
+(bei unveränderten Migrationen, Konfiguration und Toolchain) zwei getrennte API-Binaries aus dem vorherigen und dem neuen
 exakten Git-Commit. Ein gezielter Workflow-Dispatch mit
 `compatibility_base` (vollständige Vorfahren-SHA) verwendet den gewählten
 exakten Workflow-Commit als Ziel; er löst weder Produktionsabnahme noch
@@ -479,7 +479,8 @@ Produktions-Credentials. Container und Prozesse werden aufgeräumt.
 
 Nur ein wirklich ausgeführter, erfolgreicher Schritt
 `Prove exact API upgrade and rollback on isolated PostgreSQL` ist ein
-positiver Testnachweis. Ein wegen unveränderter API oder besonderer
+positiver Testnachweis; zusätzlich wird genau eine Pass-Zeile mit beiden
+exakten SHAs erzwungen. Ein wegen unveränderter Backend-Eingaben oder besonderer
 Quellgrenzen übersprungener Schritt ist keiner. Der vorherige Main-Commit
 kann von der letzten gesunden Produktion abweichen; ein solches Paar reicht
 nicht zur automatischen Zulassung. Das getestete Paar muss mit der

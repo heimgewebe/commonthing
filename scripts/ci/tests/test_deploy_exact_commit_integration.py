@@ -3501,6 +3501,7 @@ class BackendVersionSwitchProofTests(unittest.TestCase):
         "requires two explicitly built API revisions and disposable local PostgreSQL",
     )
     def test_persistent_circle_and_session_across_exact_versions(self) -> None:
+        import hashlib
         import http.cookiejar
         import secrets
         import socket
@@ -3520,16 +3521,19 @@ class BackendVersionSwitchProofTests(unittest.TestCase):
         self.assertRegex(base, r"^[0-9a-f]{40}$")
         self.assertRegex(target, r"^[0-9a-f]{40}$")
         self.assertNotEqual(base, target)
-        self.assertNotEqual(*binaries)
+        with binaries[0].open('rb') as previous, binaries[1].open('rb') as successor:
+            self.assertNotEqual(hashlib.file_digest(previous, 'sha256').digest(),
+                                hashlib.file_digest(successor, 'sha256').digest())
         run(["git", "merge-base", "--is-ancestor", base, target], cwd=ROOT)
         # This first compatibility probe is intentionally limited to unchanged
         # migrations/configuration, not arbitrary source or schema changes.
         run(["git", "diff", "--quiet", base, target, "--",
              "apps/api/migrations", "configs"], cwd=ROOT)
         self.assertTrue(run(
-            ["git", "diff", "--name-only", base, target, "--", "apps/api/src"],
+            ["git", "diff", "--name-only", base, target, "--", "apps/api/src",
+             "apps/api/Cargo.toml", "apps/api/build.rs", "Cargo.toml", "Cargo.lock"],
             cwd=ROOT,
-        ).stdout.strip(), "must exercise different application source")
+        ).stdout.strip(), "must exercise changed backend inputs")
 
         with tempfile.TemporaryDirectory(prefix="backend-version-proof-") as directory:
             scratch = Path(directory)
