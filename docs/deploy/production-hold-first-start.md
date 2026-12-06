@@ -478,9 +478,10 @@ persönliche Ereignisse und das unveränderte Migrationsledger. Die neue
 Version schreibt tatsächlich Daten, die die alte Version anschließend lesen
 und weiterverarbeiten muss. Im OCI-Modus kontrolliert er zusätzlich bei
 jedem Start die tatsächliche Container-Image-ID. PostgreSQL und API nutzen
-ein eigenes internes Container-Netz, eine temporäre Datenablage und eine
-nur am Host-Loopback veröffentlichte API. Der Dev-Login ist ausschließlich
-für die synthetischen Testkonten in diesem isolierten Netz aktiv. Der Test
+ein eigenes internes Container-Netz und eine temporäre Datenablage. Der
+HTTP-Client verwendet per Container-Exec ausschließlich den Loopback-Socket
+der API; weder Datenbank noch API veröffentlichen Host-Ports. Der Dev-Login
+bleibt auf Loopback und synthetische Testkonten beschränkt. Der Test
 verwendet keine Produktionsdaten oder Produktions-Credentials. Container,
 Netz und temporäre Daten werden aufgeräumt. Für lokale Diagnose bleibt der
 bisherige Binärmodus verfügbar; die CI baut nicht zusätzlich Debug-Binaries.

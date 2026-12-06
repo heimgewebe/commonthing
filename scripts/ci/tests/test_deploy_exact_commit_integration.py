@@ -3502,7 +3502,9 @@ class BackendVersionSwitchProofTests(unittest.TestCase):
     )
     def test_persistent_circle_and_session_across_exact_versions(self) -> None:
         import hashlib
+        import http.client
         import http.cookiejar
+        import io
         import secrets
         import socket
         import time
@@ -3557,7 +3559,7 @@ class BackendVersionSwitchProofTests(unittest.TestCase):
             self.assertIn(engine_name, ("podman", "docker"))
             engine = (["podman", "--remote=false"] if engine_name == "podman"
                       else ["docker", "--host", "unix:///var/run/docker.sock"])
-            if engine_name == "docker":
+            if engine_name == "docker" and not image_mode:
                 version = run(engine + ["version", "--format", "{{.Server.Version}}"]).stdout.strip()
                 major = version.split(".", 1)[0]
                 self.assertTrue(major.isdecimal() and int(major) >= 28,
@@ -3610,30 +3612,71 @@ class BackendVersionSwitchProofTests(unittest.TestCase):
                         "-v", "ON_ERROR_STOP=1", "-Atc", statement,
                     ]).stdout.strip()
 
-                with socket.socket() as listener:
-                    listener.bind(("127.0.0.1", 0))
-                    port = listener.getsockname()[1]
+                if image_mode:
+                    port = 8080
+                else:
+                    with socket.socket() as listener:
+                        listener.bind(("127.0.0.1", 0))
+                        port = listener.getsockname()[1]
                 origin = f"http://127.0.0.1:{port}"
+                cookies = {account: http.cookiejar.CookieJar()
+                           for account in ("compat-a", "compat-b", "compat-c", "compat-guest")}
                 clients = {
                     account: urllib.request.build_opener(
                         urllib.request.ProxyHandler({}),
-                        urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()),
+                        urllib.request.HTTPCookieProcessor(jar),
                     )
-                    for account in ("compat-a", "compat-b", "compat-c", "compat-guest")
+                    for account, jar in cookies.items()
                 }
 
-                def request(account, method, path, status, data=None):
+                class ResponseSocket:
+                    """Adapt one captured HTTP stream to the stdlib HTTP parser."""
+
+                    def __init__(self, data):
+                        self.data = data
+
+                    def makefile(self, *args, **kwargs):
+                        return io.BytesIO(self.data)
+
+                def exchange(account, method, path, data=None, timeout=5):
                     payload = None if data is None else json.dumps(data).encode()
                     req = urllib.request.Request(
                         origin + path, data=payload, method=method,
                         headers={"Origin": origin, "Content-Type": "application/json"},
                     )
+                    if image_mode:
+                        # Docker internal bridges need not support host-published
+                        # ports. Use the actual API container's loopback socket;
+                        # no published ports, extra images, or remote dev login.
+                        cookies[account].add_cookie_header(req)
+                        headers = req.header_items() + [
+                            ("Host", f"127.0.0.1:{port}"),
+                            ("Connection", "close"),
+                            ("Content-Length", str(len(payload or b""))),
+                        ]
+                        wire = (f"{method} {path} HTTP/1.1\r\n" + "".join(
+                            f"{key}: {value}\r\n" for key, value in headers
+                        ) + "\r\n").encode("ascii") + (payload or b"")
+                        output = subprocess.run(
+                            engine + ["exec", "-i", container_id, "bash", "-c",
+                                      "exec 3<>/dev/tcp/127.0.0.1/8080; "
+                                      "cat >&3 && cat <&3"],
+                            input=wire, capture_output=True, check=True, timeout=timeout,
+                        )
+                        with http.client.HTTPResponse(ResponseSocket(output.stdout),
+                                                      method=method) as response:
+                            response.begin()
+                            cookies[account].extract_cookies(response, req)
+                            return response.status, response.read()
                     try:
-                        with clients[account].open(req, timeout=5) as response:
-                            actual, raw = response.status, response.read()
+                        with clients[account].open(req, timeout=timeout) as response:
+                            return response.status, response.read()
                     except urllib.error.HTTPError as error:
                         with error:
-                            actual, raw = error.code, error.read()
+                            return error.code, error.read()
+
+                def request(account, method, path, status, data=None):
+                    actual, raw = exchange(account, method, path, data)
                     self.assertIn(actual, (status,) if isinstance(status, int) else status,
                                   f"{method} {path}: {raw[:300]!r}")
                     return json.loads(raw) if raw else None
@@ -3691,16 +3734,11 @@ class BackendVersionSwitchProofTests(unittest.TestCase):
                         for key in ("PATH", "HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME",
                                     "XDG_STATE_HOME", "APP_CONFIG_PATH"):
                             del env[key]
-                        # The host loopback publish is a bridge peer inside
-                        # this disposable, internal network. Permit synthetic
-                        # dev logins here only; never use production credentials.
-                        env.update(API_BIND="0.0.0.0:8080", GEWEBE_IN_DIR="/data",
-                                   GEWEBE_SEED_REAL="false", GEWEBE_SEED_DEMO="false",
-                                   AUTH_DEV_LOGIN_ALLOW_REMOTE="1")
+                        env.update(GEWEBE_IN_DIR="/data", GEWEBE_SEED_REAL="false",
+                                   GEWEBE_SEED_DEMO="false", AUTH_DEV_LOGIN_ALLOW_REMOTE="0")
                         command = engine + [
                             "run", "--detach", "--pull=never", "--name", api_name,
-                            "--network", network, "--publish", f"127.0.0.1:{port}:8080",
-                            "--volume", f"{volume}:/data",
+                            "--network", network, "--volume", f"{volume}:/data",
                         ]
                         for key in sorted(env):
                             command.extend(("--env", key))
@@ -3734,14 +3772,19 @@ class BackendVersionSwitchProofTests(unittest.TestCase):
                         elif proc.poll() is not None:
                             self.fail(f"API {revision} exited: {log_path.read_text()[-2000:]}")
                         try:
-                            with clients["compat-a"].open(origin + "/health/live", timeout=1) as resp:
-                                if resp.status == 200:
-                                    break
-                        except (OSError, urllib.error.URLError):
+                            health, _ = exchange("compat-a", "GET", "/health/live", timeout=2)
+                            if health == 200:
+                                break
+                        except (OSError, http.client.HTTPException, subprocess.SubprocessError):
                             pass
                         time.sleep(0.25)
                     else:
-                        self.fail(f"API {revision} did not start")
+                        if image_mode:
+                            output = run(engine + ["logs", container_id], check=False)
+                            diagnostic = (output.stdout + output.stderr)[-2000:]
+                        else:
+                            diagnostic = log_path.read_text()[-2000:]
+                        self.fail(f"API {revision} did not become ready: {diagnostic}")
                     version = request("compat-a", "GET", "/version", 200)
                     self.assertEqual(version["commit"], revision)
                     expected = run(["git", "show", "-s", "--format=%cI", revision],
