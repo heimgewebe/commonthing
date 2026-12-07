@@ -136,10 +136,13 @@ elif [[ "$1" == "compose" ]]; then
       printf 'api\nollama\nsearch-worker\ndb\nnats\nschaubild\ncaddy\n'
       exit 0
     elif [[ "$ARGS" == *" config --format json"* ]]; then
-      python3 -c 'import json,os
-i=os.environ["WELTGEWEBE_API_IMAGE_ID"]
-s={"api":{"image":i,"pull_policy":"never","environment":{"AUTH_TRUSTED_PROXIES":"10.231.64.2/32"},"networks":{"default":{"aliases":["weltgewebe-api"]},"ingress":None}},"search-worker":{"image":i,"pull_policy":"never"},"caddy":{"networks":{"ingress":{"ipv4_address":"10.231.64.2"}}},"schaubild":{"image":os.environ["SCHAUWERK_SCHAUBILD_IMAGE"],"pull_policy":"missing","read_only":True,"ports":[],"expose":["8765"],"networks":{"ingress":None},"command":["--bind-host","0.0.0.0","--trusted-reverse-proxy","--trusted-proxy-source-cidr","10.231.64.2/32","--public-base-path","/schaubild"]}}
-print(json.dumps({"services":s,"networks":{"ingress":{"name":"weltgewebe_ingress","ipam":{"config":[{"subnet":"10.231.64.0/28","gateway":"10.231.64.1","ip_range":"10.231.64.8/29"}]}}}}))'
+      jq -nc --arg i "$WELTGEWEBE_API_IMAGE_ID" --arg renderer "$SCHAUWERK_SCHAUBILD_IMAGE" '
+        {services: {
+          api: {image: $i, pull_policy: "never", environment: {AUTH_TRUSTED_PROXIES: "10.231.64.2/32"}, networks: {default: {aliases: ["weltgewebe-api"]}, ingress: null}},
+          "search-worker": {image: $i, pull_policy: "never"},
+          caddy: {networks: {ingress: {ipv4_address: "10.231.64.2"}}},
+          schaubild: {image: $renderer, pull_policy: "missing", read_only: true, ports: [], expose: ["8765"], networks: {ingress: null}, command: ["--bind-host", "0.0.0.0", "--trusted-reverse-proxy", "--trusted-proxy-source-cidr", "10.231.64.2/32", "--public-base-path", "/schaubild"]}
+        }, networks: {ingress: {name: "weltgewebe_ingress", ipam: {config: [{subnet: "10.231.64.0/28", gateway: "10.231.64.1", ip_range: "10.231.64.8/29"}]}}}}'
       exit 0
     elif [[ "$ARGS" == *" ps -q "* ]]; then
       service="${@: -1}"
