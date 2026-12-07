@@ -1551,7 +1551,7 @@ hex40 = re.compile(r"[0-9a-f]{40}")
 hex64 = re.compile(r"[0-9a-f]{64}")
 image_id = re.compile(r"sha256:[0-9a-f]{64}")
 proof_scope = "synthetic_circle_session_migration_compatibility"
-proof_path = "scripts/ci/tests/test_deploy_exact_commit_integration.py"
+proof_path = "scripts/ops/backend_version_switch_proof.py"
 
 def require(value, message):
     if not value:
@@ -1977,7 +1977,7 @@ try:
             print(json.dumps(base, sort_keys=True))
             raise SystemExit(0)
         if backend_proof:
-            for directory in ("scripts/ci", "scripts/ci/tests"):
+            for directory in ("scripts", "scripts/ops"):
                 trusted(release / directory, True)
             proof_source = trusted(release / proof_path)
             require(proof_source.stat().st_nlink == 1, "unsafe backend proof source")
