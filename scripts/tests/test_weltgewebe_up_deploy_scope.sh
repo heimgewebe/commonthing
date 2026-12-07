@@ -270,7 +270,7 @@ echo "PASS: plan-only writes an exact bounded API plan without mutation"
 repo_force="$(new_repo force-plan)"
 state_force="$WORK_ROOT/force-plan-state"
 mkdir -p "$state_force"
-run_up "$repo_force" "$state_force" --force-build --deploy-scope migration --plan-only >/dev/null 2>&1
+run_up "$repo_force" "$state_force" --force-build --deploy-scope migration --plan-only > /dev/null 2>&1
 [[ ! -s "$state_force/mutation.log" ]] || fail "force plan-only mutated compose"
 uv run --project "$REPO_ROOT/tools/py" --locked python - "$repo_force/.ops/deploy-plan-migration.json" << 'PY'
 import json, sys

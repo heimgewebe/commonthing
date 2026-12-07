@@ -1985,7 +1985,7 @@ prune_releases
         self.assertLess(compose, refresh_guard)
         self.assertLess(refresh_guard, refresh)
         refresh_slice = up[refresh : up.index('  else\n    CMD=("${CMD_BASE[@]}"', refresh)]
-        self.assertIn('"--no-deps" "--force-recreate" "caddy"', refresh_slice)
+        self.assertIn('"--no-deps" "--force-recreate" "--no-build" "caddy"', refresh_slice)
         self.assertIn("Refreshing VPS Caddy bind mounts", refresh_slice)
         self.assertIn("VPS Caddy bind-mount refresh failed.", refresh_slice)
         self.assertNotIn('"db"', refresh_slice)
