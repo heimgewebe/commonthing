@@ -665,20 +665,35 @@ runtime_mode="$(stat --format=%a "$RUNTIME_ENV")"
 
 acquire_production_lock
 
-if [[ -n "$API_IMAGE_ID" ]]; then
+# A routine backend-enabled target may only use the current reconciler's
+# exact intent, even if its actual source delta is frontend/renderer-only.
+# Do not let a direct invocation silently bypass a missing compatibility proof.
+routine_backend_guard="$(
+  run_ops_python "$AUTHORIZER" "$COMMIT" << 'PY_ROUTINE_BACKEND_GUARD'
+import runpy
+import sys
+v = runpy.run_path(sys.argv[1])
+print("true" if v["routine_backend_guard_active"](sys.argv[2]) else "false")
+PY_ROUTINE_BACKEND_GUARD
+)" || fail "routine backend authorization projection failed"
+[[ "$routine_backend_guard" == true || "$routine_backend_guard" == false ]] ||
+  fail "routine backend authorization projection invalid"
+
+if [[ -n "$API_IMAGE_ID" || "$routine_backend_guard" == true ]]; then
   [[ "$lock_handoff" == inherited && "$recover_pending" == false ]] ||
     fail "selected backend image requires the reconciler's exact locked deployment"
   SELECTED_BACKEND_BASE="$(
-    run_ops_python "$STATE_ROOT" "$COMMIT" "$WEB_SHA256" "$deploy_invocation_id" "$API_IMAGE_ID" << 'PY_SELECTED_BACKEND'
+    run_ops_python "$STATE_ROOT" "$COMMIT" "$WEB_SHA256" "$deploy_invocation_id" "$API_IMAGE_ID" "$AUTHORIZER" "$SOURCE_CHECKOUT" "$routine_backend_guard" << 'PY_SELECTED_BACKEND'
 import os
 import re
+import runpy
 import subprocess
 import sys
 from pathlib import Path
 sys.path.insert(0, os.environ["WELTGEWEBE_OPS_SCRIPT_DIR"])
 from weltgewebe_secure_receipt_io import read_secure_json
 
-state, target, archive, invocation, image = sys.argv[1:]
+state, target, archive, invocation, image, authorizer, checkout, guard = sys.argv[1:]
 record = read_secure_json(Path(state) / "reconcile-receipts" / (target + ".json"))
 expected = {
     "schema_version": 3, "target_commit": target, "result": "deploying",
@@ -689,6 +704,18 @@ expected = {
 if any(record.get(key) != value for key, value in expected.items()):
     raise SystemExit("selected image lacks exact current reconciler intent")
 base = record.get("rollback_baseline", {})
+if guard == "true":
+    v = runpy.run_path(authorizer)
+    try:
+        required = v["verify_routine_backend_transition"](Path(checkout), target, base)
+    except (ValueError, OSError) as exc:
+        raise SystemExit("routine backend transition refused: " + str(exc)) from None
+    if required != image:
+        raise SystemExit("routine backend release cannot bypass or substitute its proved image")
+    if not image:
+        # A verified actual frontend/renderer-only transition has no backend
+        # image proof requirement; its original deployment path stays intact.
+        raise SystemExit(0)
 proof = base.get("backend_compatibility", {})
 runtime = base.get("runtime", {})
 services = ("api", "search-worker", "db", "nats", "ollama", "schaubild", "caddy")
@@ -724,8 +751,10 @@ for service in services:
 print(base["commit"])
 PY_SELECTED_BACKEND
   )" || fail "selected backend compatibility binding rejected"
-  [[ "$SELECTED_BACKEND_BASE" =~ ^[0-9a-f]{40}$ ]] ||
-    fail "selected backend baseline is invalid"
+  if [[ -n "$API_IMAGE_ID" ]]; then
+    [[ "$SELECTED_BACKEND_BASE" =~ ^[0-9a-f]{40}$ ]] ||
+      fail "selected backend baseline is invalid"
+  fi
 fi
 
 actual_artifact_sha="$(sha256sum "$artifact_real" | awk '{print $1}')"

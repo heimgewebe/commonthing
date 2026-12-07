@@ -43,9 +43,9 @@ RECEIPTS = REQUIRED_RECEIPTS + OPTIONAL_RECEIPTS
 FIELDS = frozenset({
     "schema_version", "kind", "environment", "decision", "commit",
     "schaubild_image_digest", "authorized_by", "approved_at",
-    "routine_web_releases", "routine_schaubild_releases", *RECEIPTS,
+    "routine_web_releases", "routine_schaubild_releases", "routine_backend_releases", *RECEIPTS,
 })
-REQUIRED_FIELDS = FIELDS - frozenset((*OPTIONAL_RECEIPTS, "routine_web_releases", "routine_schaubild_releases"))
+REQUIRED_FIELDS = FIELDS - frozenset((*OPTIONAL_RECEIPTS, "routine_web_releases", "routine_schaubild_releases", "routine_backend_releases"))
 HOLD_ROOT = Path("/etc")
 ROUTINE_FILE = "production-routine-release.json"
 LEGACY_ROUTINE_KIND = "weltgewebe.production-routine-release.v1"
@@ -151,11 +151,13 @@ def read_authorization(
             or data["kind"] != KIND or data["environment"] != "production"
             or data["decision"] != "release"):
         raise HoldReleaseError("production HOLD is not explicitly released")
-    for opt_in in ("routine_web_releases", "routine_schaubild_releases"):
+    for opt_in in ("routine_web_releases", "routine_schaubild_releases", "routine_backend_releases"):
         if opt_in in data and type(data[opt_in]) is not bool:
             raise HoldReleaseError(f"{opt_in} opt-in must be boolean")
     if data.get("routine_schaubild_releases") is True and data.get("routine_web_releases") is not True:
         raise HoldReleaseError("Schaubild routine opt-in requires the routine web grant")
+    if data.get("routine_backend_releases") is True and data.get("routine_web_releases") is not True:
+        raise HoldReleaseError("backend routine opt-in requires the routine web grant")
     commit = data["commit"]
     if not isinstance(commit, str) or not SHA40.fullmatch(commit):
         raise HoldReleaseError("approved commit is invalid")
@@ -433,8 +435,21 @@ def _routine_git(repository: Path, *args: str) -> bytes:
     return result.stdout
 
 
-def verify_routine_source(repository: Path, grant: dict[str, object], target: str,
-                          *, expected_uid: int = 0) -> str:
+# Initial routine scope deliberately matches the existing synthetic circle,
+# session and migration proof, plus bounded read-only health/meta routes.
+# Changes to shared persistence, worker, auth, dependencies or external
+# delivery still require an exact exceptional release.
+ROUTINE_BACKEND_SOURCE = frozenset({
+    b"apps/api/src/routes/circles.rs",
+    b"apps/api/src/routes/personal_events.rs",
+    b"apps/api/src/routes/health.rs",
+    b"apps/api/src/routes/meta.rs",
+})
+
+
+def _routine_source_projection(repository: Path, grant: dict[str, object], target: str,
+                               *, expected_uid: int = 0) -> tuple[str, bool]:
+    backend_changed = False
     anchor = str(grant["commit"])
     if not SHA40.fullmatch(target) or target == anchor:
         raise HoldReleaseError("routine target must be a new full commit")
@@ -465,11 +480,84 @@ def verify_routine_source(repository: Path, grant: dict[str, object], target: st
                             b"apps/web/src/lib/components/topBarAuthState.ts",
                             b"apps/web/src/lib/components/TopBar.svelte")):
             raise HoldReleaseError("routine release changes authentication-sensitive code")
+        backend_path = path in ROUTINE_BACKEND_SOURCE or path.startswith(b"apps/api/tests/")
+        backend_opt_in = grant.get("routine_backend_releases") is True
         if not (path.startswith((b"apps/web/src/", b"apps/web/tests/"))
                 or path == b"policies/performance.v1.json"
-                or (changed_renderer and path == LOCK_SOURCE_PATH.encode())):
+                or (changed_renderer and path == LOCK_SOURCE_PATH.encode())
+                or (backend_opt_in and (backend_path or
+                    (path.startswith(b"docs/") and path.endswith(b".md"))))):
             raise HoldReleaseError("routine release changes a non-UI path; exact approval required")
-    return target_lock["image_digest"]
+        backend_changed = backend_changed or backend_path
+    return target_lock["image_digest"], backend_changed
+
+
+def verify_routine_source(repository: Path, grant: dict[str, object], target: str,
+                          *, expected_uid: int = 0) -> str:
+    return _routine_source_projection(repository, grant, target, expected_uid=expected_uid)[0]
+
+
+def routine_backend_guard_active(target: str, *, root: Path = HOLD_ROOT,
+                                 expected_uid: int = 0) -> bool:
+    grant = read_authorization(root, expected_uid=expected_uid)
+    return target != grant["commit"] and grant.get("routine_backend_releases") is True
+
+
+def verify_routine_backend_transition(
+    repository: Path, target: str, baseline: object, *, root: Path = HOLD_ROOT,
+    expected_uid: int = 0,
+) -> str:
+    """Return the mandatory exact image ID for an opted-in routine transition.
+
+    Admission only permits preparation. The locked reconciler must supply its
+    freshly verified previous release and retained archive, never the last
+    admitted target. Both the reconciler and deploy helper call this function;
+    the latter additionally validates the live IDs and exact deployment intent.
+    No extra receipt or durable authority is created here.
+    """
+    grant = read_authorization(root, expected_uid=expected_uid)
+    if target == grant["commit"] or grant.get("routine_backend_releases") is not True:
+        return ""
+    read_effective_authorization(root, expected_uid=expected_uid, expected_commit=target)
+    verify_routine_source(repository, grant, target, expected_uid=expected_uid)
+    if not isinstance(baseline, dict):
+        raise HoldReleaseError("routine backend-enabled release requires a verified live baseline")
+    base = baseline.get("commit")
+    archive = baseline.get("archive")
+    archive_hash = baseline.get("web_artifact_sha256")
+    if (not isinstance(base, str) or not SHA40.fullmatch(base) or base == target
+            or not isinstance(archive, str) or "/" in archive or not archive
+            or not isinstance(archive_hash, str) or not SHA256.fullmatch(archive_hash)):
+        raise HoldReleaseError("routine backend-enabled release lacks exact rollback baseline")
+    anchor = str(grant["commit"])
+    _routine_git(repository, "merge-base", "--is-ancestor", anchor, base)
+    base_image = read_locked_image_digest(repository, base, expected_uid=expected_uid)
+    # Inspect the actual live-to-target delta as well as cumulative grant scope.
+    # This catches a backend revert to the grant anchor's content and avoids
+    # forcing a new backend proof for every later frontend/renderer-only change.
+    target_image, changed = _routine_source_projection(
+        repository, {**grant, "commit": base, "schaubild_image_digest": base_image},
+        target, expected_uid=expected_uid,
+    )
+    if not changed:
+        return ""
+    if target_image != base_image:
+        raise HoldReleaseError("routine backend and renderer changes require separate releases")
+    proof = baseline.get("backend_compatibility")
+    runtime = baseline.get("runtime")
+    image_id = re.compile(r"sha256:[0-9a-f]{64}\Z")
+    if (not isinstance(proof, dict)
+            or set(proof) != {"target_commit", "base_image", "target_image", "scope"}
+            or proof["target_commit"] != target
+            or proof["scope"] != "synthetic_circle_session_migration_compatibility"
+            or any(not isinstance(proof[key], str) or not image_id.fullmatch(proof[key])
+                   for key in ("base_image", "target_image"))
+            or proof["base_image"] == proof["target_image"]
+            or not isinstance(runtime, dict)
+            or any(not isinstance(runtime.get(s), dict) or runtime[s].get("image") != proof["base_image"]
+                   for s in ("api", "search-worker"))):
+        raise HoldReleaseError("routine backend release requires exact successful compatibility proof")
+    return proof["target_image"]
 
 
 
