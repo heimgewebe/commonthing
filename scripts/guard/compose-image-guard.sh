@@ -95,6 +95,20 @@ for overlay in sorted(compose_dir.glob("compose.*.override.y*ml")):
                 f"{LEGACY_API_ALIAS!r}"
             )
 
+# Only the explicit native local-image overlay may use this variable.
+# Its complete model is constrained, not merely the image expression.
+api_image_overlay = Path("infra/compose/compose.api-image.override.yml")
+api_image_expression = "${WELTGEWEBE_API_IMAGE_ID:?WELTGEWEBE_API_IMAGE_ID must be set}"
+if (root / api_image_overlay).is_file():
+    expected_overlay = {
+        "services": {
+            name: {"image": api_image_expression, "pull_policy": "never"}
+            for name in ("api", "search-worker")
+        }
+    }
+    if load_compose(root / api_image_overlay) != expected_overlay:
+        failures.append(f"{api_image_overlay}: exact API image overlay contract differs")
+
 image_re = re.compile(r"^\s*image:\s*([^\s#]+)")
 digest_re = re.compile(r"@sha256:[0-9a-f]{64}$")
 schauwerk_dynamic_image_line = (
@@ -146,6 +160,11 @@ for path in sorted(compose_dir.glob("*.y*ml")):
                 failures.append(f"{rel}:{line_no} malformed API image contract")
             continue
         if "${" in image:
+            if (
+                rel == api_image_overlay
+                and line.strip() == f"image: {api_image_expression}"
+            ):
+                continue
             if (
                 rel == Path("infra/compose/compose.vps.override.yml")
                 and line.strip() == schauwerk_dynamic_image_line

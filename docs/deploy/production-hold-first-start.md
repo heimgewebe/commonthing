@@ -514,6 +514,33 @@ Das ist ein einmaliger kontrollierter Adoption-Fall und kein Beweis,
 dass die spätere Normalzulassung zusätzliche manuelle Freigaben braucht.
 Der bestehende Reconciler und seine aktuelle Zulassung bleiben unverändert.
 
+### Bereits ausgewähltes lokales API-Image
+
+Der native Starthelfer `scripts/weltgewebe-up` akzeptiert optional
+`--api-image-id sha256:<64-stelliger Hexwert>` ausschließlich zusammen mit
+`--no-pull --no-build`. Damit wird das bereits lokal vorhandene Image
+anhand seiner vollständigen unveränderlichen ID ausgewählt. Der Helfer
+verwendet dann zusätzlich `infra/compose/compose.api-image.override.yml`;
+dieses Overlay bindet nur API und Such-Worker an dieselbe Image-ID und
+setzt deren Pull-Policy auf `never`. Die normale revisionsgebundene
+Tag-Auswahl bleibt ohne diesen Parameter unverändert. Das Overlay darf
+nicht als gewöhnliche `OVERRIDE_FILE`-Alternative gewählt werden.
+
+Vor Containeränderungen prüft der Helfer die lokale Image-Identität und
+das gerenderte Compose-Modell; nach dem Start prüft er die tatsächlich
+laufenden Image-IDs beider Dienste. Im begrenzten Migrationsmodus bleibt
+dieselbe Image-ID auch bei der Rückkehr zu `verify-applied` gebunden.
+Der begrenzte Plan enthält die gewählte ID und die dazugehörige
+Umgebung für beide Startbefehle. Fehlende Images, widersprüchliche
+Build-Optionen und abweichende Dienstidentitäten werden abgelehnt.
+
+Die Option ist ein technischer Startvertrag, keine Releasezulassung.
+Der autorisierte Aufrufer muss die Bindung an den tatsächlich geprüften
+Zielcommit und die gesunde Produktionsbaseline zuvor nachweisen. Der
+bestehende exakte Releasehelfer verwendet sie noch nicht automatisch;
+die Root-Freigabe, Datenverträglichkeit und produktive Rückrollzulassung
+bleiben unverändert.
+
 ### Exakte Vorbereitung der nativen Restore-Eingabe
 
 Der gemeinsame Quellvalidator prüft die vier Originalrecords vor dem

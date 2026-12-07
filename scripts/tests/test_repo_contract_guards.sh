@@ -38,6 +38,27 @@ cat > "$TMP_ROOT/infra/schauwerk-editor/release-lock.json" << 'EOF'
 EOF
 REPO_ROOT="$TMP_ROOT" bash "$COMPOSE_IMAGE_GUARD" > /dev/null
 
+# The opt-in overlay is not a general dynamic-image exception.
+overlay="$TMP_ROOT/infra/compose/compose.api-image.override.yml"
+cp "$REPO_ROOT/infra/compose/compose.api-image.override.yml" "$overlay"
+REPO_ROOT="$TMP_ROOT" bash "$COMPOSE_IMAGE_GUARD" > /dev/null
+sed -i 's/pull_policy: never/pull_policy: always/' "$overlay"
+if REPO_ROOT="$TMP_ROOT" bash "$COMPOSE_IMAGE_GUARD" > /dev/null 2>&1; then
+  echo "ERROR: compose-image-guard accepted substitute pulls in the exact-image overlay" >&2
+  exit 1
+fi
+cp "$REPO_ROOT/infra/compose/compose.api-image.override.yml" "$overlay"
+cat >> "$overlay" << 'EOF'
+  db:
+    image: ${WELTGEWEBE_API_IMAGE_ID:?WELTGEWEBE_API_IMAGE_ID must be set}
+    pull_policy: never
+EOF
+if REPO_ROOT="$TMP_ROOT" bash "$COMPOSE_IMAGE_GUARD" > /dev/null 2>&1; then
+  echo "ERROR: compose-image-guard accepted an exact-image overlay targeting the database" >&2
+  exit 1
+fi
+cp "$REPO_ROOT/infra/compose/compose.api-image.override.yml" "$overlay"
+
 # The legacy API image still contains the same alias text; renaming the alias must fail.
 cp "$TMP_ROOT/infra/compose/compose.prod.yml" "$TMP_ROOT/compose.prod.yml.valid"
 sed -i 's/^          - weltgewebe-api.*$/          - other-name/' "$TMP_ROOT/infra/compose/compose.prod.yml"
