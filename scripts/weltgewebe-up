@@ -54,6 +54,7 @@ fi
 WITH_CADDY=0
 DO_PULL=1
 BUILD_MODE="auto"
+API_IMAGE_ID=""
 PURGE_ZOMBIES=0
 BUILD_WEB="auto"
 DEPLOY_SCOPE="${WELTGEWEBE_DEPLOY_SCOPE:-full}"
@@ -76,6 +77,7 @@ usage() {
   echo "  --build-mode MODE       Set build mode: auto (default), force, no"
   echo "  --no-build              Alias for --build-mode no"
   echo "  --force-build           Alias for --build-mode force"
+  echo "  --api-image-id ID       Use an explicitly selected local sha256 image for API and worker (requires --no-pull --no-build)"
   echo "  --deploy-scope SCOPE    Deployment radius: full (default), api, or migration"
   echo "  --plan-only             Write the scoped JSON plan and stop before container mutation"
   echo "  --deploy-plan-file NAME Persist the plan as NAME inside the deploy state directory"
@@ -123,6 +125,14 @@ while [[ "$#" -gt 0 ]]; do
       ;;
     --no-build) BUILD_MODE="no" ;;
     --force-build) BUILD_MODE="force" ;;
+    --api-image-id)
+      if [[ $# -lt 2 || ! "${2:-}" =~ ^sha256:[0-9a-f]{64}$ || -n "$API_IMAGE_ID" ]]; then
+        echo "ERROR: --api-image-id requires exactly one full lowercase sha256 image ID." >&2
+        exit 1
+      fi
+      API_IMAGE_ID="$2"
+      shift
+      ;;
     --deploy-scope)
       if [[ $# -lt 2 || -z "${2:-}" ]]; then
         echo "ERROR: --deploy-scope requires an argument (full|api|migration)."
@@ -152,6 +162,11 @@ while [[ "$#" -gt 0 ]]; do
   esac
   shift
 done
+
+if [[ -n "$API_IMAGE_ID" && ("$BUILD_MODE" != "no" || "$DO_PULL" != "0") ]]; then
+  echo "ERROR: --api-image-id requires --no-pull and --no-build." >&2
+  exit 1
+fi
 
 if [[ -n "$DEPLOY_BRANCH_OVERRIDE" ]]; then
   DEPLOY_BRANCH="$DEPLOY_BRANCH_OVERRIDE"
@@ -769,10 +784,25 @@ esac
 echo
 echo ">> Preflight: Checking docker compose config..."
 COMPOSE_FILES=("-f" "$BASE_COMPOSE_FILE")
+if [[ "$OVERRIDE_FILE" -ef "infra/compose/compose.api-image.override.yml" ]]; then
+  echo "ERROR: exact API image overlay must be selected by --api-image-id, not OVERRIDE_FILE." >&2
+  exit 1
+fi
 if [[ -f "$OVERRIDE_FILE" ]]; then
   COMPOSE_FILES+=("-f" "$OVERRIDE_FILE")
 else
   echo "NOTE: Override file '$OVERRIDE_FILE' not found. Using base compose only."
+fi
+# The ordinary release-tag path never loads this opt-in overlay. The caller
+# must bind the selected image to an already verified release; this parameter
+# does not itself confer release authority or prove application compatibility.
+if [[ -n "$API_IMAGE_ID" ]]; then
+  if [[ "$(docker image inspect --format '{{.Id}}' "$API_IMAGE_ID" 2> /dev/null)" != "$API_IMAGE_ID" ]]; then
+    echo "ERROR: selected API image ID is not available locally." >&2
+    exit 1
+  fi
+  export WELTGEWEBE_API_IMAGE_ID="$API_IMAGE_ID"
+  COMPOSE_FILES+=("-f" "infra/compose/compose.api-image.override.yml")
 fi
 BASE_ARGS=("--env-file" "$ENV_FILE" "-p" "$COMPOSE_PROJECT" "${COMPOSE_FILES[@]}")
 
@@ -1174,6 +1204,24 @@ except Exception as e:
     msg="Canonical deployment drift detected: api publishes host ports in the Heimserver production path. Expected: internal-only service behind edge/proxy. Refusing deploy."
     echo "ERROR: $msg" >&2
     generate_failure_bundle "$msg"
+    exit 1
+  fi
+fi
+
+# Require the actual merged Compose model, not just the requested option,
+# to bind both services to the selected local image and prohibit substitute pulls.
+if [[ -n "$API_IMAGE_ID" ]]; then
+  if ! docker compose "${BASE_ARGS[@]}" config --format json 2> /dev/null |
+    python3 -c '
+import json
+import sys
+services = json.load(sys.stdin)["services"]
+for name in ("api", "search-worker"):
+    service = services.get(name, {})
+    if service.get("image") != sys.argv[1] or service.get("pull_policy") != "never":
+        raise SystemExit(1)
+' "$API_IMAGE_ID"; then
+    echo "ERROR: rendered API and search-worker must use the exact local image and pull_policy never." >&2
     exit 1
   fi
 fi
@@ -2175,6 +2223,23 @@ verify_protected_services_unchanged() {
   done
 }
 
+verify_selected_api_image() {
+  [[ -n "$API_IMAGE_ID" ]] || return 0
+  local service cid observed
+  for service in api search-worker; do
+    cid="$(compose_service_id "$service")"
+    if [[ -z "$cid" || "$cid" =~ [[:space:]] ]]; then
+      echo "ERROR: expected one running container for $service in exact-image mode." >&2
+      return 1
+    fi
+    observed="$(docker inspect --format '{{.Image}} {{.State.Running}}' "$cid" 2> /dev/null)" || return 1
+    if [[ "$observed" != "$API_IMAGE_ID true" ]]; then
+      echo "ERROR: running $service does not use the selected API image." >&2
+      return 1
+    fi
+  done
+}
+
 wait_for_scoped_api_health() {
   local timeout_seconds="${WELTGEWEBE_SCOPED_API_HEALTH_TIMEOUT_SECONDS:-120}"
   case "$timeout_seconds" in
@@ -2222,7 +2287,8 @@ wait_for_scoped_api_health() {
         fi
 
         if [[ "$target_ok" == "true" ]]; then
-          return 0
+          verify_selected_api_image
+          return $?
         fi
       fi
     fi
@@ -2339,6 +2405,7 @@ write_scoped_deploy_plan() {
     PLAN_REPO="$REPO_DIR" \
     PLAN_HEAD="$HEAD_AFTER_FULL" \
     PLAN_IMAGE_TAG="$API_VERSION" \
+    PLAN_IMAGE_ID="$API_IMAGE_ID" \
     PLAN_BUILD="$DO_BUILD" \
     PLAN_ONLY_VALUE="$PLAN_ONLY" \
     PLAN_MIGRATION_MODE="$WELTGEWEBE_API_STARTUP_MIGRATIONS" \
@@ -2389,6 +2456,10 @@ payload = {
         "forbidden_recreated_services": ["db", "nats", "caddy", "schaubild"],
     },
 }
+if os.environ["PLAN_IMAGE_ID"]:
+    payload["api_image_id"] = os.environ["PLAN_IMAGE_ID"]
+    for environment in payload["command_environments"]:
+        environment["WELTGEWEBE_API_IMAGE_ID"] = os.environ["PLAN_IMAGE_ID"]
 with open(os.environ["PLAN_PATH"], "w", encoding="utf-8") as handle:
     json.dump(payload, handle, indent=2, sort_keys=True)
     handle.write("\n")
@@ -2593,6 +2664,11 @@ else
     generate_failure_bundle "Scoped API did not become healthy."
     exit 1
   fi
+fi
+
+if [[ "$DEPLOY_SCOPE" == "full" ]] && ! verify_selected_api_image; then
+  generate_failure_bundle "Selected API image identity did not survive container startup."
+  exit 1
 fi
 
 # 7. Health Check

@@ -1,0 +1,9 @@
+---
+# Explicit local-image mode only. Selected by weltgewebe-up --api-image-id.
+services:
+  api:
+    image: ${WELTGEWEBE_API_IMAGE_ID:?WELTGEWEBE_API_IMAGE_ID must be set}
+    pull_policy: never
+  search-worker:
+    image: ${WELTGEWEBE_API_IMAGE_ID:?WELTGEWEBE_API_IMAGE_ID must be set}
+    pull_policy: never

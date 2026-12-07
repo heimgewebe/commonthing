@@ -40,6 +40,7 @@ new_repo() {
     mkdir -p scripts/ops infra/compose
     cp "$SCRIPT_SOURCE" scripts/weltgewebe-up
     cp "$REPO_ROOT/scripts/ops/check_ingress_proxy_trust.py" scripts/ops/
+    cp "$REPO_ROOT/infra/compose/compose.api-image.override.yml" infra/compose/
     chmod +x scripts/weltgewebe-up
     cat > .env << 'ENV'
 DATABASE_URL=postgres://example
@@ -70,6 +71,7 @@ setup_mocks() {
   local mock_bin="$state/bin"
   mkdir -p "$mock_bin"
   printf 'api-1\n' > "$state/api.id"
+  printf 'worker-1\n' > "$state/search-worker.id"
   printf 'db-1\n' > "$state/db.id"
   printf 'nats-1\n' > "$state/nats.id"
   printf 'caddy-1\n' > "$state/caddy.id"
@@ -86,6 +88,12 @@ joined=" $* "
 state="${MOCK_STATE:?}"
 
 if [[ "${1:-}" == "ps" ]]; then
+  exit 0
+fi
+
+if [[ "${1:-}" == "image" && "${2:-}" == "inspect" ]]; then
+  [[ "${MOCK_IMAGE_MISSING:-0}" != "1" ]] || exit 1
+  echo "${args[${#args[@]}-1]}"
   exit 0
 fi
 
@@ -108,6 +116,16 @@ if [[ "${1:-}" == "inspect" ]]; then
     *'.State.Health.Status'* ) echo healthy ;;
     *'.NetworkSettings.Networks'* ) echo '[weltgewebe-api api]' ;;
     *'.Config.Env'* ) echo "WELTGEWEBE_API_STARTUP_MIGRATIONS=$(cat "$state/api.mode")" ;;
+    *'.Image}} {{.State.Running}}'* )
+      image="${WELTGEWEBE_API_IMAGE_ID:-}"
+      if [[ "${MOCK_WRONG_RUNTIME_IMAGE:-0}" == "1" ]]; then
+        image="sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      fi
+      echo "$image true"
+      ;;
+    *'.State.Running'* ) echo true ;;
+    *'.Image'* ) echo "${WELTGEWEBE_API_IMAGE_ID:-}" ;;
+    *'.Config.Cmd'* ) echo '["/usr/local/bin/search-worker-loop"]' ;;
     * ) echo '{}' ;;
   esac
   exit 0
@@ -127,6 +145,9 @@ fi
 
 if [[ "$joined" == *" config --services "* ]]; then
   printf 'api\ndb\nnats\nschaubild\ncaddy\n'
+  if [[ "$joined" == *" compose.api-image.override.yml "* || "$joined" == *" infra/compose/compose.api-image.override.yml "* ]]; then
+    printf 'search-worker\n'
+  fi
   exit 0
 fi
 if [[ "$joined" == *" config --format json "* ]]; then
@@ -137,7 +158,16 @@ if [[ "$joined" == *" config --format json "* ]]; then
       api_json='{"environment":{"AUTH_TRUSTED_PROXIES":"10.231.64.2/32"},"networks":{"default":null,"ingress":null}}'
     fi
   done
-  printf '{"services":{"api":%s,"db":{},"nats":{},"schaubild":{"image":"ghcr.io/heimgewebe/schauwerk-schaubild@sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd","pull_policy":"missing","read_only":true,"ports":[],"expose":["8765"],"command":["python","-m","schauwerk.visual.standalone_editor","serve","--bind-host","0.0.0.0","--trusted-reverse-proxy","--trusted-proxy-source-cidr","10.231.64.2/32","--public-base-path","/schaubild","--port","8765"],"networks":{"ingress":null}},"caddy":{"networks":{"ingress":{"ipv4_address":"10.231.64.2"}}}},"networks":{"default":{"name":"weltgewebe_default"},"ingress":{"name":"weltgewebe_ingress","ipam":{"config":[{"subnet":"10.231.64.0/28","gateway":"10.231.64.1","ip_range":"10.231.64.8/29"}]}}}}\n' "$api_json"
+  worker_json=""
+  if [[ "$joined" == *" infra/compose/compose.api-image.override.yml "* ]]; then
+    image="$WELTGEWEBE_API_IMAGE_ID"
+    policy=never
+    if [[ "${MOCK_WRONG_PULL_POLICY:-0}" == "1" ]]; then policy=always; fi
+    api_json="${api_json%\}}"
+    api_json+=",\"image\":\"$image\",\"pull_policy\":\"$policy\"}"
+    worker_json=",\"search-worker\":{\"image\":\"$image\",\"pull_policy\":\"$policy\"}"
+  fi
+  printf '{"services":{"api":%s%s,"db":{},"nats":{},"schaubild":{"image":"ghcr.io/heimgewebe/schauwerk-schaubild@sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd","pull_policy":"missing","read_only":true,"ports":[],"expose":["8765"],"command":["python","-m","schauwerk.visual.standalone_editor","serve","--bind-host","0.0.0.0","--trusted-reverse-proxy","--trusted-proxy-source-cidr","10.231.64.2/32","--public-base-path","/schaubild","--port","8765"],"networks":{"ingress":null}},"caddy":{"networks":{"ingress":{"ipv4_address":"10.231.64.2"}}}},"networks":{"default":{"name":"weltgewebe_default"},"ingress":{"name":"weltgewebe_ingress","ipam":{"config":[{"subnet":"10.231.64.0/28","gateway":"10.231.64.1","ip_range":"10.231.64.8/29"}]}}}}\n' "$api_json" "$worker_json"
   exit 0
 fi
 if [[ "$joined" == *" config "* ]]; then
@@ -147,6 +177,9 @@ fi
 
 if [[ "$joined" == *" ps -q "* ]]; then
   service="${args[${#args[@]}-1]}"
+  if [[ "$service" == "search-worker" && "$joined" != *" infra/compose/compose.api-image.override.yml "* ]]; then
+    exit 0
+  fi
   if [[ "${MOCK_MISSING_SERVICE:-}" == "$service" ]]; then
     exit 0
   fi
@@ -172,7 +205,14 @@ if [[ "$joined" == *" up -d "* ]]; then
     exit 92
   fi
   last="${args[${#args[@]}-1]}"
-  [[ "$last" == api ]] || { echo "bounded command target is $last" >&2; exit 93; }
+  if [[ "$joined" == *" infra/compose/compose.api-image.override.yml "* ]]; then
+    [[ "$last" == search-worker && "$joined" == *" --no-build api search-worker "* ]] || {
+      echo "exact image start did not target both services without build" >&2
+      exit 93
+    }
+  else
+    [[ "$last" == api ]] || { echo "bounded command target is $last" >&2; exit 93; }
+  fi
   if [[ "${MOCK_DRIFT_SERVICE:-}" != "" && ! -f "$state/drift.done" ]]; then
     printf '%s-2\n' "${MOCK_DRIFT_SERVICE}" >"$state/${MOCK_DRIFT_SERVICE}.id"
     : >"$state/drift.done"
@@ -264,6 +304,71 @@ assert '--remove-orphans' not in p['commands'][0]
 PY
 assert_contains "$out_plan" "Plan-only mode: no container mutation performed."
 echo "PASS: plan-only writes an exact bounded API plan without mutation"
+
+# The explicit image ID must survive native Compose configuration, plan and
+# runtime selection. The old tag mode remains the default.
+image_id="sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+repo_image="$(new_repo exact-image)"
+state_image="$WORK_ROOT/exact-image-state"
+mkdir -p "$state_image"
+run_up "$repo_image" "$state_image" --api-image-id "$image_id" --deploy-scope api --plan-only > /dev/null 2>&1
+[[ ! -s "$state_image/mutation.log" ]] || fail "exact image plan mutated compose"
+uv run --project "$REPO_ROOT/tools/py" --locked python - "$repo_image/.ops/deploy-plan-api.json" "$image_id" << 'PY'
+import json, sys
+p=json.load(open(sys.argv[1], encoding='utf-8'))
+assert p["api_image_id"] == sys.argv[2]
+assert p["command_environments"][0]["WELTGEWEBE_API_IMAGE_ID"] == sys.argv[2]
+assert p["target_services"] == ["api", "search-worker"]
+assert "infra/compose/compose.api-image.override.yml" in p["commands"][0]
+assert "--no-build" in p["commands"][0] and "--build" not in p["commands"][0]
+PY
+run_up "$repo_image" "$state_image" --api-image-id "$image_id" --deploy-scope api > /dev/null 2>&1
+[[ -s "$state_image/mutation.log" ]] || fail "exact-image start not executed"
+echo "PASS: exact-image plan and actual bounded startup bind API and worker"
+
+repo_migrate_image="$(new_repo exact-migration)"
+state_migrate_image="$WORK_ROOT/exact-migration-state"
+mkdir -p "$state_migrate_image"
+run_up "$repo_migrate_image" "$state_migrate_image" --api-image-id "$image_id" --deploy-scope migration > /dev/null 2>&1
+[[ "$(wc -l < "$state_migrate_image/compose-up.log")" == 2 ]] || fail "exact migration must start and restore once"
+[[ "$(cat "$state_migrate_image/api.mode")" == "verify-applied" ]] || fail "exact migration did not restore verify-applied"
+uv run --project "$REPO_ROOT/tools/py" --locked python - "$repo_migrate_image/.ops/deploy-plan-migration.json" "$image_id" << 'PY'
+import json, sys
+p=json.load(open(sys.argv[1], encoding='utf-8'))
+assert len(p["commands"]) == 2
+assert all(e["WELTGEWEBE_API_IMAGE_ID"] == sys.argv[2] for e in p["command_environments"])
+assert all("--no-build" in cmd and "--build" not in cmd for cmd in p["commands"])
+PY
+echo "PASS: exact-image migration and restore reuse both selected service images"
+
+for invalid in missing-id wrong-policy force-mode invalid-id direct-overlay; do
+  repo_bad="$(new_repo "image-$invalid")"
+  state_bad="$WORK_ROOT/image-$invalid-state"
+  mkdir -p "$state_bad"
+  case "$invalid" in
+    missing-id) export MOCK_IMAGE_MISSING=1 ;;
+    wrong-policy) export MOCK_WRONG_PULL_POLICY=1 ;;
+    direct-overlay) export OVERRIDE_FILE="infra/compose/compose.api-image.override.yml" ;;
+  esac
+  args=(--api-image-id "$image_id")
+  case "$invalid" in
+    force-mode) args+=(--force-build) ;;
+    invalid-id) args=(--api-image-id latest) ;;
+  esac
+  if run_up "$repo_bad" "$state_bad" "${args[@]}" --deploy-scope api > /dev/null 2>&1; then
+    fail "exact-image preflight accepted $invalid"
+  fi
+  unset MOCK_IMAGE_MISSING MOCK_WRONG_PULL_POLICY OVERRIDE_FILE
+  [[ ! -s "$state_bad/mutation.log" ]] || fail "exact-image preflight mutated compose for $invalid"
+done
+repo_bad="$(new_repo wrong-runtime-image)"
+state_bad="$WORK_ROOT/wrong-runtime-image-state"
+mkdir -p "$state_bad"
+if MOCK_WRONG_RUNTIME_IMAGE=1 run_up "$repo_bad" "$state_bad" --api-image-id "$image_id" --deploy-scope api > /dev/null 2>&1; then
+  fail "exact-image start accepted mismatched running image"
+fi
+[[ -s "$state_bad/mutation.log" ]] || fail "wrong-runtime-image test never reached start"
+echo "PASS: exact-image mode rejects missing images, substitute pulls, conflicting build mode and runtime drift"
 
 # The force mode still builds the candidate once. The migration-mode restore
 # must reuse that selected image, not build it again.
