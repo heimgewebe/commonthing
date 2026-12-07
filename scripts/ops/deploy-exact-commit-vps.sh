@@ -26,6 +26,8 @@ readonly EXIT_SUPERSEDED_AFTER_DEPLOY=80
 COMMIT=""
 WEB_ARTIFACT=""
 WEB_SHA256=""
+API_IMAGE_ID=""
+SELECTED_BACKEND_BASE=""
 api_headers=""
 api_body_file=""
 frontend_body_file=""
@@ -48,7 +50,7 @@ usage() {
 Usage: deploy-exact-commit-vps.sh \
   --commit <40-char-sha> \
   --web-artifact <absolute-path> \
-  --web-sha256 <sha256> [--recover-pending]
+  --web-sha256 <sha256> [--recover-pending] [--api-image-id <local-sha256>]
 EOF
 }
 
@@ -60,6 +62,10 @@ fail() {
 run_release_deploy() {
   local scope="$1"
   local -a arguments=(--no-pull --force-build --no-build-web)
+  if [[ -n "$API_IMAGE_ID" ]]; then
+    [[ "$scope" == full ]] || fail "proved backend image must not run a migration deployment"
+    arguments=(--no-pull --no-build --api-image-id "$API_IMAGE_ID" --no-build-web)
+  fi
   case "$scope" in
     migration)
       arguments+=(--deploy-scope migration)
@@ -81,7 +87,7 @@ run_release_deploy() {
 # This optimization is evidence-only: every read/parse/Git failure retains the
 # legacy migration path. Never use current.json or a release marker as live proof.
 can_skip_migration() {
-  run_ops_python "$SOURCE_CHECKOUT" "$STATE_ROOT" "$COMMIT" "$API_URL" "$FRONTEND_URL" << 'PY_SKIP_MIGRATION'
+  run_ops_python "$SOURCE_CHECKOUT" "$STATE_ROOT" "$COMMIT" "$API_URL" "$FRONTEND_URL" "${SELECTED_BACKEND_BASE:-}" << 'PY_SKIP_MIGRATION'
 import json
 import os
 import re
@@ -128,10 +134,12 @@ def public_commit(url):
 
 
 try:
-    source, state, target, api_url, frontend_url = sys.argv[1:]
+    source, state, target, api_url, frontend_url, expected_previous = sys.argv[1:]
     previous = public_commit(api_url)
     if public_commit(frontend_url) != previous:
         raise ValueError("public frontend/API drift")
+    if expected_previous and previous != expected_previous:
+        raise ValueError("public release differs from proved backend baseline")
     receipt = read_secure_json(Path(state) / "receipts" / f"{previous}.json")
     expected_keys = {
         "schema_version", "environment", "commit", "web_artifact_sha256",
@@ -504,6 +512,12 @@ while [[ $# -gt 0 ]]; do
       WEB_SHA256="$2"
       shift 2
       ;;
+    --api-image-id)
+      [[ $# -ge 2 && -z "$API_IMAGE_ID" && "$2" =~ ^sha256:[0-9a-f]{64}$ ]] ||
+        fail "--api-image-id requires exactly one full local image ID"
+      API_IMAGE_ID="$2"
+      shift 2
+      ;;
     --recover-pending)
       recover_pending=true
       shift
@@ -650,6 +664,69 @@ runtime_mode="$(stat --format=%a "$RUNTIME_ENV")"
 (((8#$runtime_mode & 022) == 0)) || fail "runtime environment is group- or world-writable"
 
 acquire_production_lock
+
+if [[ -n "$API_IMAGE_ID" ]]; then
+  [[ "$lock_handoff" == inherited && "$recover_pending" == false ]] ||
+    fail "selected backend image requires the reconciler's exact locked deployment"
+  SELECTED_BACKEND_BASE="$(
+    run_ops_python "$STATE_ROOT" "$COMMIT" "$WEB_SHA256" "$deploy_invocation_id" "$API_IMAGE_ID" << 'PY_SELECTED_BACKEND'
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+sys.path.insert(0, os.environ["WELTGEWEBE_OPS_SCRIPT_DIR"])
+from weltgewebe_secure_receipt_io import read_secure_json
+
+state, target, archive, invocation, image = sys.argv[1:]
+record = read_secure_json(Path(state) / "reconcile-receipts" / (target + ".json"))
+expected = {
+    "schema_version": 3, "target_commit": target, "result": "deploying",
+    "web_artifact_sha256": archive, "observed_main": target,
+    "lock_domain": "weltgewebe-production-deployment-v1",
+    "lock_owner_entrypoint": "reconciler", "deploy_invocation_id": invocation,
+}
+if any(record.get(key) != value for key, value in expected.items()):
+    raise SystemExit("selected image lacks exact current reconciler intent")
+base = record.get("rollback_baseline", {})
+proof = base.get("backend_compatibility", {})
+runtime = base.get("runtime", {})
+services = ("api", "search-worker", "db", "nats", "ollama", "schaubild", "caddy")
+if (not re.fullmatch(r"[0-9a-f]{40}", str(base.get("commit", "")))
+        or base["commit"] == target
+        or set(runtime) != set(services)
+        or set(proof) != {"target_commit", "base_image", "target_image", "scope"}
+        or proof["target_commit"] != target or proof["target_image"] != image
+        or proof["scope"] != "synthetic_circle_session_migration_compatibility"
+        or not re.fullmatch(r"sha256:[0-9a-f]{64}", str(proof["base_image"]))
+        or proof["base_image"] == image
+        or any(runtime[s].get("image") != proof["base_image"] for s in ("api", "search-worker"))):
+    raise SystemExit("backend compatibility evidence is not bound to selected image pair")
+
+def docker(*args):
+    return subprocess.check_output(["docker", *args], text=True, timeout=30).strip()
+
+if docker("image", "inspect", "--format", "{{.Id}}", image) != image:
+    raise SystemExit("selected backend image is unavailable")
+if docker("image", "inspect", "--format", '{{index .Config.Labels "org.opencontainers.image.revision"}}', image) != target:
+    raise SystemExit("selected backend image source revision differs")
+# The web build may have taken time. Revalidate the exact previously
+# healthy runtime and data container identities before production effects.
+for service in services:
+    ids = docker("ps", "--filter", "label=com.docker.compose.project=weltgewebe",
+                 "--filter", "label=com.docker.compose.service=" + service,
+                 "--format", "{{.ID}}").splitlines()
+    if len(ids) != 1 or docker("inspect", "--format", "{{.Id}} {{.Image}}", ids[0]) != (
+            runtime[service]["container"] + " " + runtime[service]["image"]):
+        raise SystemExit("live rollback baseline changed before selected deployment")
+    if docker("image", "inspect", "--format", "{{.Id}}", runtime[service]["reference"]) != runtime[service]["image"]:
+        raise SystemExit("retained runtime image reference changed before selected deployment")
+print(base["commit"])
+PY_SELECTED_BACKEND
+  )" || fail "selected backend compatibility binding rejected"
+  [[ "$SELECTED_BACKEND_BASE" =~ ^[0-9a-f]{40}$ ]] ||
+    fail "selected backend baseline is invalid"
+fi
 
 actual_artifact_sha="$(sha256sum "$artifact_real" | awk '{print $1}')"
 [[ "$actual_artifact_sha" == "$WEB_SHA256" ]] ||
@@ -811,6 +888,9 @@ python3 -I "$AUTHORIZER" --commit "$COMMIT" --image-digest "$image_digest" ||
 skip_migration=false
 if can_skip_migration; then
   skip_migration=true
+fi
+if [[ -n "$API_IMAGE_ID" && "$skip_migration" != true ]]; then
+  fail "proved backend release requires verified unchanged migrations and matching baseline"
 fi
 
 started_at="$(date --utc +%Y-%m-%dT%H:%M:%SZ)"
