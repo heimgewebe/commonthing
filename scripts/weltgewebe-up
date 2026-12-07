@@ -2405,6 +2405,8 @@ if [[ "$DEPLOY_SCOPE" == "full" ]]; then
 
   if [[ "$DO_BUILD" == "1" ]]; then
     CMD_BASE+=("--build")
+  elif [[ "$BUILD_MODE" == "no" ]]; then
+    CMD_BASE+=("--no-build")
   fi
 
   if [[ "$ENABLE_CADDY" == "1" ]]; then
@@ -2451,7 +2453,7 @@ if [[ "$DEPLOY_SCOPE" == "full" ]]; then
     if [[ "$DEPLOY_TARGET" == "vps" ]]; then
       CADDY_REFRESH_CMD=(
         "docker" "compose" "${BASE_ARGS[@]}" "up" "-d"
-        "--no-deps" "--force-recreate" "caddy"
+        "--no-deps" "--force-recreate" "--no-build" "caddy"
       )
       echo "Refreshing VPS Caddy bind mounts: ${CADDY_REFRESH_CMD[*]}"
       CADDY_REFRESH_ERR_FILE=$(mktemp)
@@ -2519,12 +2521,16 @@ else
   SCOPED_INITIAL_CMD=("docker" "compose" "${BASE_ARGS[@]}" "up" "-d" "--no-deps")
   if [[ "$DO_BUILD" == "1" ]]; then
     SCOPED_INITIAL_CMD+=("--build")
+  elif [[ "$BUILD_MODE" == "no" ]]; then
+    SCOPED_INITIAL_CMD+=("--no-build")
   fi
   SCOPED_INITIAL_CMD+=("${SCOPED_TARGET_SERVICES[@]}")
 
   SCOPED_RESTORE_CMD=()
   if [[ "$DEPLOY_SCOPE" == "migration" ]]; then
-    SCOPED_RESTORE_CMD=("docker" "compose" "${BASE_ARGS[@]}" "up" "-d" "--no-deps" "--force-recreate" "${SCOPED_TARGET_SERVICES[@]}")
+    # Restore the startup mode using the image selected by the initial deploy;
+    # never silently build another image during this recovery operation.
+    SCOPED_RESTORE_CMD=("docker" "compose" "${BASE_ARGS[@]}" "up" "-d" "--no-deps" "--force-recreate" "--no-build" "${SCOPED_TARGET_SERVICES[@]}")
   fi
 
   if [[ "${SCOPED_INITIAL_CMD[*]}" == *" --remove-orphans"* ]]; then
