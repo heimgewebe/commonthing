@@ -114,6 +114,35 @@ Renderer gültig. Entzug oder Änderung des Grants invalidiert beide.
 Der Opt-in ist eine einmalige Operatorentscheidung, keine erneute Freigabe
 pro Renderer-Release; seine produktive Adoption steht aus.
 
+Nach produktiver Installation des exakten Image-Wechsel-Verfahrens kann der
+Root-Operator in derselben Freigabe zusätzlich `"routine_backend_releases": true`
+setzen. Das initiale Routinefenster ist bewusst begrenzt auf die durch den
+bestehenden Kreis-/Sitzungsnachweis abgedeckten Routen
+`circles.rs`, `personal_events.rs` sowie die Gesundheits-/Metadatenrouten,
+Backend-Tests und begleitende Markdown-Dokumentation. Änderungen an Worker,
+gemeinsamem Persistenzcode, Authentifizierung, Migrationen, Abhängigkeiten,
+externen Zustellungen oder Produktions-/CI-Autorität bleiben Ausnahmefälle.
+Die Prüfung ist kein umfassender Beweis beliebiger Seiteneffekte; bei einer
+fachlich nicht abgedeckten Änderung ist eine ausdrückliche Ausnahme erforderlich.
+
+Die bestehende Routinezulassung erlaubt zunächst nur die Vorbereitung.
+Unter der nativen Deployment-Sperre prüft der Reconciler zusätzlich den
+tatsächlich öffentlich verifizierten vorherigen Stand und dessen exaktes
+Rückrollarchiv. Der Vergleich erfolgt sowohl gegen die Root-Freigabe als auch
+gegen diesen tatsächlich aktiven Vorgänger, damit Backend-Reverts nicht als
+Frontend-Änderung fehlklassifiziert werden. Bei einem Backend-Delta muss der
+bereits installierte Kompatibilitätsprüfer das konkrete alte/neue Image-Paar
+erfolgreich geprüft haben. Ohne Nachweis oder bei abweichendem Image
+unterbleibt der Anwendungswechsel; der direkte Deploy-Helfer prüft dieselbe
+Bedingung unter der geerbten Reconciler-Sperre und akzeptiert keinen
+ungeprüften Build-Fallback. Gleichzeitige Backend- und Renderer-Änderungen
+benötigen getrennte Routineauslieferungen. Nachfolgende reine UI- oder
+Renderer-Änderungen benötigen bei nachgewiesen unverändertem Backend-Quellstand
+keine zusätzliche Backend-Prüfung. Bei fehlender gesunder Baseline ist
+unter diesem Opt-in eine ausdrückliche Recovery-/Ausnahmefreigabe erforderlich.
+Die Freigabe darf erst nach Installation des zugehörigen Verifiers gesetzt
+werden; die tatsächliche automatische Auslieferung bleibt separat nachzuweisen.
+
 Die automatisch erzeugte, root-eigene Datei
 `/etc/weltgewebe/production-routine-release.json` bindet genau einen Zielcommit
 und den exakten CI-Lauf, Attempt und Gate-Job sowie die Hashes des adoptierten

@@ -1807,7 +1807,7 @@ try:
     ).splitlines()
     compatible_inputs = has_migrations and not backend_changes and compatible_edge_compose()
     narrow_backend_change = (has_migrations and bool(backend_changes)
-        and all(path.startswith("apps/api/src/") or path in
+        and all(path.startswith(("apps/api/src/", "apps/api/tests/")) or path in
                 {"Cargo.toml", "Cargo.lock", "apps/api/Cargo.toml"}
                 for path in backend_changes))
     backend_proof = False
@@ -3051,6 +3051,23 @@ python3 -I "$AUTHORIZER" --commit "$target_commit" \
 ensure_production_build_disk_headroom "$target_commit"
 rollback_baseline="$(capture_verified_rollback_baseline)" ||
   fail "previous live release cannot establish an exact rollback baseline"
+# Root admission is permission to prepare, not to skip the real proof.
+# Check before creating the deploying intent or building any web artifact.
+run_ops_python "$AUTHORIZER" "$SOURCE_CHECKOUT" "$target_commit" "$rollback_baseline" << 'PY_ROUTINE_BACKEND_GUARD' ||
+import json
+import runpy
+import sys
+from pathlib import Path
+authorizer, checkout, target, raw = sys.argv[1:]
+v = runpy.run_path(authorizer)
+try:
+    v["verify_routine_backend_transition"](
+        Path(checkout), target, json.loads(raw) if raw else None,
+    )
+except (ValueError, OSError) as exc:
+    raise SystemExit("routine backend transition refused: " + str(exc)) from None
+PY_ROUTINE_BACKEND_GUARD
+  fail "routine backend transition lacks required compatibility evidence"
 # A verified historical deployment already has an exact archive. Reuse it
 # rather than generating different bytes for the same source revision.
 retained_archive="$(repair_observed_deployment_state /dev/null reuse-verified-archive)" ||

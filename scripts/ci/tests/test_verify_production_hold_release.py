@@ -404,6 +404,85 @@ class HoldReleaseVerificationTests(unittest.TestCase):
         with self.assertRaises(verifier.HoldReleaseError):
             self.effective(target)
 
+    def test_routine_backend_opt_in_requires_exact_proof_and_live_delta(self) -> None:
+        repo, base = self.fixture_repo()
+        path = "apps/api/src/routes/meta.rs"
+        target = self.change(repo, path, "// candidate")
+        with self.assertRaises(verifier.HoldReleaseError):
+            self.admit(repo, target)
+        self.data["routine_backend_releases"] = True
+        self.write()
+        self.admit(repo, target)
+        self.assertTrue(verifier.routine_backend_guard_active(
+            target, root=self.root, expected_uid=self.uid))
+        def verify(commit, baseline):
+            return verifier.verify_routine_backend_transition(
+                repo, commit, baseline, root=self.root, expected_uid=self.uid)
+        self.assertEqual(verify(base, None), "", "exact exception remains distinct")
+        old, new = "sha256:" + "1" * 64, "sha256:" + "2" * 64
+        proof = {"target_commit": target, "base_image": old, "target_image": new,
+                 "scope": "synthetic_circle_session_migration_compatibility"}
+        baseline = {"commit": base, "archive": "web-old.tar.gz", "web_artifact_sha256": "a" * 64,
+                    "runtime": {name: {"image": old} for name in ("api", "search-worker")},
+                    "backend_compatibility": proof}
+        for invalid in (
+            None, {}, {**baseline, "commit": target},
+            {**baseline, "backend_compatibility": None},
+            {**baseline, "backend_compatibility": {**proof, "target_commit": base}},
+            {**baseline, "backend_compatibility": {**proof, "scope": "unproved"}},
+            {**baseline, "backend_compatibility": {**proof, "target_image": old}},
+            {**baseline, "runtime": {"api": {"image": old}, "search-worker": {"image": new}}},
+        ):
+            with self.subTest(baseline=invalid):
+                with self.assertRaises(verifier.HoldReleaseError):
+                    verify(target, invalid)
+        self.assertEqual(verify(target, baseline), new)
+        # Later UI-only updates do not repeat backend proof merely because
+        # the root grant's cumulative diff still contains a backend change.
+        ui = self.change(repo, "apps/web/src/test.ts")
+        self.admit(repo, ui)
+        prior = {"commit": target, "archive": "web-prior.tar.gz", "web_artifact_sha256": "b" * 64}
+        self.assertEqual(verify(ui, prior), "")
+        with self.assertRaises(verifier.HoldReleaseError):
+            verify(ui, None)
+        # A revert to the anchor's backend content still changes the live
+        # backend; checking only the cumulative root grant diff misses it.
+        (repo / path).unlink()
+        reverted = self.commit(repo)
+        self.admit(repo, reverted)
+        with self.assertRaisesRegex(verifier.HoldReleaseError, "compatibility proof"):
+            verify(reverted, {**prior, "commit": ui})
+        rollback_proof = {**proof, "target_commit": reverted, "base_image": new,
+                          "target_image": old}
+        self.assertEqual(verify(reverted, {**prior, "commit": ui,
+            "backend_compatibility": rollback_proof,
+            "runtime": {name: {"image": new} for name in ("api", "search-worker")}}), old)
+
+    def test_backend_routine_excludes_unproved_worker_auth_and_persistence(self) -> None:
+        repo, base = self.fixture_repo()
+        self.data["routine_backend_releases"] = True
+        self.write()
+        for path in ("apps/api/src/search/worker.rs", "apps/api/src/domain_db.rs",
+                     "apps/api/src/auth/session.rs", "apps/api/src/outbox.rs",
+                     "apps/api/migrations/001.sql", "Cargo.lock", "apps/api/Dockerfile",
+                     "scripts/ops/anything.sh", "apps/api/src/routes/auth.rs"):
+            with self.subTest(path=path):
+                subprocess.run(["git", "-C", str(repo), "reset", "--hard", base],
+                               check=True, capture_output=True)
+                target = self.change(repo, path)
+                with self.assertRaises(verifier.HoldReleaseError):
+                    self.admit(repo, target)
+        for value in ("true", 1, None):
+            self.data["routine_backend_releases"] = value
+            self.write()
+            with self.assertRaises(verifier.HoldReleaseError):
+                verifier.read_authorization(self.root, expected_uid=self.uid)
+        self.data["routine_backend_releases"] = True
+        self.data["routine_web_releases"] = False
+        self.write()
+        with self.assertRaises(verifier.HoldReleaseError):
+            verifier.read_authorization(self.root, expected_uid=self.uid)
+
     def test_renderer_routine_requires_explicit_grant_and_exact_producer_evidence(self) -> None:
         repo, base = self.fixture_repo()
         lock = repo / verifier.LOCK_SOURCE_PATH
