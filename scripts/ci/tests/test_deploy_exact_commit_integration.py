@@ -1414,13 +1414,7 @@ class DeployExactCommitIntegrationTests(unittest.TestCase):
     def test_routine_renderer_successor_uses_existing_reconciler_without_rewriting_hold(self) -> None:
         self.exercise_routine_successor(renderer_change=True)
 
-    def exercise_routine_successor(self, *, renderer_change: bool) -> None:
-        baseline = self.commit
-        root_grant = {**self.hold_data, "routine_web_releases": True}
-        if renderer_change:
-            root_grant["routine_schaubild_releases"] = True
-        self.install_root_json(self.hold_file, root_grant)
-        self.install_root_text(self.state / "production-deployment.lock", "")
+    def install_routine_admission_fixture(self) -> None:
         checker = run(self.privileged(["cat", str(self.test_hold_checker)])).stdout
         insertion = 'if __name__ == "__main__":'
         self.assertEqual(checker.count(insertion), 1)
@@ -1440,6 +1434,15 @@ class DeployExactCommitIntegrationTests(unittest.TestCase):
         ) + insertion)
         self.install_root_text(self.test_hold_checker, checker)
         run(self.privileged(["chmod", "0755", str(self.test_hold_checker)]))
+
+    def exercise_routine_successor(self, *, renderer_change: bool) -> None:
+        baseline = self.commit
+        root_grant = {**self.hold_data, "routine_web_releases": True}
+        if renderer_change:
+            root_grant["routine_schaubild_releases"] = True
+        self.install_root_json(self.hold_file, root_grant)
+        self.install_root_text(self.state / "production-deployment.lock", "")
+        self.install_routine_admission_fixture()
         web = self.seed / "apps/web/src"
         web.mkdir(parents=True)
         (web / "routine.ts").write_text("export const routine = true;\n")
@@ -1488,6 +1491,7 @@ class DeployExactCommitIntegrationTests(unittest.TestCase):
         # healthy deployment needs no API call or new admission, but a retry
         # with live identity drift must verify current evidence again.
         checker = run(self.privileged(["cat", str(self.test_hold_checker)])).stdout
+        insertion = 'if __name__ == "__main__":'
         checker = checker.replace(insertion, (
             "def verify_standing_recovery(*args, **kwargs):\n"
             "    raise HoldReleaseError('fixture stale recovery')\n\n"
@@ -2112,6 +2116,21 @@ class DeployExactCommitIntegrationTests(unittest.TestCase):
         self.exercise_runtime_rollback(data_drift=False, backend_change=True, proved_backend=True,
                                        retained_reference_drift=True)
 
+    def test_routine_backend_uses_exact_proved_image(self) -> None:
+        self.exercise_runtime_rollback(data_drift=False, backend_change=True, proved_backend=True,
+                                       successful_backend=True, routine_backend=True)
+
+    def test_routine_backend_refuses_missing_baseline_protocol(self) -> None:
+        self.exercise_runtime_rollback(data_drift=False, backend_change=True, routine_backend=True)
+
+    def test_routine_backend_refuses_failed_proof(self) -> None:
+        self.exercise_runtime_rollback(data_drift=False, backend_change=True, proved_backend=True,
+                                       proof_failure=True, routine_backend=True)
+
+    def test_routine_backend_refuses_omitted_proved_image(self) -> None:
+        self.exercise_runtime_rollback(data_drift=False, backend_change=True, proved_backend=True,
+                                       routine_backend=True, omit_image=True)
+
     def exercise_runtime_rollback(self, *, data_drift: bool, interruption: str = "",
                                   backend_change: bool = False, compose_change: bool = False,
                                   edge_change: bool = False, unsafe_edge_change: bool = False,
@@ -2120,7 +2139,8 @@ class DeployExactCommitIntegrationTests(unittest.TestCase):
                                   exact_api_image: bool = False,
                                   proved_backend: bool = False, proof_failure: bool = False,
                                   successful_backend: bool = False, selected_drift: bool = False,
-                                  retained_reference_drift: bool = False, renderer_drift: bool = False) -> None:
+                                  retained_reference_drift: bool = False, renderer_drift: bool = False,
+                                  routine_backend: bool = False, omit_image: bool = False) -> None:
         import hashlib
         import sys
 
@@ -2138,6 +2158,10 @@ class DeployExactCommitIntegrationTests(unittest.TestCase):
             path = self.seed / rel
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(content)
+        if routine_backend:
+            source = self.seed / "apps/api/src/main.rs"
+            source.parent.mkdir(parents=True, exist_ok=True)
+            source.write_text("fn main() {}\n")
         if proved_backend:
             # Exercise the orchestration boundary with a deterministic proof
             # fixture; the separate OCI compatibility test uses real Docker.
@@ -2163,7 +2187,11 @@ class DeployExactCommitIntegrationTests(unittest.TestCase):
         run(["git", "push", "origin", "main"], cwd=self.seed)
         self.commit = run(["git", "rev-parse", "HEAD"], cwd=self.seed).stdout.strip()
         baseline = self.commit
-        self.install_root_json(self.hold_file, {**self.hold_data, "commit": baseline})
+        root_grant = {**self.hold_data, "commit": baseline}
+        if routine_backend:
+            root_grant.update(routine_web_releases=True, routine_backend_releases=True)
+            self.install_routine_admission_fixture()
+        self.install_root_json(self.hold_file, root_grant)
         self.make_artifact()
         initial = self.reconcile_stale_public_commit()
         self.assertEqual(initial.returncode, 0, initial.stdout + initial.stderr)
@@ -2216,6 +2244,7 @@ class DeployExactCommitIntegrationTests(unittest.TestCase):
             "exact_api_image": exact_api_image, "native_version": native_version,
             "backend_builds": [], "edge_builds": [], "selected_drift": selected_drift,
             "retained_reference_drift": retained_reference_drift, "renderer_drift": renderer_drift,
+            "omit_image": omit_image,
             "expected_bind": ["192.0.2.1", "[2001:db8::1]"] if explicit_bind else None,
         }))
         docker = self.bin / "docker"
@@ -2375,6 +2404,9 @@ class DeployExactCommitIntegrationTests(unittest.TestCase):
                 assert arguments[arguments.index("--api-image-id")+1] == state["backend_builds"][0]
                 if state["selected_drift"]:
                     arguments[arguments.index("--api-image-id")+1] = "sha256:" + "e" * 64
+                if state["omit_image"]:
+                    offset = arguments.index("--api-image-id")
+                    del arguments[offset:offset+2]
                 if state["retained_reference_drift"]:
                     state["refs"]["weltgewebe-caddy"] = "sha256:" + "f" * 64
                     path.write_text(json.dumps(state))
@@ -2382,7 +2414,7 @@ class DeployExactCommitIntegrationTests(unittest.TestCase):
                 env={**os.environ, "FAIL_FULL_DEPLOY": "1"},
                 pass_fds=(int(os.environ["WELTGEWEBE_PRODUCTION_LOCK_FD"]),))
             assert child.returncode != 0
-            if state["selected_drift"] or state["retained_reference_drift"]:
+            if state["selected_drift"] or state["retained_reference_drift"] or state["omit_image"]:
                 sys.exit(child.returncode)
             commit = sys.argv[sys.argv.index("--commit") + 1]
             receipt = json.loads((Path(os.environ["WELTGEWEBE_DEPLOY_STATE_ROOT"])
@@ -2413,9 +2445,9 @@ class DeployExactCommitIntegrationTests(unittest.TestCase):
         web.mkdir(parents=True)
         (web / "next.ts").write_text("export const next = true;\n")
         if backend_change:
-            source = self.seed / "apps/api/src/main.rs"
+            source = self.seed / ("apps/api/src/routes/meta.rs" if routine_backend else "apps/api/src/main.rs")
             source.parent.mkdir(parents=True, exist_ok=True)
-            source.write_text("fn main() {}\n")
+            source.write_text("// ordinary backend fixture\n" if routine_backend else "fn main() {}\n")
         if compose_change or edge_change or unsafe_edge_change:
             path = self.seed / "infra/compose/compose.vps.override.yml"
             model = json.loads(path.read_text())
@@ -2432,7 +2464,8 @@ class DeployExactCommitIntegrationTests(unittest.TestCase):
         run(["git", "commit", "-m", "failing compatible successor"], cwd=self.seed)
         run(["git", "push", "origin", "main"], cwd=self.seed)
         self.commit = run(["git", "rev-parse", "HEAD"], cwd=self.seed).stdout.strip()
-        self.install_root_json(self.hold_file, {**self.hold_data, "commit": self.commit})
+        if not routine_backend:
+            self.install_root_json(self.hold_file, {**self.hold_data, "commit": self.commit})
         self.make_artifact()
         state = json.loads(simulation.read_text())
         state["target"] = self.commit
@@ -2459,6 +2492,20 @@ class DeployExactCommitIntegrationTests(unittest.TestCase):
             return
         result = self.reconcile_stale_public_commit(
             deploy_helper=None if successful_backend else wrapper, extra_env=extra)
+        if routine_backend:
+            self.assertIn("production_routine_release=admitted", result.stdout)
+            self.assertEqual(json.loads(run(self.privileged(["cat", str(self.hold_file)])).stdout),
+                             root_grant)
+            if not proved_backend:
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn("routine backend transition lacks required compatibility evidence", result.stderr)
+                self.assertEqual(run(self.privileged(["cat", str(self.root / "weltgewebe-up.log")])).stdout,
+                                 calls_before)
+                runtime = json.loads(run(self.privileged(["cat", str(simulation)])).stdout)
+                self.assertEqual(runtime["backend_builds"], [])
+                self.assertEqual(runtime["current"], before)
+                self.restore_test_ownership()
+                return
         if proved_backend:
             runtime = json.loads(run(self.privileged(["cat", str(simulation)])).stdout)
             self.assertEqual(len(runtime["backend_builds"]), 1, result.stdout + result.stderr)
@@ -2466,7 +2513,7 @@ class DeployExactCommitIntegrationTests(unittest.TestCase):
             self.assertEqual(run(self.privileged(["cat", str(self.root / "proof-called")])).stdout,
                              "one proof")
             calls = run(self.privileged(["cat", str(self.root / "weltgewebe-up.log")])).stdout
-            if proof_failure or selected_drift or retained_reference_drift:
+            if proof_failure or selected_drift or retained_reference_drift or omit_image:
                 self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertEqual(calls, calls_before)
                 self.assertEqual(runtime["edge_builds"], [])
