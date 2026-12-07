@@ -2003,7 +2003,11 @@ try:
                 "rollback configuration changed since capture")
         require(all(current[s] == expected[s] for s in data),
                 "database or message-bus container changed; refusing automatic rollback")
+        restore_apps = apps
         if backend_proof:
+            require(current["schaubild"] == expected["schaubild"],
+                    "independent renderer changed; refusing automatic backend rollback")
+            restore_apps = tuple(s for s in apps if s != "schaubild")
             proof = base["backend_compatibility"]
             require(all(current[s] is None or current[s]["image"] in
                         {proof["base_image"], proof["target_image"]}
@@ -2027,11 +2031,14 @@ try:
                 require(docker("image", "inspect", "--format", "{{.Id}}", reference)
                         == item["image"], "rollback image reference changed")
             run([*compose, "up", "-d", "--no-deps", "--no-build", "--pull", "never",
-                 "--force-recreate", "--wait", "--wait-timeout", "120", *apps],
+                 "--force-recreate", "--wait", "--wait-timeout", "120", *restore_apps],
                 env=env, cwd=release, timeout=180)
         restored = snapshot()
         require(all(restored[s] == expected[s] for s in data),
                 "data service identity changed during rollback")
+        if backend_proof:
+            require(restored["schaubild"] == expected["schaubild"],
+                    "independent renderer identity changed during backend rollback")
         require(projected_hashes(expected["api"]["container"])
                 == {s: expected[s]["config_hash"] for s in services},
                 "rollback configuration changed during restoration")

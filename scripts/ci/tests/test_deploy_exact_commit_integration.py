@@ -2090,6 +2090,10 @@ class DeployExactCommitIntegrationTests(unittest.TestCase):
     def test_reconciler_rolls_back_proved_backend_without_rebuild(self) -> None:
         self.exercise_runtime_rollback(data_drift=False, backend_change=True, proved_backend=True)
 
+    def test_reconciler_refuses_backend_rollback_after_renderer_change(self) -> None:
+        self.exercise_runtime_rollback(data_drift=False, backend_change=True, proved_backend=True,
+                                       renderer_drift=True)
+
     def test_reconciler_uses_proved_backend_on_success(self) -> None:
         self.exercise_runtime_rollback(data_drift=False, backend_change=True, proved_backend=True,
                                        successful_backend=True)
@@ -2114,7 +2118,7 @@ class DeployExactCommitIntegrationTests(unittest.TestCase):
                                   exact_api_image: bool = False,
                                   proved_backend: bool = False, proof_failure: bool = False,
                                   successful_backend: bool = False, selected_drift: bool = False,
-                                  retained_reference_drift: bool = False) -> None:
+                                  retained_reference_drift: bool = False, renderer_drift: bool = False) -> None:
         import hashlib
         import sys
 
@@ -2209,7 +2213,7 @@ class DeployExactCommitIntegrationTests(unittest.TestCase):
             "calls": [], "data_drift": data_drift, "interruption": interruption,
             "exact_api_image": exact_api_image, "native_version": native_version,
             "backend_builds": [], "edge_builds": [], "selected_drift": selected_drift,
-            "retained_reference_drift": retained_reference_drift,
+            "retained_reference_drift": retained_reference_drift, "renderer_drift": renderer_drift,
             "expected_bind": ["192.0.2.1", "[2001:db8::1]"] if explicit_bind else None,
         }))
         docker = self.bin / "docker"
@@ -2323,6 +2327,8 @@ class DeployExactCommitIntegrationTests(unittest.TestCase):
             if args[0] == "compose" and "up" in args:
                 actual = args[args.index("up"):]
                 apps = ["api", "ollama", "search-worker", "schaubild", "caddy"]
+                if state["backend_builds"]:
+                    apps.remove("schaubild")
                 assert actual == ["up", "-d", "--no-deps", "--no-build", "--pull", "never",
                     "--force-recreate", "--wait", "--wait-timeout", "120", *apps], actual
                 assert Path.cwd().name == state["base"]
@@ -2395,6 +2401,8 @@ class DeployExactCommitIntegrationTests(unittest.TestCase):
             state["refs"]["weltgewebe-caddy"] = changed_image
             if state["data_drift"]:
                 state["current"]["db"]["container"] = hashlib.sha256(b"new database").hexdigest()
+            if state["renderer_drift"]:
+                state["current"]["schaubild"]["container"] = hashlib.sha256(b"new renderer").hexdigest()
             path.write_text(json.dumps(state))
             sys.exit(rc)
         """))
@@ -2532,9 +2540,10 @@ class DeployExactCommitIntegrationTests(unittest.TestCase):
             self.assert_path_absent_as_root(self.state / "reconcile-receipts" / f"{self.commit}.json")
             self.restore_test_ownership()
             return
-        if data_drift:
+        if data_drift or renderer_drift:
             self.assertEqual(record["result"], "deployment_failed", result.stdout + result.stderr)
-            self.assertIn("database or message-bus container changed", result.stderr)
+            self.assertIn("database or message-bus container changed" if data_drift
+                          else "independent renderer changed", result.stderr)
             self.assertEqual(runtime["calls"], [])
         else:
             self.assertEqual(record["result"], "rolled_back", result.stdout + result.stderr)
@@ -2546,7 +2555,10 @@ class DeployExactCommitIntegrationTests(unittest.TestCase):
                 str(self.state / "current-release")])).stdout.strip()).name, baseline)
             for service in apps:
                 self.assertEqual(runtime["current"][service]["image"], before[service]["image"])
-                self.assertNotEqual(runtime["current"][service]["container"], before[service]["container"])
+                if proved_backend and service == "schaubild":
+                    self.assertEqual(runtime["current"][service], before[service])
+                else:
+                    self.assertNotEqual(runtime["current"][service]["container"], before[service]["container"])
             retry = self.reconcile_stale_public_commit(
                 deploy_helper=self.bin / "forbidden-deploy", extra_env=extra)
             self.assertNotEqual(retry.returncode, 0)
