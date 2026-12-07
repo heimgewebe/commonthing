@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # shellcheck disable=SC2155
 # ------------------------------------------------------------------
 # Mock test for scripts/weltgewebe-up deployment logic.
@@ -41,7 +41,7 @@ mkdir -p mock_bin
 
 # Mock Docker
 cat << 'EOF' > mock_bin/docker
-#!/bin/bash
+#!/usr/bin/env bash
 ARGS="$*"
 if [[ "$1" == "ps" ]]; then
   if [[ "${MOCK_ZOMBIE:-}" == "1" ]]; then
@@ -113,6 +113,12 @@ elif [[ "$1" == "inspect" ]]; then
     fi
     exit 0
 elif [[ "$1" == "compose" ]]; then
+  if [[ "${EXPECT_NO_BUILD:-0}" == "1" && " $ARGS " == *" up -d "* ]]; then
+      if [[ " $ARGS " != *" --no-build "* || " $ARGS " == *" --build "* ]]; then
+          echo "FAIL: explicit no-build did not reach Compose: $ARGS" >&2
+          exit 96
+      fi
+  fi
   if [[ "$ARGS" == *" config"* ]]; then
      # Check if we should simulate Caddy presence
      if [[ "${MOCK_HAS_CADDY:-0}" == "1" && "$ARGS" == *"--services"* ]]; then
@@ -203,7 +209,7 @@ EOF
 
 # Mock pnpm
 cat << 'EOF' > mock_bin/pnpm
-#!/bin/bash
+#!/usr/bin/env bash
 echo "Mocked pnpm execution: $*"
 if [[ "$*" == *"-C apps/web build"* ]]; then
     mkdir -p apps/web/build/_app
@@ -215,7 +221,7 @@ EOF
 
 # Mock curl
 cat << 'EOF' > mock_bin/curl
-#!/bin/bash
+#!/usr/bin/env bash
 # Fail if trying to connect to port 0
 if [[ "$*" == *":0/health/ready"* ]]; then
     exit 7
@@ -278,7 +284,7 @@ EOF
 
 # Mock Git
 cat << 'EOF' > mock_bin/git
-#!/bin/bash
+#!/usr/bin/env bash
 ARGS="$*"
 if [[ "$1" == "rev-parse" ]]; then
     if [[ "$ARGS" == *"--show-toplevel"* ]]; then
@@ -309,7 +315,7 @@ EOF
 # Retry loops (health: 10 x 5 s) wait on mocks that never change state; keep
 # the harness inside the CI job budget by not actually sleeping.
 cat << 'EOF' > mock_bin/sleep
-#!/bin/bash
+#!/usr/bin/env bash
 exit 0
 EOF
 
@@ -422,7 +428,13 @@ export VERIFY_BAKE=1
 # Use probe override to simulate missing directory
 export WELTGEWEBE_APPS_PROBE="./missing_apps_mock"
 
-OUTPUT=$(./scripts/weltgewebe-up --no-pull --no-build 2>&1)
+OUTPUT=$(EXPECT_NO_BUILD=1 ./scripts/weltgewebe-up --no-pull --no-build 2>&1)
+if [[ "$OUTPUT" != *"up -d --remove-orphans --no-build"* || "$OUTPUT" != *"up -d --no-deps --force-recreate --no-build caddy"* ]]; then
+  echo "FAIL: full deploy did not explicitly forbid builds in both starts"
+  echo "$OUTPUT"
+  exit 1
+fi
+echo "PASS: explicit no-build is forwarded to full deploy and Caddy refresh"
 if echo "$OUTPUT" | grep -q "VERIFY_BAKE: COMPOSE_BAKE=0"; then
   echo "PASS: COMPOSE_BAKE=0 set when apps probe fails."
 else
@@ -803,13 +815,13 @@ export PUBLIC_BASEMAP_MODE="remote-style"
 # 20. DNS Guard Success
 echo ">>> Test 20: DNS Guard Success"
 cat << 'EOF_GETENT' > mock_bin/getent
-#!/bin/bash
+#!/usr/bin/env bash
 exit 0
 EOF_GETENT
 chmod +x mock_bin/getent
 
 cat << 'EOF_CURL' > mock_bin/curl
-#!/bin/bash
+#!/usr/bin/env bash
 if [[ "$*" == *"--cacert"* || "$*" == *"-I"* ]]; then
     exit 0
 fi
@@ -819,7 +831,7 @@ EOF_CURL
 chmod +x mock_bin/curl
 
 cat << 'EOF_WGET' > mock_bin/wget
-#!/bin/bash
+#!/usr/bin/env bash
 exit 0
 EOF_WGET
 chmod +x mock_bin/wget
@@ -840,7 +852,7 @@ unset MOCK_HEALTH_EXISTS
 # 21. DNS Guard Failure
 echo ">>> Test 21: DNS Guard Failure"
 cat << 'EOF_GETENT_FAIL' > mock_bin/getent
-#!/bin/bash
+#!/usr/bin/env bash
 exit 1
 EOF_GETENT_FAIL
 chmod +x mock_bin/getent
@@ -865,7 +877,7 @@ fi
 unset MOCK_HEALTH_EXISTS
 
 cat << 'EOF_GETENT' > mock_bin/getent
-#!/bin/bash
+#!/usr/bin/env bash
 exit 0
 EOF_GETENT
 chmod +x mock_bin/getent
@@ -874,20 +886,20 @@ chmod +x mock_bin/getent
 echo ">>> Test 22: Cache Guards Logic"
 
 cat << 'EOF_GETENT' > mock_bin/getent
-#!/bin/bash
+#!/usr/bin/env bash
 exit 0
 EOF_GETENT
 chmod +x mock_bin/getent
 
 cat << 'EOF_WGET' > mock_bin/wget
-#!/bin/bash
+#!/usr/bin/env bash
 exit 0
 EOF_WGET
 chmod +x mock_bin/wget
 
 # Sub-test 22a: Missing HTML Cache Header
 cat << 'EOF_CURL_NO_HTML_CACHE' > mock_bin/curl
-#!/bin/bash
+#!/usr/bin/env bash
 # Mock health endpoints (Guard 3 & 4)
 if [[ "$*" == *"/health/ready"* ]]; then
     echo "OK"
@@ -952,7 +964,7 @@ fi
 
 # Sub-test 22b: Missing Asset Cache Header
 cat << 'EOF_CURL_NO_ASSET_CACHE' > mock_bin/curl
-#!/bin/bash
+#!/usr/bin/env bash
 # Mock health endpoints (Guard 3 & 4)
 if [[ "$*" == *"/health/ready"* ]]; then
     echo "OK"
@@ -1025,7 +1037,7 @@ fi
 
 # Sub-test 22c: Valid Cache Headers (Positive Path)
 cat << 'EOF_CURL_POSITIVE_CACHE' > mock_bin/curl
-#!/bin/bash
+#!/usr/bin/env bash
 # Mock health endpoints (Guard 3 & 4)
 if [[ "$*" == *"/health/ready"* ]]; then
     echo "OK"
@@ -1131,7 +1143,7 @@ fi
 
 # Sub-test 22d: Missing no-store header for version.json
 cat << 'EOF_CURL_NO_VERSION_CACHE' > mock_bin/curl
-#!/bin/bash
+#!/usr/bin/env bash
 # Mock health endpoints (Guard 3 & 4)
 if [[ "$*" == *"/health/ready"* ]]; then
     echo "OK"
@@ -1234,7 +1246,7 @@ fi
 
 # Sub-test 22e: Missing canonical version for version.json
 cat << 'EOF_CURL_NO_VERSION_FIELD' > mock_bin/curl
-#!/bin/bash
+#!/usr/bin/env bash
 # Mock health endpoints (Guard 3 & 4)
 if [[ "$*" == *"/health/ready"* ]]; then
     echo "OK"
@@ -1345,7 +1357,7 @@ rm -f mock_edge_ca.crt
 # 23. Container Health Guard Failure
 echo ">>> Test 23: Container Health Guard Failure"
 cat << 'EOF_WGET_FAIL' > mock_bin/wget
-#!/bin/bash
+#!/usr/bin/env bash
 exit 1
 EOF_WGET_FAIL
 chmod +x mock_bin/wget

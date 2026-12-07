@@ -219,7 +219,7 @@ run_up() {
   mock_bin="$(setup_mocks "$state")"
   (
     cd "$repo"
-    PATH="$mock_bin:/usr/bin:/bin" \
+    PATH="$mock_bin:$PATH" \
       MOCK_STATE="$state" \
       REPO_DIR="$repo" \
       ENV_FILE="$repo/.env" \
@@ -257,10 +257,29 @@ assert p['no_deps'] is True
 assert p['remove_orphans'] is False
 assert p['commands'][0][-1]=='api'
 assert '--no-deps' in p['commands'][0]
+assert '--no-build' in p['commands'][0]
+assert '--build' not in p['commands'][0]
+assert p['build_api_image'] is False
 assert '--remove-orphans' not in p['commands'][0]
 PY
 assert_contains "$out_plan" "Plan-only mode: no container mutation performed."
 echo "PASS: plan-only writes an exact bounded API plan without mutation"
+
+# The force mode still builds the candidate once. The migration-mode restore
+# must reuse that selected image, not build it again.
+repo_force="$(new_repo force-plan)"
+state_force="$WORK_ROOT/force-plan-state"
+mkdir -p "$state_force"
+run_up "$repo_force" "$state_force" --force-build --deploy-scope migration --plan-only > /dev/null 2>&1
+[[ ! -s "$state_force/mutation.log" ]] || fail "force plan-only mutated compose"
+uv run --project "$REPO_ROOT/tools/py" --locked python - "$repo_force/.ops/deploy-plan-migration.json" << 'PY'
+import json, sys
+p=json.load(open(sys.argv[1], encoding='utf-8'))
+assert p['build_api_image'] is True
+assert '--build' in p['commands'][0] and '--no-build' not in p['commands'][0]
+assert '--no-build' in p['commands'][1] and '--build' not in p['commands'][1]
+PY
+echo "PASS: force-build remains explicit and migration restore forbids rebuilding"
 
 # API scope must target only API and preserve all protected service identities.
 repo_api="$(new_repo api)"
@@ -269,7 +288,7 @@ mkdir -p "$state_api"
 out_api="$(run_up "$repo_api" "$state_api" --deploy-scope api 2>&1)"
 [[ "$(wc -l < "$state_api/compose-up.log")" -eq 1 ]] || fail "API scope should execute one compose up"
 api_call="$(cat "$state_api/compose-up.log")"
-assert_contains "$api_call" "up -d --no-deps api"
+assert_contains "$api_call" "up -d --no-deps --no-build api"
 assert_not_contains "$api_call" "--remove-orphans"
 assert_not_contains "$api_call" " db"
 assert_not_contains "$api_call" " nats"
@@ -287,8 +306,8 @@ out_migration="$(run_up "$repo_migration" "$state_migration" --deploy-scope migr
 [[ "$(wc -l < "$state_migration/compose-up.log")" -eq 2 ]] || fail "migration scope should execute exactly two compose up calls"
 first_call="$(sed -n '1p' "$state_migration/compose-up.log")"
 second_call="$(sed -n '2p' "$state_migration/compose-up.log")"
-assert_contains "$first_call" "up -d --no-deps api"
-assert_contains "$second_call" "up -d --no-deps --force-recreate api"
+assert_contains "$first_call" "up -d --no-deps --no-build api"
+assert_contains "$second_call" "up -d --no-deps --force-recreate --no-build api"
 assert_not_contains "$first_call" " schaubild"
 assert_not_contains "$second_call" " schaubild"
 [[ "$(cat "$state_migration/api.mode")" == "verify-applied" ]] || fail "migration scope did not restore verify-applied"
@@ -299,6 +318,7 @@ assert p['scope']=='migration'
 assert p['startup_migration_mode']=='run'
 assert p['automatic_restore_mode']=='verify-applied'
 assert len(p['commands'])==2
+assert all('--no-build' in cmd and '--build' not in cmd for cmd in p['commands'])
 assert p['command_environments']==[
     {'WELTGEWEBE_API_STARTUP_MIGRATIONS':'run'},
     {'WELTGEWEBE_API_STARTUP_MIGRATIONS':'verify-applied'},
@@ -313,7 +333,7 @@ repo_migration_no_caddy="$(new_repo migration-no-caddy)"
 state_migration_no_caddy="$WORK_ROOT/migration-no-caddy-state"
 mkdir -p "$state_migration_no_caddy"
 mock_bin_migration_no_caddy="$(setup_mocks "$state_migration_no_caddy")"
-out_migration_no_caddy="$( (cd "$repo_migration_no_caddy" && PATH="$mock_bin_migration_no_caddy:/usr/bin:/bin" MOCK_STATE="$state_migration_no_caddy" WELTGEWEBE_DEPLOY_LOCK_FILE="$state_migration_no_caddy/deploy.lock" MOCK_MISSING_SERVICE=caddy REPO_DIR="$repo_migration_no_caddy" ENV_FILE="$repo_migration_no_caddy/.env" DEPLOY_TARGET=vps WELTGEWEBE_STATE_DIR="$repo_migration_no_caddy/.ops" WELTGEWEBE_SCOPED_API_HEALTH_TIMEOUT_SECONDS=2 bash scripts/weltgewebe-up --no-pull --no-build --deploy-scope migration) 2>&1)"
+out_migration_no_caddy="$( (cd "$repo_migration_no_caddy" && PATH="$mock_bin_migration_no_caddy:$PATH" MOCK_STATE="$state_migration_no_caddy" WELTGEWEBE_DEPLOY_LOCK_FILE="$state_migration_no_caddy/deploy.lock" MOCK_MISSING_SERVICE=caddy REPO_DIR="$repo_migration_no_caddy" ENV_FILE="$repo_migration_no_caddy/.env" DEPLOY_TARGET=vps WELTGEWEBE_STATE_DIR="$repo_migration_no_caddy/.ops" WELTGEWEBE_SCOPED_API_HEALTH_TIMEOUT_SECONDS=2 bash scripts/weltgewebe-up --no-pull --no-build --deploy-scope migration) 2>&1)"
 [[ "$(wc -l < "$state_migration_no_caddy/compose-up.log")" -eq 2 ]] || fail "migration recovery without caddy should execute two API-only compose calls"
 assert_contains "$out_migration_no_caddy" "Running automatic migration-mode restore"
 assert_not_contains "$out_migration_no_caddy" "requires the protected caddy service"
@@ -325,7 +345,7 @@ state_api_no_caddy="$WORK_ROOT/api-no-caddy-state"
 mkdir -p "$state_api_no_caddy"
 mock_bin_api_no_caddy="$(setup_mocks "$state_api_no_caddy")"
 set +e
-out_api_no_caddy="$( (cd "$repo_api_no_caddy" && PATH="$mock_bin_api_no_caddy:/usr/bin:/bin" MOCK_STATE="$state_api_no_caddy" WELTGEWEBE_DEPLOY_LOCK_FILE="$state_api_no_caddy/deploy.lock" MOCK_MISSING_SERVICE=caddy REPO_DIR="$repo_api_no_caddy" ENV_FILE="$repo_api_no_caddy/.env" DEPLOY_TARGET=vps WELTGEWEBE_STATE_DIR="$repo_api_no_caddy/.ops" bash scripts/weltgewebe-up --no-pull --no-build --deploy-scope api) 2>&1)"
+out_api_no_caddy="$( (cd "$repo_api_no_caddy" && PATH="$mock_bin_api_no_caddy:$PATH" MOCK_STATE="$state_api_no_caddy" WELTGEWEBE_DEPLOY_LOCK_FILE="$state_api_no_caddy/deploy.lock" MOCK_MISSING_SERVICE=caddy REPO_DIR="$repo_api_no_caddy" ENV_FILE="$repo_api_no_caddy/.env" DEPLOY_TARGET=vps WELTGEWEBE_STATE_DIR="$repo_api_no_caddy/.ops" bash scripts/weltgewebe-up --no-pull --no-build --deploy-scope api) 2>&1)"
 rc_api_no_caddy=$?
 set -e
 [[ "$rc_api_no_caddy" -ne 0 ]] || fail "API scope without Caddy should fail"
@@ -340,7 +360,7 @@ state_api_old_caddy="$WORK_ROOT/api-old-caddy-state"
 mkdir -p "$state_api_old_caddy"
 mock_bin_api_old_caddy="$(setup_mocks "$state_api_old_caddy")"
 set +e
-out_api_old_caddy="$( (cd "$repo_api_old_caddy" && PATH="$mock_bin_api_old_caddy:/usr/bin:/bin" MOCK_STATE="$state_api_old_caddy" WELTGEWEBE_DEPLOY_LOCK_FILE="$state_api_old_caddy/deploy.lock" MOCK_CADDY_OFF_INGRESS=1 REPO_DIR="$repo_api_old_caddy" ENV_FILE="$repo_api_old_caddy/.env" DEPLOY_TARGET=vps WELTGEWEBE_STATE_DIR="$repo_api_old_caddy/.ops" bash scripts/weltgewebe-up --no-pull --no-build --deploy-scope api) 2>&1)"
+out_api_old_caddy="$( (cd "$repo_api_old_caddy" && PATH="$mock_bin_api_old_caddy:$PATH" MOCK_STATE="$state_api_old_caddy" WELTGEWEBE_DEPLOY_LOCK_FILE="$state_api_old_caddy/deploy.lock" MOCK_CADDY_OFF_INGRESS=1 REPO_DIR="$repo_api_old_caddy" ENV_FILE="$repo_api_old_caddy/.env" DEPLOY_TARGET=vps WELTGEWEBE_STATE_DIR="$repo_api_old_caddy/.ops" bash scripts/weltgewebe-up --no-pull --no-build --deploy-scope api) 2>&1)"
 rc_api_old_caddy=$?
 set -e
 [[ "$rc_api_old_caddy" -ne 0 ]] || fail "API scope with a pre-ingress Caddy should fail"
@@ -354,15 +374,15 @@ state_migration_failure="$WORK_ROOT/migration-failure-state"
 mkdir -p "$state_migration_failure"
 mock_bin_migration_failure="$(setup_mocks "$state_migration_failure")"
 set +e
-out_migration_failure="$( (cd "$repo_migration_failure" && PATH="$mock_bin_migration_failure:/usr/bin:/bin" MOCK_STATE="$state_migration_failure" WELTGEWEBE_DEPLOY_LOCK_FILE="$state_migration_failure/deploy.lock" MOCK_FAIL_INITIAL_MIGRATION=1 REPO_DIR="$repo_migration_failure" ENV_FILE="$repo_migration_failure/.env" DEPLOY_TARGET=vps WELTGEWEBE_STATE_DIR="$repo_migration_failure/.ops" WELTGEWEBE_SCOPED_API_HEALTH_TIMEOUT_SECONDS=2 bash scripts/weltgewebe-up --no-pull --no-build --deploy-scope migration) 2>&1)"
+out_migration_failure="$( (cd "$repo_migration_failure" && PATH="$mock_bin_migration_failure:$PATH" MOCK_STATE="$state_migration_failure" WELTGEWEBE_DEPLOY_LOCK_FILE="$state_migration_failure/deploy.lock" MOCK_FAIL_INITIAL_MIGRATION=1 REPO_DIR="$repo_migration_failure" ENV_FILE="$repo_migration_failure/.env" DEPLOY_TARGET=vps WELTGEWEBE_STATE_DIR="$repo_migration_failure/.ops" WELTGEWEBE_SCOPED_API_HEALTH_TIMEOUT_SECONDS=2 bash scripts/weltgewebe-up --no-pull --no-build --deploy-scope migration) 2>&1)"
 rc_migration_failure=$?
 set -e
 [[ "$rc_migration_failure" -ne 0 ]] || fail "injected migration failure should fail the overall deploy"
 [[ "$(wc -l < "$state_migration_failure/compose-up.log")" -eq 2 ]] || fail "failed migration should trigger exactly one restore call"
 failed_initial_call="$(sed -n '1p' "$state_migration_failure/compose-up.log")"
 failed_restore_call="$(sed -n '2p' "$state_migration_failure/compose-up.log")"
-assert_contains "$failed_initial_call" "up -d --no-deps api"
-assert_contains "$failed_restore_call" "up -d --no-deps --force-recreate api"
+assert_contains "$failed_initial_call" "up -d --no-deps --no-build api"
+assert_contains "$failed_restore_call" "up -d --no-deps --force-recreate --no-build api"
 [[ "$(cat "$state_migration_failure/api.mode")" == "verify-applied" ]] || fail "failed migration did not restore verify-applied"
 assert_contains "$out_migration_failure" "Running automatic migration-mode restore"
 assert_contains "$out_migration_failure" "Scoped API container startup failed"
@@ -374,7 +394,7 @@ state_drift="$WORK_ROOT/drift-state"
 mkdir -p "$state_drift"
 mock_bin_drift="$(setup_mocks "$state_drift")"
 set +e
-out_drift="$( (cd "$repo_drift" && PATH="$mock_bin_drift:/usr/bin:/bin" MOCK_STATE="$state_drift" WELTGEWEBE_DEPLOY_LOCK_FILE="$state_drift/deploy.lock" MOCK_DRIFT_SERVICE=db REPO_DIR="$repo_drift" ENV_FILE="$repo_drift/.env" DEPLOY_TARGET=vps WELTGEWEBE_STATE_DIR="$repo_drift/.ops" WELTGEWEBE_SCOPED_API_HEALTH_TIMEOUT_SECONDS=2 bash scripts/weltgewebe-up --no-pull --no-build --deploy-scope api) 2>&1)"
+out_drift="$( (cd "$repo_drift" && PATH="$mock_bin_drift:$PATH" MOCK_STATE="$state_drift" WELTGEWEBE_DEPLOY_LOCK_FILE="$state_drift/deploy.lock" MOCK_DRIFT_SERVICE=db REPO_DIR="$repo_drift" ENV_FILE="$repo_drift/.env" DEPLOY_TARGET=vps WELTGEWEBE_STATE_DIR="$repo_drift/.ops" WELTGEWEBE_SCOPED_API_HEALTH_TIMEOUT_SECONDS=2 bash scripts/weltgewebe-up --no-pull --no-build --deploy-scope api) 2>&1)"
 rc_drift=$?
 set -e
 [[ "$rc_drift" -ne 0 ]] || fail "protected db drift should fail"
@@ -387,7 +407,7 @@ state_missing="$WORK_ROOT/missing-state"
 mkdir -p "$state_missing"
 mock_bin_missing="$(setup_mocks "$state_missing")"
 set +e
-out_missing="$( (cd "$repo_missing" && PATH="$mock_bin_missing:/usr/bin:/bin" MOCK_STATE="$state_missing" WELTGEWEBE_DEPLOY_LOCK_FILE="$state_missing/deploy.lock" MOCK_MISSING_SERVICE=db REPO_DIR="$repo_missing" ENV_FILE="$repo_missing/.env" DEPLOY_TARGET=vps WELTGEWEBE_STATE_DIR="$repo_missing/.ops" bash scripts/weltgewebe-up --no-pull --no-build --deploy-scope api) 2>&1)"
+out_missing="$( (cd "$repo_missing" && PATH="$mock_bin_missing:$PATH" MOCK_STATE="$state_missing" WELTGEWEBE_DEPLOY_LOCK_FILE="$state_missing/deploy.lock" MOCK_MISSING_SERVICE=db REPO_DIR="$repo_missing" ENV_FILE="$repo_missing/.env" DEPLOY_TARGET=vps WELTGEWEBE_STATE_DIR="$repo_missing/.ops" bash scripts/weltgewebe-up --no-pull --no-build --deploy-scope api) 2>&1)"
 rc_missing=$?
 set -e
 [[ "$rc_missing" -ne 0 ]] || fail "missing db should fail"
@@ -401,7 +421,7 @@ state_plan_path="$WORK_ROOT/plan-path-state"
 mkdir -p "$state_plan_path"
 mock_bin_plan_path="$(setup_mocks "$state_plan_path")"
 set +e
-out_plan_path="$( (cd "$repo_plan_path" && PATH="$mock_bin_plan_path:/usr/bin:/bin" MOCK_STATE="$state_plan_path" WELTGEWEBE_DEPLOY_LOCK_FILE="$state_plan_path/deploy.lock" REPO_DIR="$repo_plan_path" ENV_FILE="$repo_plan_path/.env" DEPLOY_TARGET=vps WELTGEWEBE_STATE_DIR="$repo_plan_path/.ops" bash scripts/weltgewebe-up --no-pull --no-build --deploy-scope api --plan-only --deploy-plan-file ../escape.json) 2>&1)"
+out_plan_path="$( (cd "$repo_plan_path" && PATH="$mock_bin_plan_path:$PATH" MOCK_STATE="$state_plan_path" WELTGEWEBE_DEPLOY_LOCK_FILE="$state_plan_path/deploy.lock" REPO_DIR="$repo_plan_path" ENV_FILE="$repo_plan_path/.env" DEPLOY_TARGET=vps WELTGEWEBE_STATE_DIR="$repo_plan_path/.ops" bash scripts/weltgewebe-up --no-pull --no-build --deploy-scope api --plan-only --deploy-plan-file ../escape.json) 2>&1)"
 rc_plan_path=$?
 set -e
 [[ "$rc_plan_path" -ne 0 ]] || fail "plan path traversal should fail"
@@ -417,7 +437,7 @@ mock_bin_lock="$(setup_mocks "$state_lock")"
 exec {held_lock_fd}> "$state_lock/deploy.lock"
 flock -n "$held_lock_fd" || fail "could not acquire test deployment lock"
 set +e
-out_lock="$( (cd "$repo_lock" && PATH="$mock_bin_lock:/usr/bin:/bin" MOCK_STATE="$state_lock" WELTGEWEBE_DEPLOY_LOCK_FILE="$state_lock/deploy.lock" REPO_DIR="$repo_lock" ENV_FILE="$repo_lock/.env" DEPLOY_TARGET=vps WELTGEWEBE_STATE_DIR="$repo_lock/.ops" bash scripts/weltgewebe-up --no-pull --no-build --deploy-scope api) 2>&1)"
+out_lock="$( (cd "$repo_lock" && PATH="$mock_bin_lock:$PATH" MOCK_STATE="$state_lock" WELTGEWEBE_DEPLOY_LOCK_FILE="$state_lock/deploy.lock" REPO_DIR="$repo_lock" ENV_FILE="$repo_lock/.env" DEPLOY_TARGET=vps WELTGEWEBE_STATE_DIR="$repo_lock/.ops" bash scripts/weltgewebe-up --no-pull --no-build --deploy-scope api) 2>&1)"
 rc_lock=$?
 set -e
 flock -u "$held_lock_fd"
@@ -440,7 +460,7 @@ services:
     networks: !reset {}
 YAML
 set +e
-out_alias="$( (cd "$repo_alias" && PATH="$mock_bin_alias:/usr/bin:/bin" MOCK_STATE="$state_alias" WELTGEWEBE_DEPLOY_LOCK_FILE="$state_alias/deploy.lock" REPO_DIR="$repo_alias" ENV_FILE="$repo_alias/.env" DEPLOY_TARGET=vps OVERRIDE_FILE="$custom_override" WELTGEWEBE_STATE_DIR="$repo_alias/.ops" bash scripts/weltgewebe-up --no-pull --no-build --deploy-scope api) 2>&1)"
+out_alias="$( (cd "$repo_alias" && PATH="$mock_bin_alias:$PATH" MOCK_STATE="$state_alias" WELTGEWEBE_DEPLOY_LOCK_FILE="$state_alias/deploy.lock" REPO_DIR="$repo_alias" ENV_FILE="$repo_alias/.env" DEPLOY_TARGET=vps OVERRIDE_FILE="$custom_override" WELTGEWEBE_STATE_DIR="$repo_alias/.ops" bash scripts/weltgewebe-up --no-pull --no-build --deploy-scope api) 2>&1)"
 rc_alias=$?
 set -e
 [[ "$rc_alias" -ne 0 ]] || fail "custom override without the legacy API alias should fail"
@@ -457,7 +477,7 @@ YAML
 state_alias_ok="$WORK_ROOT/custom-override-ok-state"
 mkdir -p "$state_alias_ok"
 mock_bin_alias_ok="$(setup_mocks "$state_alias_ok")"
-out_alias_ok="$( (cd "$repo_alias" && PATH="$mock_bin_alias_ok:/usr/bin:/bin" MOCK_STATE="$state_alias_ok" WELTGEWEBE_DEPLOY_LOCK_FILE="$state_alias_ok/deploy.lock" REPO_DIR="$repo_alias" ENV_FILE="$repo_alias/.env" DEPLOY_TARGET=vps OVERRIDE_FILE="$custom_override" WELTGEWEBE_STATE_DIR="$repo_alias/.ops" bash scripts/weltgewebe-up --no-pull --no-build --deploy-scope api --plan-only) 2>&1)" ||
+out_alias_ok="$( (cd "$repo_alias" && PATH="$mock_bin_alias_ok:$PATH" MOCK_STATE="$state_alias_ok" WELTGEWEBE_DEPLOY_LOCK_FILE="$state_alias_ok/deploy.lock" REPO_DIR="$repo_alias" ENV_FILE="$repo_alias/.env" DEPLOY_TARGET=vps OVERRIDE_FILE="$custom_override" WELTGEWEBE_STATE_DIR="$repo_alias/.ops" bash scripts/weltgewebe-up --no-pull --no-build --deploy-scope api --plan-only) 2>&1)" ||
   fail "custom override that keeps the legacy API alias should pass: $out_alias_ok"
 assert_not_contains "$out_alias_ok" "drops the legacy API alias"
 echo "PASS: rendered model keeps the legacy API alias before mutation"
@@ -468,7 +488,7 @@ state_incompatible="$WORK_ROOT/incompatible-state"
 mkdir -p "$state_incompatible"
 mock_bin_incompatible="$(setup_mocks "$state_incompatible")"
 set +e
-out_incompatible="$( (cd "$repo_incompatible" && PATH="$mock_bin_incompatible:/usr/bin:/bin" MOCK_STATE="$state_incompatible" WELTGEWEBE_DEPLOY_LOCK_FILE="$state_incompatible/deploy.lock" REPO_DIR="$repo_incompatible" ENV_FILE="$repo_incompatible/.env" DEPLOY_TARGET=vps DEPLOY_FRONTEND_MODE=internal bash scripts/weltgewebe-up --no-pull --no-build --deploy-scope api) 2>&1)"
+out_incompatible="$( (cd "$repo_incompatible" && PATH="$mock_bin_incompatible:$PATH" MOCK_STATE="$state_incompatible" WELTGEWEBE_DEPLOY_LOCK_FILE="$state_incompatible/deploy.lock" REPO_DIR="$repo_incompatible" ENV_FILE="$repo_incompatible/.env" DEPLOY_TARGET=vps DEPLOY_FRONTEND_MODE=internal bash scripts/weltgewebe-up --no-pull --no-build --deploy-scope api) 2>&1)"
 rc_incompatible=$?
 set -e
 [[ "$rc_incompatible" -ne 0 ]] || fail "internal frontend mode should be incompatible with API scope"
