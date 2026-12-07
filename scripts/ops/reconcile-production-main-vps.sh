@@ -590,7 +590,12 @@ if payload["result"] in {"deploying", "deployment_failed", "rolled_back", "faile
     if sys.argv[8]:
         base = json.loads(sys.argv[8])
         if (set(base) not in ({"commit", "web_artifact_sha256", "archive"},
-                              {"commit", "web_artifact_sha256", "archive", "runtime"})
+                              {"commit", "web_artifact_sha256", "archive", "runtime"},
+                              {"commit", "web_artifact_sha256", "archive", "runtime", "api_version"})
+                or ("api_version" in base and (
+                    not isinstance(base["api_version"], str)
+                    or not re.fullmatch(r"[0-9a-f]{4,40}", base["api_version"])
+                    or not base["commit"].startswith(base["api_version"])))
                 or not re.fullmatch(r"[0-9a-f]{40}", base["commit"])
                 or base["commit"] == payload["target_commit"]
                 or not re.fullmatch(r"[0-9a-f]{64}", base["web_artifact_sha256"])
@@ -1749,6 +1754,7 @@ try:
              for name in ("compose.prod.yml", "compose.vps.override.yml")]
     compose = ["docker", "compose", "--env-file", runtime_env, "-p", "weltgewebe",
                "-f", files[0], "-f", files[1]]
+    exact_mode = False
     def projected_hashes(api_id):
         # Hash the resolved model in memory, including the actual API
         # namespace; never write or print resolved env_file values.
@@ -1757,6 +1763,12 @@ try:
             for service in ("ollama", "search-worker")}})
         model = run([*compose, "-f", "-", "config", "--format", "json"],
                     input=overlay, env=env, cwd=release)
+        if exact_mode:
+            model_services = json.loads(model)["services"]
+            require(all(model_services[s]["image"] == api["image"]
+                        and model_services[s].get("pull_policy") == "never"
+                        for s in ("api", "search-worker")),
+                    "rollback exact API image projection differs")
         hashes = dict(line.split() for line in run(
             ["docker", "compose", "-p", "weltgewebe", "-f", "-", "config",
              "--no-interpolate", "--hash", "*"], input=model, env=env,
@@ -1784,14 +1796,40 @@ try:
     worker = version_source["search-worker"]
     tag = re.fullmatch(r"weltgewebe-api:([0-9a-f]{4,40})",
                        api["reference"]) if api is not None else None
-    if (tag is None or not commit.startswith(tag.group(1))
-            or worker is None or worker["reference"] != api["reference"]):
+    exact_mode = (api is not None and worker is not None
+                  and image_id.fullmatch(api["reference"]) is not None
+                  and api["reference"] == api["image"] == worker["reference"] == worker["image"])
+    version = None
+    if exact_mode:
+        if mode == "capture":
+            # The exact image reference no longer encodes the Git abbreviation.
+            # Read only the non-secret build marker from the live Caddy container.
+            caddy = current["caddy"]
+            if caddy is not None:
+                marker = docker("inspect", "--format",
+                    '{{range .Config.Env}}{{if eq (index (split . "=") 0) "WELTGEWEBE_BUILD"}}{{println .}}{{end}}{{end}}',
+                    caddy["container"])
+                match = re.fullmatch(r"WELTGEWEBE_BUILD=([0-9a-f]{4,40})", marker)
+                if match is not None:
+                    version = match.group(1)
+        else:
+            version = base.get("api_version")
+    elif tag is not None and worker is not None and worker["reference"] == api["reference"]:
+        version = tag.group(1)
+    if (not isinstance(version, str) or not re.fullmatch(r"[0-9a-f]{4,40}", version)
+            or not commit.startswith(version) or (not exact_mode and "api_version" in base)):
         if mode == "capture":
             print("production_rollback_baseline=web_only reason=live_api_version_drift", file=sys.stderr)
             print(json.dumps(base, sort_keys=True))
             raise SystemExit(0)
         raise ValueError("rollback API version identity differs")
-    env.update(API_VERSION=tag.group(1), WELTGEWEBE_BUILD=tag.group(1))
+    if exact_mode:
+        # Reuse the native overlay of the retained source revision. Its
+        # resolved service identities are checked alongside the config hashes.
+        overlay = trusted(release / "infra/compose/compose.api-image.override.yml")
+        compose += ["-f", str(overlay)]
+        env["WELTGEWEBE_API_IMAGE_ID"] = api["image"]
+    env.update(API_VERSION=version, WELTGEWEBE_BUILD=version)
     if mode == "capture":
         if not matches(current, current):
             # Source/archive trust was already checked. A missing application
@@ -1815,6 +1853,8 @@ try:
             raise SystemExit(0)
         docker("image", "tag", current["caddy"]["image"], "weltgewebe-caddy:rollback")
         base["runtime"] = current
+        if exact_mode:
+            base["api_version"] = version
         print(json.dumps(base, sort_keys=True))
     else:
         expected = base["runtime"]

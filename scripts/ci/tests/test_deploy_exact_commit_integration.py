@@ -2075,11 +2075,21 @@ class DeployExactCommitIntegrationTests(unittest.TestCase):
     def test_reconciler_restores_with_explicit_caddy_bind(self) -> None:
         self.exercise_runtime_rollback(data_drift=False, explicit_bind=True)
 
+    def test_reconciler_restores_exact_local_api_and_worker_image(self) -> None:
+        self.exercise_runtime_rollback(data_drift=False, exact_api_image=True)
+
+    def test_reconciler_resumes_interrupted_exact_image_rollback(self) -> None:
+        self.exercise_runtime_rollback(data_drift=False, exact_api_image=True, interruption="after")
+
+    def test_reconciler_refuses_mismatched_exact_worker_image(self) -> None:
+        self.exercise_runtime_rollback(data_drift=False, exact_api_image=True, api_tag_drift=True)
+
     def exercise_runtime_rollback(self, *, data_drift: bool, interruption: str = "",
                                   backend_change: bool = False, compose_change: bool = False,
                                   edge_change: bool = False, unsafe_edge_change: bool = False,
                                   tag_drift: bool = False, api_tag_drift: bool = False,
-                                  explicit_bind: bool = False) -> None:
+                                  explicit_bind: bool = False,
+                                  exact_api_image: bool = False) -> None:
         import hashlib
         import sys
 
@@ -2091,6 +2101,8 @@ class DeployExactCommitIntegrationTests(unittest.TestCase):
             ("infra/compose/compose.vps.override.yml",
              json.dumps({"services": {"caddy": {"volumes": []}, "api": {"environment": {}}}})),
             ("scripts/ops/resolve_vps_public_bind.py", "print('127.0.0.1')\n"),
+            ("infra/compose/compose.api-image.override.yml",
+             (ROOT / "infra/compose/compose.api-image.override.yml").read_text()),
         ):
             path = self.seed / rel
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -2124,15 +2136,20 @@ class DeployExactCommitIntegrationTests(unittest.TestCase):
             "db": "fixture/db@sha256:" + "2" * 64,
             "nats": "fixture/nats@sha256:" + "3" * 64,
         }
+        if exact_api_image:
+            references["api"] = references["search-worker"] = "sha256:" + digest("old exact API image")
         if api_tag_drift:
-            references["search-worker"] = "weltgewebe-api:" + native_version[:8]
+            references["search-worker"] = (
+                "sha256:" + digest("wrong exact worker image") if exact_api_image
+                else "weltgewebe-api:" + native_version[:8])
         def config_hash(service, namespace):
             return digest(service + ":" + baseline + ":" +
                           (namespace if service in ("ollama", "search-worker") else ""))
         before = {
             service: {
                 "container": digest("old-" + service),
-                "image": "sha256:" + digest(references[service]),
+                "image": (references[service] if references[service].startswith("sha256:")
+                          else "sha256:" + digest(references[service])),
                 "reference": references[service],
                 "config_hash": config_hash(service, api_id),
             } for service in services
@@ -2145,6 +2162,7 @@ class DeployExactCommitIntegrationTests(unittest.TestCase):
             "base": baseline, "old": before, "current": before,
             "refs": refs,
             "calls": [], "data_drift": data_drift, "interruption": interruption,
+            "exact_api_image": exact_api_image, "native_version": native_version,
             "expected_bind": ["192.0.2.1", "[2001:db8::1]"] if explicit_bind else None,
         }))
         docker = self.bin / "docker"
@@ -2176,6 +2194,10 @@ class DeployExactCommitIntegrationTests(unittest.TestCase):
                 print(" ".join(json.dumps(item[k]) for k in
                               ("container", "image", "reference", "config_hash")))
                 sys.exit(0)
+            if args[:2] == ["inspect", "--format"] and "WELTGEWEBE_BUILD" in args[2]:
+                assert args[-1] == state["current"]["caddy"]["container"]
+                print("WELTGEWEBE_BUILD=" + state["native_version"])
+                sys.exit(0)
             if args[:4] == ["image", "inspect", "--format", "{{.Id}}"]:
                 ref = args[-1]
                 known = set(state["refs"].values()) | {x["image"] for x in state["old"].values()}
@@ -2196,7 +2218,8 @@ class DeployExactCommitIntegrationTests(unittest.TestCase):
                     print(files[1].read_text())
                     sys.exit(0)
                 assert os.environ["WELTGEWEBE_API_STARTUP_MIGRATIONS"] == "verify-applied"
-                expected_version = state["old"]["api"]["reference"].split(":", 1)[1]
+                expected_version = (state["native_version"] if state["exact_api_image"]
+                                    else state["old"]["api"]["reference"].split(":", 1)[1])
                 assert os.environ["API_VERSION"] == expected_version
                 assert os.environ["WELTGEWEBE_BUILD"] == expected_version
                 if state["expected_bind"]:
@@ -2208,7 +2231,15 @@ class DeployExactCommitIntegrationTests(unittest.TestCase):
                 else:
                     ns = model["services"]["ollama"]["network_mode"].split(":", 1)[1]
                     assert model["services"]["search-worker"]["network_mode"] == "container:" + ns
-                    print(json.dumps({"namespace": ns}))
+                    rendered = {"namespace": ns}
+                    if state["exact_api_image"]:
+                        files = [Path(args[i+1]).name for i, value in enumerate(args) if value == "-f"]
+                        assert "compose.api-image.override.yml" in files
+                        assert os.environ["WELTGEWEBE_API_IMAGE_ID"] == state["old"]["api"]["image"]
+                        rendered["services"] = {
+                            s: {"image": state["old"][s]["image"], "pull_policy": "never"}
+                            for s in ("api", "search-worker")}
+                    print(json.dumps(rendered))
                 sys.exit(0)
             if args[0] == "compose" and "up" in args:
                 actual = args[args.index("up"):]
@@ -2216,8 +2247,13 @@ class DeployExactCommitIntegrationTests(unittest.TestCase):
                 assert actual == ["up", "-d", "--no-deps", "--no-build", "--pull", "never",
                     "--force-recreate", "--wait", "--wait-timeout", "120", *apps], actual
                 assert Path.cwd().name == state["base"]
+                if state["exact_api_image"]:
+                    files = [Path(args[i+1]).name for i, value in enumerate(args) if value == "-f"]
+                    assert "compose.api-image.override.yml" in files
+                    assert os.environ["WELTGEWEBE_API_IMAGE_ID"] == state["old"]["api"]["image"]
                 assert os.environ["WELTGEWEBE_API_STARTUP_MIGRATIONS"] == "verify-applied"
-                expected_version = state["old"]["api"]["reference"].split(":", 1)[1]
+                expected_version = (state["native_version"] if state["exact_api_image"]
+                                    else state["old"]["api"]["reference"].split(":", 1)[1])
                 assert os.environ["API_VERSION"] == expected_version
                 assert os.environ["WELTGEWEBE_BUILD"] == expected_version
                 if state["expected_bind"]:
@@ -2331,6 +2367,10 @@ class DeployExactCommitIntegrationTests(unittest.TestCase):
             self.restore_test_ownership()
             return
         self.assertEqual(record["rollback_baseline"]["runtime"], before)
+        if exact_api_image:
+            self.assertEqual(record["rollback_baseline"]["api_version"], native_version)
+        else:
+            self.assertNotIn("api_version", record["rollback_baseline"])
         self.assertEqual(runtime["current"]["nats"], before["nats"])
         if interruption:
             self.assertEqual(record["result"], "deployment_failed", result.stdout + result.stderr)
