@@ -1504,7 +1504,7 @@ PY_ROLLBACK_LOCK
   # A degraded previous release is not a verified rollback baseline.
   # Do not make its health a prerequisite for an authorized roll-forward.
   if ! "$LIVE_VERIFIER" --expected-commit "$base" --frontend-url "$FRONTEND_URL" \
-    --api-url "$API_URL" --output "$proof" ||
+    --api-url "$API_URL" --output "$proof" >&2 ||
     ! verify_public_germany_basemap_delivery "$base" "$style_sha" "$dark_sha" \
       "$expected_germany_artifact_size" "$expected_germany_range_sha" ||
     ! verify_public_schauwerk_runtime "$image" "$source"; then

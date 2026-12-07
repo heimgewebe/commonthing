@@ -945,6 +945,8 @@ class DeployExactCommitIntegrationTests(unittest.TestCase):
                     payload["untrusted_extension"] = "value"
                 output.parent.mkdir(parents=True, exist_ok=True)
                 output.write_text(json.dumps(payload) + "\\n", encoding="utf-8")
+                if passed:
+                    print(f"production_release_identity=ok production_release_consistency=limited commit={commit}")
                 raise SystemExit(0 if passed else 1)
                 """
             ),
