@@ -719,6 +719,8 @@ for service in services:
     if len(ids) != 1 or docker("inspect", "--format", "{{.Id}} {{.Image}}", ids[0]) != (
             runtime[service]["container"] + " " + runtime[service]["image"]):
         raise SystemExit("live rollback baseline changed before selected deployment")
+    if docker("image", "inspect", "--format", "{{.Id}}", runtime[service]["reference"]) != runtime[service]["image"]:
+        raise SystemExit("retained runtime image reference changed before selected deployment")
 print(base["commit"])
 PY_SELECTED_BACKEND
   )" || fail "selected backend compatibility binding rejected"
@@ -933,12 +935,6 @@ if [[ "$skip_migration" == true ]]; then
   migration_completed_at="$(date --utc +%Y-%m-%dT%H:%M:%SZ)"
   write_deploy_receipt "deploying" "" "" "" "$last_observed_main"
   echo "production_deployment_phase=migration state=skipped reason=verified_unchanged_migrations commit=$COMMIT" >&2
-  if [[ -n "${API_IMAGE_ID:-}" ]]; then
-    # The API and worker already share the proved image. Build only the
-    # edge image that the existing full Compose deployment requires.
-    # The previous Caddy image was retained by the lock-holding reconciler.
-    docker build --tag weltgewebe-caddy:latest "$release_dir/infra/caddy" 9>&-
-  fi
 else
   echo "production_deployment_phase=migration state=starting commit=$COMMIT" >&2
   run_release_deploy migration

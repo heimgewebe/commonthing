@@ -2099,6 +2099,10 @@ class DeployExactCommitIntegrationTests(unittest.TestCase):
         self.exercise_runtime_rollback(data_drift=False, backend_change=True, proved_backend=True,
                                        selected_drift=True)
 
+    def test_reconciler_refuses_retained_reference_drift_after_backend_proof(self) -> None:
+        self.exercise_runtime_rollback(data_drift=False, backend_change=True, proved_backend=True,
+                                       retained_reference_drift=True)
+
     def exercise_runtime_rollback(self, *, data_drift: bool, interruption: str = "",
                                   backend_change: bool = False, compose_change: bool = False,
                                   edge_change: bool = False, unsafe_edge_change: bool = False,
@@ -2106,7 +2110,8 @@ class DeployExactCommitIntegrationTests(unittest.TestCase):
                                   explicit_bind: bool = False,
                                   exact_api_image: bool = False,
                                   proved_backend: bool = False, proof_failure: bool = False,
-                                  successful_backend: bool = False, selected_drift: bool = False) -> None:
+                                  successful_backend: bool = False, selected_drift: bool = False,
+                                  retained_reference_drift: bool = False) -> None:
         import hashlib
         import sys
 
@@ -2201,6 +2206,7 @@ class DeployExactCommitIntegrationTests(unittest.TestCase):
             "calls": [], "data_drift": data_drift, "interruption": interruption,
             "exact_api_image": exact_api_image, "native_version": native_version,
             "backend_builds": [], "edge_builds": [], "selected_drift": selected_drift,
+            "retained_reference_drift": retained_reference_drift,
             "expected_bind": ["192.0.2.1", "[2001:db8::1]"] if explicit_bind else None,
         }))
         docker = self.bin / "docker"
@@ -2358,11 +2364,14 @@ class DeployExactCommitIntegrationTests(unittest.TestCase):
                 assert arguments[arguments.index("--api-image-id")+1] == state["backend_builds"][0]
                 if state["selected_drift"]:
                     arguments[arguments.index("--api-image-id")+1] = "sha256:" + "e" * 64
+                if state["retained_reference_drift"]:
+                    state["refs"]["weltgewebe-caddy"] = "sha256:" + "f" * 64
+                    path.write_text(json.dumps(state))
             child = subprocess.run([os.environ["TEST_DEPLOY_SCRIPT"], *arguments],
                 env={**os.environ, "FAIL_FULL_DEPLOY": "1"},
                 pass_fds=(int(os.environ["WELTGEWEBE_PRODUCTION_LOCK_FD"]),))
             assert child.returncode != 0
-            if state["selected_drift"]:
+            if state["selected_drift"] or state["retained_reference_drift"]:
                 sys.exit(child.returncode)
             commit = sys.argv[sys.argv.index("--commit") + 1]
             receipt = json.loads((Path(os.environ["WELTGEWEBE_DEPLOY_STATE_ROOT"])
@@ -2444,16 +2453,19 @@ class DeployExactCommitIntegrationTests(unittest.TestCase):
             self.assertEqual(run(self.privileged(["cat", str(self.root / "proof-called")])).stdout,
                              "one proof")
             calls = run(self.privileged(["cat", str(self.root / "weltgewebe-up.log")])).stdout
-            if proof_failure or selected_drift:
+            if proof_failure or selected_drift or retained_reference_drift:
                 self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertEqual(calls, calls_before)
                 self.assertEqual(runtime["edge_builds"], [])
                 self.assertEqual(runtime["current"], before)
                 self.assertIn("exact backend version switch failed" if proof_failure
                               else "selected backend compatibility binding rejected", result.stderr)
+                if retained_reference_drift:
+                    self.assertIn("retained runtime image reference changed before selected deployment",
+                                  result.stderr)
                 self.restore_test_ownership()
                 return
-            self.assertEqual(runtime["edge_builds"], ["caddy"], result.stdout + result.stderr)
+            self.assertEqual(runtime["edge_builds"], [], result.stdout + result.stderr)
             self.assertTrue(calls.startswith(calls_before))
             additional = calls[len(calls_before):].splitlines()
             self.assertEqual(len(additional), 1, result.stdout + result.stderr)
