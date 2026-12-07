@@ -668,7 +668,8 @@ acquire_production_lock
 if [[ -n "$API_IMAGE_ID" ]]; then
   [[ "$lock_handoff" == inherited && "$recover_pending" == false ]] ||
     fail "selected backend image requires the reconciler's exact locked deployment"
-  SELECTED_BACKEND_BASE="$(run_ops_python "$STATE_ROOT" "$COMMIT" "$WEB_SHA256" "$deploy_invocation_id" "$API_IMAGE_ID" << 'PY_SELECTED_BACKEND'
+  SELECTED_BACKEND_BASE="$(
+    run_ops_python "$STATE_ROOT" "$COMMIT" "$WEB_SHA256" "$deploy_invocation_id" "$API_IMAGE_ID" << 'PY_SELECTED_BACKEND'
 import os
 import re
 import subprocess

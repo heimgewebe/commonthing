@@ -3182,7 +3182,8 @@ python3 -I "$AUTHORIZER" --commit "$target_commit" \
 write_state "deploying" "$target_commit" "deployment helper invocation starting"
 backend_image_args=()
 if [[ -n "$rollback_baseline" ]]; then
-  selected_image="$(run_ops_python "$rollback_baseline" << 'PY_BACKEND_IMAGE'
+  selected_image="$(
+    run_ops_python "$rollback_baseline" << 'PY_BACKEND_IMAGE'
 import json
 import sys
 record = json.loads(sys.argv[1])
