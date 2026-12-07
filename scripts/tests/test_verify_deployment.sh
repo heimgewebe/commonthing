@@ -62,6 +62,10 @@ if [[ "$1" == "ps" ]]; then
     echo ""
   fi
 elif [[ "$1" == "image" && "${2:-}" == "inspect" ]]; then
+    if [[ "${MOCK_EXACT_VPS_UPDATE:-0}" == "1" && "$ARGS" == *"{{.Id}}"* ]]; then
+        echo "${@: -1}"
+        exit 0
+    fi
     if [[ "$ARGS" == *"{{json .Config.Labels}}"* ]]; then
         source_commit="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["source_commit"])' "$REPO_DIR/infra/schauwerk-editor/release-lock.json")"
         printf '{"org.opencontainers.image.revision":"%s","org.opencontainers.image.source":"https://github.com/heimgewebe/schauwerk"}\n' "$source_commit"
@@ -83,6 +87,14 @@ elif [[ "$1" == "inspect" ]]; then
         source_commit="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["source_commit"])' "$REPO_DIR/infra/schauwerk-editor/release-lock.json")"
         printf '{"org.opencontainers.image.revision":"%s","org.opencontainers.image.source":"https://github.com/heimgewebe/schauwerk"}\n' "$source_commit"
         exit 0
+    fi
+    if [[ "${MOCK_EXACT_VPS_UPDATE:-0}" == "1" ]]; then
+        case "$ARGS" in
+            *'{{.Image}} {{.State.Running}}'*) echo "$WELTGEWEBE_API_IMAGE_ID true"; exit 0 ;;
+            *'{{json .Config.Cmd}}'*) echo '["/usr/local/bin/search-worker-loop"]'; exit 0 ;;
+            *'{{.Image}}'*) echo "$WELTGEWEBE_API_IMAGE_ID"; exit 0 ;;
+            *'{{.State.Running}}'*) echo true; exit 0 ;;
+        esac
     fi
     # Deferred zombie purge binds the immutable Docker container ID before any later effect.
     if [[ "$ARGS" == *"--format"* && "$ARGS" == *"{{.Id}}"* ]]; then
@@ -113,6 +125,36 @@ elif [[ "$1" == "inspect" ]]; then
     fi
     exit 0
 elif [[ "$1" == "compose" ]]; then
+  if [[ "${MOCK_EXACT_VPS_UPDATE:-0}" == "1" ]]; then
+    if [[ " $ARGS " == *" up -d "* ]]; then
+      printf '%s\n' "$ARGS" >> "$MOCK_EXACT_VPS_LOG"
+      case "$ARGS" in
+        *'up -d --no-deps --force-recreate --no-build --pull never api ollama search-worker'|*'up -d --no-deps --force-recreate --no-build --pull never caddy') exit 0 ;;
+        *) echo "FAIL: exact VPS update selected an unexpected mutation target: $ARGS" >&2; exit 98 ;;
+      esac
+    elif [[ "$ARGS" == *" config --services"* ]]; then
+      printf 'api\nollama\nsearch-worker\ndb\nnats\nschaubild\ncaddy\n'
+      exit 0
+    elif [[ "$ARGS" == *" config --format json"* ]]; then
+      jq -nc --arg i "$WELTGEWEBE_API_IMAGE_ID" --arg renderer "$SCHAUWERK_SCHAUBILD_IMAGE" '
+        {services: {
+          api: {image: $i, pull_policy: "never", environment: {AUTH_TRUSTED_PROXIES: "10.231.64.2/32"}, networks: {default: {aliases: ["weltgewebe-api"]}, ingress: null}},
+          "search-worker": {image: $i, pull_policy: "never"},
+          caddy: {networks: {ingress: {ipv4_address: "10.231.64.2"}}},
+          schaubild: {image: $renderer, pull_policy: "missing", read_only: true, ports: [], expose: ["8765"], networks: {ingress: null}, command: ["--bind-host", "0.0.0.0", "--trusted-reverse-proxy", "--trusted-proxy-source-cidr", "10.231.64.2/32", "--public-base-path", "/schaubild"]}
+        }, networks: {ingress: {name: "weltgewebe_ingress", ipam: {config: [{subnet: "10.231.64.0/28", gateway: "10.231.64.1", ip_range: "10.231.64.8/29"}]}}}}'
+      exit 0
+    elif [[ "$ARGS" == *" ps -q "* ]]; then
+      service="${@: -1}"
+      if [[ "${MOCK_EXACT_VPS_MISSING:-}" == "$service" ]]; then exit 0; fi
+      if [[ "${MOCK_EXACT_VPS_DRIFT:-}" == "$service" && -s "$MOCK_EXACT_VPS_LOG" ]]; then
+        echo "${service}_changed_container_id"
+      else
+        echo "${service}_container_id"
+      fi
+      exit 0
+    fi
+  fi
   if [[ "${EXPECT_NO_BUILD:-0}" == "1" && " $ARGS " == *" up -d "* ]]; then
       if [[ " $ARGS " != *" --no-build "* || " $ARGS " == *" --build "* ]]; then
           echo "FAIL: explicit no-build did not reach Compose: $ARGS" >&2
@@ -442,6 +484,47 @@ else
   echo "$OUTPUT"
   exit 1
 fi
+
+# Exact VPS image selection must never target the data services or remove
+# orphans; retained Caddy is rebound separately without build or pull.
+exact_image="sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+exact_log="$WORK_ROOT/exact-vps-up.log"
+: > "$exact_log"
+OUTPUT=$(MOCK_EXACT_VPS_UPDATE=1 MOCK_EXACT_VPS_LOG="$exact_log" ./scripts/weltgewebe-up --no-pull --no-build --no-build-web --api-image-id "$exact_image" 2>&1) || {
+  echo "$OUTPUT"
+  exit 1
+}
+[[ "$(wc -l < "$exact_log")" == 2 ]] || {
+  cat "$exact_log"
+  exit 1
+}
+grep -qF 'up -d --no-deps --force-recreate --no-build --pull never api ollama search-worker' "$exact_log"
+grep -qF 'up -d --no-deps --force-recreate --no-build --pull never caddy' "$exact_log"
+echo "PASS: exact VPS replacement only targets API/namespace peers and refreshes retained Caddy"
+
+for protected in db nats schaubild; do
+  : > "$exact_log"
+  if OUTPUT=$(MOCK_EXACT_VPS_UPDATE=1 MOCK_EXACT_VPS_LOG="$exact_log" MOCK_EXACT_VPS_MISSING="$protected" ./scripts/weltgewebe-up --no-pull --no-build --no-build-web --api-image-id "$exact_image" 2>&1); then
+    echo "FAIL: missing protected service $protected accepted"
+    exit 1
+  fi
+  [[ ! -s "$exact_log" ]] || {
+    cat "$exact_log"
+    exit 1
+  }
+  grep -qF "requires one running $protected container" <<< "$OUTPUT"
+done
+: > "$exact_log"
+if OUTPUT=$(MOCK_EXACT_VPS_UPDATE=1 MOCK_EXACT_VPS_LOG="$exact_log" MOCK_EXACT_VPS_DRIFT=db ./scripts/weltgewebe-up --no-pull --no-build --no-build-web --api-image-id "$exact_image" 2>&1); then
+  echo "FAIL: exact VPS update accepted data container drift"
+  exit 1
+fi
+[[ "$(wc -l < "$exact_log")" == 1 ]] || {
+  cat "$exact_log"
+  exit 1
+}
+grep -qF "protected service 'db' changed identity" <<< "$OUTPUT"
+echo "PASS: exact VPS update refuses missing or changed protected containers"
 
 # 5. Test Bake Preserved (Existing /apps)
 echo ">>> Test 5: Bake Preserved (Existing /apps)"

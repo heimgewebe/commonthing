@@ -50,6 +50,7 @@ if ! output="$(bash "$CHECKOUT/scripts/tests/test_verify_deployment.sh" 2>&1)"; 
   echo "$output" >&2
   exit 1
 fi
+printf '%s\n' "$output"
 after="$(inventory)"
 
 if [[ "$before" != "$after" ]]; then

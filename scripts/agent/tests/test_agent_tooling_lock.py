@@ -268,7 +268,6 @@ class TestAgentToolingLock(unittest.TestCase):
             "scripts/tests/test_weltgewebe_up_git_branch.sh",
             "scripts/tests/test_weltgewebe_up_frontend_required.sh",
             "scripts/tests/test_weltgewebe_up_deploy_scope.sh",
-            "scripts/tests/test_verify_deployment.sh",
             "scripts/tests/test_verify_deployment_isolation.sh",
             "scripts/tests/test_version_guard.sh",
             "scripts/tests/test_basemap_mode_guard.sh",
@@ -283,6 +282,8 @@ class TestAgentToolingLock(unittest.TestCase):
         }
         self.assertEqual(direct, expected_direct)
         reviewed = direct | {
+            # The isolation harness executes the complete deployment fixture.
+            "scripts/tests/test_verify_deployment.sh",
             "scripts/guard/compose-image-guard.sh",
             "scripts/guard/security-headers-guard.sh",
         }

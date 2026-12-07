@@ -180,6 +180,17 @@ case "$DEPLOY_SCOPE" in
     ;;
 esac
 
+# Exact local images on VPS may update only the application and its edge.
+# Data and the independent renderer stay outside the Compose mutation target.
+EXACT_VPS_APPLICATION_UPDATE=0
+if [[ -n "$API_IMAGE_ID" && "$DEPLOY_TARGET" == "vps" && "$DEPLOY_SCOPE" == "full" ]]; then
+  EXACT_VPS_APPLICATION_UPDATE=1
+  if [[ "$PURGE_ZOMBIES" == "1" || "$REFRESH_EDGE" == "1" || "$BUILD_WEB" != "no" ]]; then
+    echo "ERROR: exact VPS application update requires --no-build-web and forbids edge repair or leak cleanup." >&2
+    exit 1
+  fi
+fi
+
 if [[ "$PLAN_ONLY" == "1" && "$DEPLOY_SCOPE" == "full" ]]; then
   echo "ERROR: --plan-only is currently supported only for bounded api or migration scopes." >&2
   exit 1
@@ -1958,6 +1969,10 @@ fi
 # image cache; it does not authorize or recreate a running service.
 if [[ "$DEPLOY_TARGET" == "vps" && "$DEPLOY_SCOPE" == "full" ]]; then
   if ! docker image inspect "$SCHAUWERK_RUNTIME_IMAGE_REF" > /dev/null 2>&1; then
+    if [[ "$EXACT_VPS_APPLICATION_UPDATE" == "1" ]]; then
+      echo "ERROR: retained Schaubild image is missing during exact VPS application update." >&2
+      exit 1
+    fi
     echo "   Pulling uncached exact Schaubild digest for source verification..."
     # Keep this public-registry pull independent of any ambient root/operator
     # Docker login so a private replacement fails closed instead of reusing
@@ -2472,12 +2487,42 @@ PY
 }
 
 if [[ "$DEPLOY_SCOPE" == "full" ]]; then
-  CMD_BASE=("docker" "compose" "${BASE_ARGS[@]}" "up" "-d" "--remove-orphans")
-
-  if [[ "$DO_BUILD" == "1" ]]; then
-    CMD_BASE+=("--build")
-  elif [[ "$BUILD_MODE" == "no" ]]; then
-    CMD_BASE+=("--no-build")
+  if [[ "$EXACT_VPS_APPLICATION_UPDATE" == "1" ]]; then
+    PROTECTED_SERVICES=(db nats schaubild)
+    snapshot_protected_services
+    for required_service in "${PROTECTED_SERVICES[@]}"; do
+      if [[ -z "${PROTECTED_IDS_BEFORE[$required_service]}" ||
+        "${PROTECTED_IDS_BEFORE[$required_service]}" == "__not_configured__" ||
+        "${PROTECTED_IDS_BEFORE[$required_service]}" =~ [[:space:]] ]]; then
+        echo "ERROR: exact VPS application update requires one running $required_service container." >&2
+        exit 1
+      fi
+    done
+    configured_services="$(docker compose "${BASE_ARGS[@]}" config --services)"
+    for required_service in api search-worker caddy; do
+      if ! grep -qFx "$required_service" <<< "$configured_services"; then
+        echo "ERROR: exact VPS application update requires configured $required_service." >&2
+        exit 1
+      fi
+    done
+    if [[ "$ENABLE_CADDY" != "1" ]]; then
+      echo "ERROR: exact VPS application update requires the existing Caddy refresh." >&2
+      exit 1
+    fi
+    SCOPED_TARGET_SERVICES=(api)
+    if grep -qFx ollama <<< "$configured_services"; then
+      SCOPED_TARGET_SERVICES+=(ollama)
+    fi
+    SCOPED_TARGET_SERVICES+=(search-worker)
+    CMD_BASE=("docker" "compose" "${BASE_ARGS[@]}" "up" "-d"
+      "--no-deps" "--force-recreate" "--no-build" "--pull" "never" "${SCOPED_TARGET_SERVICES[@]}")
+  else
+    CMD_BASE=("docker" "compose" "${BASE_ARGS[@]}" "up" "-d" "--remove-orphans")
+    if [[ "$DO_BUILD" == "1" ]]; then
+      CMD_BASE+=("--build")
+    elif [[ "$BUILD_MODE" == "no" ]]; then
+      CMD_BASE+=("--no-build")
+    fi
   fi
 
   if [[ "$ENABLE_CADDY" == "1" ]]; then
@@ -2515,6 +2560,13 @@ if [[ "$DEPLOY_SCOPE" == "full" ]]; then
       rm -f "$ERR_FILE"
     fi
 
+    if [[ "$EXACT_VPS_APPLICATION_UPDATE" == "1" ]]; then
+      if ! verify_protected_services_unchanged "exact VPS API replacement" || ! wait_for_scoped_api_health; then
+        generate_failure_bundle "Exact VPS application replacement failed its protected-service or API health check."
+        exit 1
+      fi
+    fi
+
     # The exact-commit deploy helper replaces apps/web/build in place before this
     # full deploy. A pre-existing Caddy bind mount can therefore remain attached
     # to the removed directory inode even though the host path now contains the
@@ -2524,8 +2576,12 @@ if [[ "$DEPLOY_SCOPE" == "full" ]]; then
     if [[ "$DEPLOY_TARGET" == "vps" ]]; then
       CADDY_REFRESH_CMD=(
         "docker" "compose" "${BASE_ARGS[@]}" "up" "-d"
-        "--no-deps" "--force-recreate" "--no-build" "caddy"
+        "--no-deps" "--force-recreate" "--no-build"
       )
+      if [[ "$EXACT_VPS_APPLICATION_UPDATE" == "1" ]]; then
+        CADDY_REFRESH_CMD+=("--pull" "never")
+      fi
+      CADDY_REFRESH_CMD+=("caddy")
       echo "Refreshing VPS Caddy bind mounts: ${CADDY_REFRESH_CMD[*]}"
       CADDY_REFRESH_ERR_FILE=$(mktemp)
       if ! "${CADDY_REFRESH_CMD[@]}" > "$CADDY_REFRESH_ERR_FILE" 2>&1; then
@@ -2534,6 +2590,11 @@ if [[ "$DEPLOY_SCOPE" == "full" ]]; then
         exit 1
       fi
       rm -f "$CADDY_REFRESH_ERR_FILE"
+      if [[ "$EXACT_VPS_APPLICATION_UPDATE" == "1" ]] &&
+        ! verify_protected_services_unchanged "exact VPS Caddy refresh"; then
+        generate_failure_bundle "Protected service identity changed during exact VPS Caddy refresh."
+        exit 1
+      fi
     fi
   else
     CMD=("${CMD_BASE[@]}" "${SCALE_ARGS[@]}")
