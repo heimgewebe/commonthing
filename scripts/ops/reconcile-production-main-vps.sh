@@ -589,9 +589,10 @@ if payload["result"] in {"deploying", "deployment_failed", "rolled_back", "faile
     payload["deploy_invocation_id"] = sys.argv[7]
     if sys.argv[8]:
         base = json.loads(sys.argv[8])
-        if (set(base) not in ({"commit", "web_artifact_sha256", "archive"},
-                              {"commit", "web_artifact_sha256", "archive", "runtime"},
-                              {"commit", "web_artifact_sha256", "archive", "runtime", "api_version"})
+        required = {"commit", "web_artifact_sha256", "archive"}
+        optional = {"runtime", "api_version", "backend_compatibility"}
+        if (not required.issubset(base) or set(base) - required - optional
+                or (("api_version" in base or "backend_compatibility" in base) and "runtime" not in base)
                 or ("api_version" in base and (
                     not isinstance(base["api_version"], str)
                     or not re.fullmatch(r"[0-9a-f]{4,40}", base["api_version"])
@@ -1524,12 +1525,15 @@ PY_ROLLBACK_LOCK
 # wrapper (which can build, migrate and restart unrelated services).
 rollback_compose_runtime() {
   run_ops_python "$1" "$2" "$target_commit" "$SOURCE_CHECKOUT" "$RELEASE_ROOT" \
-    "$RUNTIME_ENV" "$ARTIFACT_ROOT" "$ARCHIVE_VALIDATOR" << 'PY_ROLLBACK_RUNTIME'
+    "$RUNTIME_ENV" "$ARTIFACT_ROOT" "$ARCHIVE_VALIDATOR" "$AUTHORIZER" << 'PY_ROLLBACK_RUNTIME'
 import fcntl
 import hashlib
 import json
 import os
 import re
+import runpy
+import secrets
+import signal
 import stat
 import subprocess
 import sys
@@ -1537,7 +1541,7 @@ import tarfile
 import tempfile
 from pathlib import Path
 
-mode, raw, target, checkout, releases, runtime_env, artifacts, validator = sys.argv[1:]
+mode, raw, target, checkout, releases, runtime_env, artifacts, validator, authorizer = sys.argv[1:]
 base = json.loads(raw)
 commit = base["commit"]
 apps = ("api", "ollama", "search-worker", "schaubild", "caddy")
@@ -1546,6 +1550,8 @@ services = apps + data
 hex40 = re.compile(r"[0-9a-f]{40}")
 hex64 = re.compile(r"[0-9a-f]{64}")
 image_id = re.compile(r"sha256:[0-9a-f]{64}")
+proof_scope = "synthetic_circle_session_migration_compatibility"
+proof_path = "scripts/ci/tests/test_deploy_exact_commit_integration.py"
 
 def require(value, message):
     if not value:
@@ -1641,6 +1647,99 @@ def verify_archive():
             path = trusted(Path(directory) / name)
             require(path.relative_to(build) in found, "rollback web tree has extra files")
 
+def compatibility_binding(proof, runtime):
+    return (isinstance(proof, dict)
+            and set(proof) == {"target_commit", "base_image", "target_image", "scope"}
+            and proof["target_commit"] == target
+            and proof["scope"] == proof_scope
+            and isinstance(proof["target_image"], str)
+            and image_id.fullmatch(proof["target_image"]) is not None
+            and proof["base_image"] == runtime["api"]["image"] == runtime["search-worker"]["image"]
+            and proof["target_image"] != proof["base_image"])
+
+
+def cleanup_compatibility_resources(run_id):
+    # The proof uses a disposable internal network and synthetic data only.
+    # A timeout must not remove any other Compose project or production data.
+    label = "label=org.heimgewebe.commonthing.backend-compat=" + run_id
+    for kind in ("container", "network", "volume"):
+        args = (kind, "ls", "--quiet", "--filter", label)
+        if kind == "container":
+            args = (*args, "--all")
+        ids = docker(*args).splitlines()
+        if ids:
+            docker(kind, "rm", *(["--force", "--volumes"] if kind == "container" else []), *ids)
+        require(not docker(*args), "disposable backend proof cleanup incomplete")
+
+
+def build_and_prove_backend(current, release, proof_source):
+    old_id = current["api"]["image"]
+    require(old_id == current["search-worker"]["image"],
+            "healthy API and worker do not share one image")
+    with tempfile.TemporaryDirectory(prefix="weltgewebe-backend-proof-", dir=artifacts) as directory:
+        work = Path(directory)
+        archive = work / "source.tar"
+        iidfile = work / "api.iid"
+        # Build once from the exact reviewed Git tree, never from the runtime
+        # checkout with its environment, web build, or mounted application data.
+        run(["git", "--no-replace-objects", "-C", checkout, "archive",
+             "--format=tar", "--output=" + str(archive), target], timeout=120)
+        timestamp = git("show", "-s", "--format=%cI", target)
+        with archive.open("rb") as stream, (work / "build.log").open("wb") as log:
+            result = subprocess.run([
+                "docker", "build", "--file", "apps/api/Dockerfile",
+                "--build-arg", "GIT_COMMIT_SHA=" + target,
+                "--build-arg", "BUILD_TIMESTAMP=" + timestamp,
+                "--label", "org.opencontainers.image.revision=" + target,
+                "--tag", "weltgewebe-api:" + target,
+                "--iidfile", str(iidfile), "-",
+            ], stdin=stream, stdout=log, stderr=subprocess.STDOUT, timeout=3600)
+        require(result.returncode == 0, "exact backend build failed")
+        new_id = iidfile.read_text().strip()
+        require(image_id.fullmatch(new_id) and old_id != new_id
+                and docker("image", "inspect", "--format", "{{.Id}}", new_id) == new_id,
+                "backend build did not return one distinct local image")
+        run_id = secrets.token_hex(16)
+        # Run the already trusted baseline's existing proof, not a test from
+        # the candidate. Do not pass runtime environment values or credentials.
+        proof_env = {
+            "PATH": os.environ["PATH"], "HOME": str(work), "TMPDIR": str(work),
+            "DOCKER_CONFIG": os.environ["DOCKER_CONFIG"],
+            "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_NO_REPLACE_OBJECTS": "1",
+            "WELTGEWEBE_BACKEND_COMPAT_PROOF": "1",
+            "WELTGEWEBE_COMPAT_ENGINE": "docker",
+            "WELTGEWEBE_COMPAT_RUN_ID": run_id,
+            "WELTGEWEBE_COMPAT_BASE_COMMIT": commit,
+            "WELTGEWEBE_COMPAT_TARGET_COMMIT": target,
+            "WELTGEWEBE_COMPAT_BASE_IMAGE": old_id,
+            "WELTGEWEBE_COMPAT_TARGET_IMAGE": new_id,
+        }
+        try:
+            process = subprocess.Popen(
+                [sys.executable, "-I", "-B", str(proof_source),
+                 "BackendVersionSwitchProofTests"],
+                cwd=release, env=proof_env, stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT, text=True, start_new_session=True,
+            )
+            try:
+                output, _ = process.communicate(timeout=900)
+            except subprocess.TimeoutExpired:
+                os.killpg(process.pid, signal.SIGKILL)
+                process.communicate()
+                raise ValueError("isolated backend version switch timed out")
+            marker = (f"backend_oci_version_switch=pass base={commit} target={target}"
+                      f" base_image={old_id} target_image={new_id} scope={proof_scope}")
+            require(process.returncode == 0 and output.splitlines().count(marker) == 1,
+                    "exact backend version switch failed")
+        finally:
+            cleanup_compatibility_resources(run_id)
+        require(snapshot() == current, "live baseline changed during isolated backend proof")
+        print(marker, file=sys.stderr)
+        return {"target_commit": target, "base_image": old_id,
+                "target_image": new_id, "scope": proof_scope}
+
+
 try:
     require(mode in {"capture", "restore"} and hex40.fullmatch(commit)
             and hex40.fullmatch(target) and commit != target, "invalid rollback request")
@@ -1687,10 +1786,10 @@ try:
                 subprocess.SubprocessError):
             return False
 
-    # Until a real cross-version compatibility proof exists, allow automatic
-    # restoration only for unchanged backend build and persistence inputs.
-    # This is a conservative eligibility boundary, not a semantic proof of
-    # compatibility for arbitrary backend changes. Check again on restore.
+    # Ordinary unchanged-input rollbacks keep the existing path. For a narrow
+    # backend source change, require an actual A -> B -> A proof using the
+    # live old image and the exact local image that will be deployed.
+    # This does not grant standing backend authorization or permit migrations.
     backend_inputs = (
         "apps/api", "Cargo.toml", "Cargo.lock", ".cargo", ".dockerignore",
         "configs", "contracts", "policies", "toolchain.versions.yml",
@@ -1702,11 +1801,33 @@ try:
         git("ls-tree", revision, "--", migration_path).startswith("040000 tree ")
         for revision in (commit, target)
     )
-    compatible_inputs = has_migrations and not git(
+    backend_changes = git(
         "diff", "--name-only", "--no-ext-diff", "--no-renames",
         "--ignore-submodules=none", commit, target, "--", *backend_inputs,
-    ) and compatible_edge_compose()
-    if not compatible_inputs:
+    ).splitlines()
+    compatible_inputs = has_migrations and not backend_changes and compatible_edge_compose()
+    narrow_backend_change = (has_migrations and bool(backend_changes)
+        and all(path.startswith("apps/api/src/") or path in
+                {"Cargo.toml", "Cargo.lock", "apps/api/Cargo.toml"}
+                for path in backend_changes))
+    backend_proof = False
+    if narrow_backend_change:
+        projection = runpy.run_path(authorizer)["inspect_standing_release_source"](
+            Path(checkout), commit, target)
+        backend_proof = (not projection["exceptional_boundaries"]
+            and projection["base_schaubild_image_digest"] == projection["target_schaubild_image_digest"])
+        if backend_proof and mode == "capture":
+            # The first rollout that installs protocol 2 remains explicitly
+            # approved. Only later releases can reuse this trusted proof.
+            proof_tree = git("ls-tree", commit, "--", proof_path)
+            overlay_tree = git("ls-tree", target, "--", "infra/compose/compose.api-image.override.yml")
+            backend_proof = (proof_tree.startswith("100644 blob ")
+                and overlay_tree.startswith("100644 blob ")
+                and "BACKEND_VERSION_SWITCH_PROOF_PROTOCOL = 2" in
+                    git("show", f"{commit}:{proof_path}").splitlines())
+        elif backend_proof:
+            backend_proof = compatibility_binding(base.get("backend_compatibility"), base["runtime"])
+    if not (compatible_inputs or backend_proof):
         if mode == "capture":
             # Preserve the verified web evidence without claiming runtime
             # rollback authority for an exceptional release.
@@ -1819,6 +1940,7 @@ try:
     if (not isinstance(version, str) or not re.fullmatch(r"[0-9a-f]{4,40}", version)
             or not commit.startswith(version) or (not exact_mode and "api_version" in base)):
         if mode == "capture":
+            require(not backend_proof, "backend proof requires an exact healthy API/worker baseline")
             print("production_rollback_baseline=web_only reason=live_api_version_drift", file=sys.stderr)
             print(json.dumps(base, sort_keys=True))
             raise SystemExit(0)
@@ -1835,12 +1957,14 @@ try:
             # Source/archive trust was already checked. A missing application
             # container or configuration drift removes the runtime rollback
             # promise, not the existing authorized roll-forward path.
+            require(not backend_proof, "backend proof requires a matching live runtime model")
             print("production_rollback_baseline=web_only reason=live_runtime_drift", file=sys.stderr)
             print(json.dumps(base, sort_keys=True))
             raise SystemExit(0)
         for service in services:
             if docker("image", "inspect", "--format", "{{.Id}}",
                       current[service]["reference"]) != current[service]["image"]:
+                require(not backend_proof, "backend proof requires retained baseline images")
                 print("production_rollback_baseline=web_only reason=live_image_reference_drift", file=sys.stderr)
                 print(json.dumps(base, sort_keys=True))
                 raise SystemExit(0)
@@ -1848,9 +1972,19 @@ try:
         # reuses its default tag. This one native tag is replaced by the
         # following distinct release, not an accumulating archive of images.
         if current["caddy"]["reference"] not in {"weltgewebe-caddy", "weltgewebe-caddy:latest"}:
+            require(not backend_proof, "backend proof requires a restorable Caddy image")
             print("production_rollback_baseline=web_only reason=unexpected_caddy_reference", file=sys.stderr)
             print(json.dumps(base, sort_keys=True))
             raise SystemExit(0)
+        if backend_proof:
+            for directory in ("scripts/ci", "scripts/ci/tests"):
+                trusted(release / directory, True)
+            proof_source = trusted(release / proof_path)
+            require(proof_source.stat().st_nlink == 1, "unsafe backend proof source")
+            require(run(["git", "-C", str(release), "hash-object", "--no-filters", str(proof_source)])
+                    == git("rev-parse", f"{commit}:{proof_path}"),
+                    "trusted backend proof differs from baseline Git object")
+            base["backend_compatibility"] = build_and_prove_backend(current, release, proof_source)
         docker("image", "tag", current["caddy"]["image"], "weltgewebe-caddy:rollback")
         base["runtime"] = current
         if exact_mode:
@@ -1869,6 +2003,12 @@ try:
                 "rollback configuration changed since capture")
         require(all(current[s] == expected[s] for s in data),
                 "database or message-bus container changed; refusing automatic rollback")
+        if backend_proof:
+            proof = base["backend_compatibility"]
+            require(all(current[s] is None or current[s]["image"] in
+                        {proof["base_image"], proof["target_image"]}
+                        for s in ("api", "search-worker")),
+                    "runtime backend image was not part of the compatibility proof")
         for service in services:
             require(docker("image", "inspect", "--format", "{{.Id}}",
                            expected[service]["image"]) == expected[service]["image"],
@@ -2899,6 +3039,9 @@ fi
 python3 -I "$AUTHORIZER" --commit "$target_commit" \
   --image-digest "${expected_schauwerk_image_ref##*@}" ||
   fail "production HOLD was withdrawn before build-cache or release mutation"
+# Every real deploy may build images, even when reusing an existing web
+# archive. Keep the existing disk/cache preflight before any such build.
+ensure_production_build_disk_headroom "$target_commit"
 rollback_baseline="$(capture_verified_rollback_baseline)" ||
   fail "previous live release cannot establish an exact rollback baseline"
 # A verified historical deployment already has an exact archive. Reuse it
@@ -2924,8 +3067,6 @@ PY_REUSE_ARCHIVE
     fail "retained archive changed during staging"
   echo "production_reconcile=reuse_verified_artifact commit=$target_commit artifact_sha256=$artifact_sha"
 else
-  ensure_production_build_disk_headroom "$target_commit"
-
   build_uid="$(id -u "$BUILD_USER")"
   build_gid="$(id -g "$BUILD_USER")"
   [[ "$build_uid" =~ ^[0-9]+$ && "$build_gid" =~ ^[0-9]+$ ]] || fail "build user IDs are invalid"
@@ -3039,6 +3180,20 @@ python3 -I "$AUTHORIZER" --commit "$target_commit" \
 # Persist intent before the first potentially mutating helper invocation.
 # An interrupted process must leave the exact source/artifact/invocation.
 write_state "deploying" "$target_commit" "deployment helper invocation starting"
+backend_image_args=()
+if [[ -n "$rollback_baseline" ]]; then
+  selected_image="$(run_ops_python "$rollback_baseline" << 'PY_BACKEND_IMAGE'
+import json
+import sys
+record = json.loads(sys.argv[1])
+print(record.get("backend_compatibility", {}).get("target_image", ""))
+PY_BACKEND_IMAGE
+  )" || fail "backend compatibility image projection failed"
+  if [[ -n "$selected_image" ]]; then
+    [[ "$selected_image" =~ ^sha256:[0-9a-f]{64}$ ]] || fail "selected backend image is invalid"
+    backend_image_args=(--api-image-id "$selected_image")
+  fi
+fi
 set +e
 WELTGEWEBE_PRODUCTION_LOCK_FD="$PRODUCTION_LOCK_FD" \
   WELTGEWEBE_PRODUCTION_LOCK_DOMAIN="$PRODUCTION_LOCK_DOMAIN" \
@@ -3047,7 +3202,8 @@ WELTGEWEBE_PRODUCTION_LOCK_FD="$PRODUCTION_LOCK_FD" \
   "$DEPLOY_HELPER" \
   --commit "$target_commit" \
   --web-artifact "$artifact" \
-  --web-sha256 "$artifact_sha"
+  --web-sha256 "$artifact_sha" \
+  "${backend_image_args[@]}"
 deploy_rc=$?
 set -e
 deploy_result=""

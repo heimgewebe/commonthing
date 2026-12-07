@@ -859,7 +859,7 @@ class DeployExactCommitIntegrationTests(unittest.TestCase):
                     "$public_commit" "${public_commit:0:8}"
                 fi
                 """
-            ),
+            ).lstrip(),
             encoding="utf-8",
         )
         curl.chmod(0o755)
@@ -2084,12 +2084,29 @@ class DeployExactCommitIntegrationTests(unittest.TestCase):
     def test_reconciler_refuses_mismatched_exact_worker_image(self) -> None:
         self.exercise_runtime_rollback(data_drift=False, exact_api_image=True, api_tag_drift=True)
 
+    def test_reconciler_rolls_back_proved_backend_without_rebuild(self) -> None:
+        self.exercise_runtime_rollback(data_drift=False, backend_change=True, proved_backend=True)
+
+    def test_reconciler_uses_proved_backend_on_success(self) -> None:
+        self.exercise_runtime_rollback(data_drift=False, backend_change=True, proved_backend=True,
+                                       successful_backend=True)
+
+    def test_reconciler_blocks_failed_backend_proof_before_deploy(self) -> None:
+        self.exercise_runtime_rollback(data_drift=False, backend_change=True, proved_backend=True,
+                                       proof_failure=True)
+
+    def test_reconciler_refuses_substituted_proved_backend_image(self) -> None:
+        self.exercise_runtime_rollback(data_drift=False, backend_change=True, proved_backend=True,
+                                       selected_drift=True)
+
     def exercise_runtime_rollback(self, *, data_drift: bool, interruption: str = "",
                                   backend_change: bool = False, compose_change: bool = False,
                                   edge_change: bool = False, unsafe_edge_change: bool = False,
                                   tag_drift: bool = False, api_tag_drift: bool = False,
                                   explicit_bind: bool = False,
-                                  exact_api_image: bool = False) -> None:
+                                  exact_api_image: bool = False,
+                                  proved_backend: bool = False, proof_failure: bool = False,
+                                  successful_backend: bool = False, selected_drift: bool = False) -> None:
         import hashlib
         import sys
 
@@ -2107,6 +2124,26 @@ class DeployExactCommitIntegrationTests(unittest.TestCase):
             path = self.seed / rel
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(content)
+        if proved_backend:
+            # Exercise the orchestration boundary with a deterministic proof
+            # fixture; the separate OCI compatibility test uses real Docker.
+            proof = self.seed / "scripts/ci/tests/test_deploy_exact_commit_integration.py"
+            proof.parent.mkdir(parents=True, exist_ok=True)
+            proof.write_text(
+                "BACKEND_VERSION_SWITCH_PROOF_PROTOCOL = 2\n"
+                "import os, re, sys\n"
+                "from pathlib import Path\n"
+                "assert sys.argv[1:] == ['BackendVersionSwitchProofTests']\n"
+                "assert 'DATABASE_URL' not in os.environ\n"
+                "assert re.fullmatch(r'[0-9a-f]{32}', os.environ['WELTGEWEBE_COMPAT_RUN_ID'])\n"
+                f"Path({str(self.root / 'proof-called')!r}).write_text('one proof')\n"
+                + ("raise SystemExit(23)\n" if proof_failure else
+                   "print('backend_oci_version_switch=pass base=' + os.environ['WELTGEWEBE_COMPAT_BASE_COMMIT']"
+                   " + ' target=' + os.environ['WELTGEWEBE_COMPAT_TARGET_COMMIT']"
+                   " + ' base_image=' + os.environ['WELTGEWEBE_COMPAT_BASE_IMAGE']"
+                   " + ' target_image=' + os.environ['WELTGEWEBE_COMPAT_TARGET_IMAGE']"
+                   " + ' scope=synthetic_circle_session_migration_compatibility')\n")
+            )
         run(["git", "add", "."], cwd=self.seed)
         run(["git", "commit", "-m", "compatible rollback fixture"], cwd=self.seed)
         run(["git", "push", "origin", "main"], cwd=self.seed)
@@ -2163,12 +2200,13 @@ class DeployExactCommitIntegrationTests(unittest.TestCase):
             "refs": refs,
             "calls": [], "data_drift": data_drift, "interruption": interruption,
             "exact_api_image": exact_api_image, "native_version": native_version,
+            "backend_builds": [], "edge_builds": [], "selected_drift": selected_drift,
             "expected_bind": ["192.0.2.1", "[2001:db8::1]"] if explicit_bind else None,
         }))
         docker = self.bin / "docker"
         docker.rename(self.bin / "docker-original")
         docker.write_text("#!" + sys.executable + "\n" + textwrap.dedent(r"""
-            import hashlib, json, os, sys
+            import hashlib, json, os, sys, tarfile
             from pathlib import Path
             args = sys.argv[1:]
             path = Path(os.environ["TEST_ROLLBACK_RUNTIME"])
@@ -2181,6 +2219,29 @@ class DeployExactCommitIntegrationTests(unittest.TestCase):
                     for s in state["old"]}
             def save():
                 path.write_text(json.dumps(state))
+            if args[0] == "build":
+                if "--iidfile" in args:
+                    assert args[-1] == "-"
+                    assert "GIT_COMMIT_SHA=" + state["target"] in args
+                    assert "org.opencontainers.image.revision=" + state["target"] in args
+                    assert "weltgewebe-api:" + state["target"] in args
+                    with tarfile.open(fileobj=sys.stdin.buffer, mode="r|*") as archive:
+                        names = {member.name for member in archive}
+                    assert "apps/api/src/main.rs" in names and ".git" not in names
+                    assert "runtime.env" not in names
+                    image = "sha256:" + digest("candidate-" + state["target"])
+                    Path(args[args.index("--iidfile")+1]).write_text(image)
+                    state["refs"]["weltgewebe-api:" + state["target"]] = image
+                    state["backend_builds"].append(image)
+                else:
+                    assert args[1:3] == ["--tag", "weltgewebe-caddy:latest"]
+                    assert Path(args[-1]).name == "caddy"
+                    state["edge_builds"].append("caddy")
+                save()
+                sys.exit(0)
+            if args[0] in ("container", "network", "volume") and args[1] == "ls":
+                assert any(x.startswith("label=org.heimgewebe.commonthing.backend-compat=") for x in args)
+                sys.exit(0)
             if args[0] == "ps":
                 service = next(x.rsplit("=", 1)[1] for x in args
                                if x.startswith("label=com.docker.compose.service="))
@@ -2193,6 +2254,15 @@ class DeployExactCommitIntegrationTests(unittest.TestCase):
                             if x is not None and x["container"] == args[-1])
                 print(" ".join(json.dumps(item[k]) for k in
                               ("container", "image", "reference", "config_hash")))
+                sys.exit(0)
+            if args[:3] == ["inspect", "--format", "{{.Id}} {{.Image}}"]:
+                item = next(x for x in state["current"].values()
+                            if x is not None and x["container"] == args[-1])
+                print(item["container"], item["image"])
+                sys.exit(0)
+            if args[:3] == ["image", "inspect", "--format"] and "org.opencontainers.image.revision" in args[3]:
+                assert args[-1] == state["backend_builds"][-1]
+                print(state["target"])
                 sys.exit(0)
             if args[:2] == ["inspect", "--format"] and "WELTGEWEBE_BUILD" in args[2]:
                 assert args[-1] == state["current"]["caddy"]["container"]
@@ -2281,10 +2351,19 @@ class DeployExactCommitIntegrationTests(unittest.TestCase):
         wrapper.write_text("#!" + sys.executable + "\n" + textwrap.dedent(r"""
             import hashlib, json, os, subprocess, sys
             from pathlib import Path
-            child = subprocess.run([os.environ["TEST_DEPLOY_SCRIPT"], *sys.argv[1:]],
+            path = Path(os.environ["TEST_ROLLBACK_RUNTIME"])
+            state = json.loads(path.read_text())
+            arguments = sys.argv[1:]
+            if state["backend_builds"]:
+                assert arguments[arguments.index("--api-image-id")+1] == state["backend_builds"][0]
+                if state["selected_drift"]:
+                    arguments[arguments.index("--api-image-id")+1] = "sha256:" + "e" * 64
+            child = subprocess.run([os.environ["TEST_DEPLOY_SCRIPT"], *arguments],
                 env={**os.environ, "FAIL_FULL_DEPLOY": "1"},
                 pass_fds=(int(os.environ["WELTGEWEBE_PRODUCTION_LOCK_FD"]),))
             assert child.returncode != 0
+            if state["selected_drift"]:
+                sys.exit(child.returncode)
             commit = sys.argv[sys.argv.index("--commit") + 1]
             receipt = json.loads((Path(os.environ["WELTGEWEBE_DEPLOY_STATE_ROOT"])
                 / "receipts" / (commit + ".json")).read_text())
@@ -2333,6 +2412,10 @@ class DeployExactCommitIntegrationTests(unittest.TestCase):
         self.commit = run(["git", "rev-parse", "HEAD"], cwd=self.seed).stdout.strip()
         self.install_root_json(self.hold_file, {**self.hold_data, "commit": self.commit})
         self.make_artifact()
+        state = json.loads(simulation.read_text())
+        state["target"] = self.commit
+        simulation.write_text(json.dumps(state))
+        calls_before = run(self.privileged(["cat", str(self.root / "weltgewebe-up.log")])).stdout
         extra = {
             "PUBLIC_COMMIT": baseline,
             "TEST_ROLLBACK_RUNTIME": str(simulation),
@@ -2352,14 +2435,43 @@ class DeployExactCommitIntegrationTests(unittest.TestCase):
             self.assertNotIn("weltgewebe-caddy:rollback", runtime["refs"])
             self.restore_test_ownership()
             return
-        result = self.reconcile_stale_public_commit(deploy_helper=wrapper, extra_env=extra)
+        result = self.reconcile_stale_public_commit(
+            deploy_helper=None if successful_backend else wrapper, extra_env=extra)
+        if proved_backend:
+            runtime = json.loads(run(self.privileged(["cat", str(simulation)])).stdout)
+            self.assertEqual(len(runtime["backend_builds"]), 1, result.stdout + result.stderr)
+            chosen = runtime["backend_builds"][0]
+            self.assertEqual(run(self.privileged(["cat", str(self.root / "proof-called")])).stdout,
+                             "one proof")
+            calls = run(self.privileged(["cat", str(self.root / "weltgewebe-up.log")])).stdout
+            if proof_failure or selected_drift:
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(calls, calls_before)
+                self.assertEqual(runtime["edge_builds"], [])
+                self.assertEqual(runtime["current"], before)
+                self.assertIn("exact backend version switch failed" if proof_failure
+                              else "selected backend compatibility binding rejected", result.stderr)
+                self.restore_test_ownership()
+                return
+            self.assertEqual(runtime["edge_builds"], ["caddy"], result.stdout + result.stderr)
+            self.assertTrue(calls.startswith(calls_before))
+            additional = calls[len(calls_before):].splitlines()
+            self.assertEqual(len(additional), 1, result.stdout + result.stderr)
+            self.assertIn("--no-build --api-image-id " + chosen, additional[0])
+            self.assertNotIn("--force-build", additional[0])
+            self.assertNotIn("--deploy-scope migration", additional[0])
+            if successful_backend:
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn("production_reconcile=verified", result.stdout)
+                self.restore_test_ownership()
+                return
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
         pending = self.state / "reconcile-receipts" / f"{self.commit}.json"
         proof = run(self.privileged(["cat", str(pending)])).stdout
         record = json.loads(proof)
         runtime = json.loads(run(self.privileged(["cat", str(simulation)])).stdout)
         self.assertIn("rollback_baseline", record, result.stdout + result.stderr)
-        if backend_change or compose_change or unsafe_edge_change:
+        if (backend_change and not proved_backend) or compose_change or unsafe_edge_change:
             self.assertNotIn("runtime", record["rollback_baseline"])
             self.assertEqual(record["result"], "deployment_failed")
             self.assertEqual(runtime["calls"], [])
@@ -2367,6 +2479,11 @@ class DeployExactCommitIntegrationTests(unittest.TestCase):
             self.restore_test_ownership()
             return
         self.assertEqual(record["rollback_baseline"]["runtime"], before)
+        if proved_backend:
+            self.assertEqual(record["rollback_baseline"]["backend_compatibility"], {
+                "target_commit": self.commit, "base_image": before["api"]["image"],
+                "target_image": runtime["backend_builds"][0],
+                "scope": "synthetic_circle_session_migration_compatibility"})
         if exact_api_image:
             self.assertEqual(record["rollback_baseline"]["api_version"], native_version)
         else:
@@ -3533,6 +3650,11 @@ class DeployExactCommitIntegrationTests(unittest.TestCase):
 
 
 
+# A production caller may supply a private run identity for exact cleanup
+# after timeout. Keep the same test for CI and the live candidate proof.
+BACKEND_VERSION_SWITCH_PROOF_PROTOCOL = 2
+
+
 class BackendVersionSwitchProofTests(unittest.TestCase):
     """Diagnostic, not release authority: real A -> B -> A on synthetic PostgreSQL."""
 
@@ -3592,7 +3714,10 @@ class BackendVersionSwitchProofTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory(prefix="backend-version-proof-") as directory:
             scratch = Path(directory)
-            name = "weltgewebe-compat-" + uuid.uuid4().hex
+            run_id = os.environ.get("WELTGEWEBE_COMPAT_RUN_ID", uuid.uuid4().hex)
+            self.assertRegex(run_id, r"^[0-9a-f]{32}$")
+            name = "weltgewebe-compat-" + run_id
+            run_label = "org.heimgewebe.commonthing.backend-compat=" + run_id
             database = "weltgewebe_compatibility_proof"
             password = secrets.token_hex(24)
             engine_name = os.environ.get("WELTGEWEBE_COMPAT_ENGINE", "podman")
@@ -3618,12 +3743,13 @@ class BackendVersionSwitchProofTests(unittest.TestCase):
                 db_args = ["--network", network, "--network-alias", "db"]
             try:
                 if image_mode:
-                    run(engine + ["network", "create", "--internal", network])
+                    run(engine + ["network", "create", "--internal", "--label", run_label, network])
                     self.addCleanup(run, engine + ["network", "rm", network])
-                    run(engine + ["volume", "create", volume])
+                    run(engine + ["volume", "create", "--label", run_label, volume])
                     self.addCleanup(run, engine + ["volume", "rm", volume])
                 run(engine + [
-                    "run", "--rm", "--detach", "--name", name,
+                    "run", "--rm", "--detach", "--name", name, "--label", run_label,
+                    *(["--pull=never"] if image_mode and "WELTGEWEBE_COMPAT_RUN_ID" in os.environ else []),
                     *db_args,
                     "--env", "POSTGRES_DB=" + database,
                     "--env", "POSTGRES_PASSWORD",
@@ -3778,7 +3904,7 @@ class BackendVersionSwitchProofTests(unittest.TestCase):
                                    GEWEBE_SEED_DEMO="false", AUTH_DEV_LOGIN_ALLOW_REMOTE="0")
                         command = engine + [
                             "run", "--detach", "--pull=never", "--name", api_name,
-                            "--network", network, "--volume", f"{volume}:/data",
+                            "--label", run_label, "--network", network, "--volume", f"{volume}:/data",
                         ]
                         for key in sorted(env):
                             command.extend(("--env", key))
