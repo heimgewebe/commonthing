@@ -1,122 +1,39 @@
 <script lang="ts">
   import { createEventDispatcher } from "svelte";
   import FanAction from "./FanAction.svelte";
-  import { TOOL_FAN_BRANCH, type ToolFanBranch } from "$lib/stores/mapChrome";
 
   interface Props {
     open?: boolean;
-    branch?: ToolFanBranch;
-    searchOpen?: boolean;
-    filterOpen?: boolean;
-    compositionActive?: boolean;
-    activeFilterCount?: number;
     canCreateNode?: boolean;
     canCreateProposal?: boolean;
-    hasWeavingAction?: boolean;
   }
 
   let {
     open = false,
-    branch = TOOL_FAN_BRANCH.root,
-    searchOpen = false,
-    filterOpen = false,
-    compositionActive = false,
-    activeFilterCount = 0,
     canCreateNode = false,
     canCreateProposal = false,
-    hasWeavingAction = false,
   }: Props = $props();
 
   const dispatch = createEventDispatcher<{
-    find: void;
-    mapContent: void;
-    openWeave: void;
-    back: void;
     createNode: void;
     close: void;
   }>();
 </script>
 
-<div
-  id="tool-fan-actions"
-  class="fan-panel"
-  class:open
-  class:root={branch === TOOL_FAN_BRANCH.root}
-  role="group"
-  aria-label={branch === TOOL_FAN_BRANCH.root ? "Kartenaktionen" : "Erstellen"}
-  aria-hidden={!open}
->
-  {#if branch === TOOL_FAN_BRANCH.root}
-    <div class="fan-row fan-row--root">
-      <div class="fan-slot fan-slot--left">
-        <FanAction
-          label="Suchen"
-          symbol="⌕"
-          testId="tool-fan-find"
-          active={searchOpen}
-          tabIndex={open ? 0 : -1}
-          onclick={() => dispatch("find")}
-        />
-      </div>
-      <div class="fan-slot fan-slot--center">
-        <FanAction
-          label="Filter"
-          symbol="◉"
-          testId="tool-fan-map-content"
-          active={filterOpen}
-          tabIndex={open ? 0 : -1}
-          onclick={() => dispatch("mapContent")}
-        >
-          {#if activeFilterCount > 0}
-            <span class="count-badge" aria-label={`${activeFilterCount} aktiv`}
-              >{activeFilterCount}</span
-            >
-          {/if}
-        </FanAction>
-      </div>
-      <div class="fan-slot fan-slot--right">
-        <FanAction
-          label="Erstellen"
-          symbol="⌁"
-          testId="tool-fan-weave"
-          active={compositionActive}
-          disabled={!hasWeavingAction}
-          tabIndex={open && hasWeavingAction ? 0 : -1}
-          ariaLabel={hasWeavingAction
-            ? "Eintrag oder Antrag erstellen"
-            : "Erstellen – Anmeldung erforderlich"}
-          title={hasWeavingAction
-            ? "Eintrag oder Antrag erstellen"
-            : "Zum Erstellen ist eine Anmeldung erforderlich"}
-          onclick={() => dispatch("openWeave")}
-        />
-      </div>
-    </div>
-  {:else}
-    <div class="branch-heading">
-      <button
-        type="button"
-        class="branch-back"
-        data-testid="tool-fan-back"
-        aria-label="Zurück zu den Aktionen"
-        tabindex={open ? 0 : -1}
-        onclick={() => dispatch("back")}>←</button
-      >
-      <span>Erstellen</span>
-    </div>
-    <div class="fan-row fan-row--branch">
+{#if open}
+  <div
+    id="tool-fan-actions"
+    class="create-menu"
+    role="group"
+    aria-label="Erstellen"
+  >
+    <h2>Etwas beitragen</h2>
+    <div class="create-actions">
       <FanAction
         label="Eintrag erstellen"
-        symbol="＋"
+        symbol="+"
         testId="tool-fan-create-node"
         disabled={!canCreateNode}
-        tabIndex={open && canCreateNode ? 0 : -1}
-        ariaLabel={canCreateNode
-          ? undefined
-          : "Eintrag erstellen – Anmeldung erforderlich"}
-        title={canCreateNode
-          ? "Neuen Eintrag auf der Karte erstellen"
-          : "Zum Erstellen musst du angemeldet sein"}
         onclick={() => dispatch("createNode")}
       />
       <FanAction
@@ -125,204 +42,68 @@
         testId="tool-fan-create-proposal"
         href={canCreateProposal ? "/antraege#antrag-stellen" : null}
         disabled={!canCreateProposal}
-        tabIndex={open && canCreateProposal ? 0 : -1}
-        ariaLabel={canCreateProposal
-          ? undefined
-          : "Antrag stellen – derzeit ist nur der Weberantrag für Gäste freigeschaltet"}
         title={canCreateProposal
           ? "Weberstatus beantragen"
           : "Weitere Antragstypen sind noch nicht freigeschaltet"}
         onclick={() => dispatch("close")}
       />
     </div>
-    <p class="branch-note">
-      {#if canCreateProposal}
-        Hier beantragst du den Weberstatus.
-      {:else if canCreateNode}
-        Allgemeine Antragstypen sind noch nicht produktiv freigeschaltet.
-      {:else}
-        Melde dich als Gast an, um den Weberstatus zu beantragen.
-      {/if}
-    </p>
-  {/if}
-</div>
+    {#if canCreateProposal}
+      <p>Hier beantragst du den Weberstatus.</p>
+    {:else}
+      <p>Allgemeine Antragstypen sind noch nicht produktiv freigeschaltet.</p>
+    {/if}
+  </div>
+{/if}
 
 <style>
-  .fan-panel {
+  .create-menu {
     box-sizing: border-box;
     position: absolute;
     left: 50%;
     bottom: calc(100% + var(--tool-fan-menu-gap));
+    transform: translateX(-50%);
     width: min(var(--tool-fan-menu-width), calc(100vw - 24px));
-    padding: 0.75rem;
-    border: 1px solid var(--panel-border);
-    border-radius: 18px;
-    background-color: var(--panel);
-    background-image: var(--context-weave);
+    padding: 0.9rem;
+    border: 1px solid var(--panel-border-strong);
+    border-radius: 16px;
+    background: var(--panel-solid);
     box-shadow: var(--shadow);
-    backdrop-filter: blur(var(--map-lens-blur));
-    opacity: 0;
-    visibility: hidden;
-    pointer-events: none;
-    transform: translateX(-50%) translateY(10px) scale(0.97);
-    transform-origin: bottom center;
-    transition:
-      transform var(--motion-fan),
-      opacity var(--motion-fan-fast),
-      visibility 0s linear var(--motion-fan-duration);
   }
 
-  .fan-panel.open {
-    opacity: 1;
-    visibility: visible;
-    pointer-events: auto;
-    transform: translateX(-50%) translateY(0) scale(1);
-    transition-delay: 0s;
+  h2 {
+    margin: 0 0 0.75rem;
+    font-size: 1rem;
+    font-weight: 650;
   }
 
-  .fan-panel.root {
-    width: max-content;
-    max-width: min(var(--tool-fan-menu-width), calc(100vw - 24px));
-    padding: 0;
-    border: 0;
-    background: transparent;
+  .create-actions {
+    display: grid;
+    gap: 0.5rem;
+  }
+
+  .create-actions :global(.fan-action) {
+    width: 100%;
+    min-width: 0;
+    border-radius: 10px;
+    background: var(--panel-solid);
     box-shadow: none;
     backdrop-filter: none;
   }
 
-  .fan-panel.root.open {
-    pointer-events: none;
-  }
-
-  .fan-panel.root .fan-row--root :global(.fan-action) {
-    min-width: 0;
-    width: 104px;
-    min-height: 44px;
-    padding-inline: 0.4rem;
+  p {
+    margin: 0.75rem 0 0;
+    color: var(--muted);
     font-size: 0.875rem;
-    pointer-events: auto;
+    line-height: 1.45;
   }
 
-  .fan-row {
-    display: flex;
-    align-items: flex-end;
-    justify-content: center;
-    gap: 0.55rem;
-  }
-
-  .fan-row--root .fan-slot {
-    transition: transform var(--motion-fan);
-  }
-
-  .fan-row--root .fan-slot--center {
-    transform: translateY(-10px);
-  }
-
-  .fan-row--branch {
-    align-items: stretch;
-    flex-wrap: wrap;
-  }
-
-  .branch-heading {
-    min-height: 44px;
-    margin-bottom: 0.4rem;
-    display: flex;
-    align-items: center;
-    gap: 0.55rem;
-    color: var(--muted);
-    font-size: 0.8rem;
-    font-weight: 750;
-    letter-spacing: 0.08em;
-    text-transform: uppercase;
-  }
-
-  .branch-back {
-    width: 44px;
-    height: 44px;
-    border: 1px solid var(--panel-border-strong);
-    border-radius: 999px;
-    background: transparent;
-    color: var(--text);
-    font: inherit;
-    cursor: pointer;
-  }
-
-  .branch-back:focus-visible {
-    outline: 3px solid var(--accent);
-    outline-offset: 3px;
-  }
-
-  .branch-note {
-    margin: 0.65rem 0 0;
-    color: var(--muted);
-    font-size: 0.75rem;
-    line-height: 1.35;
-    text-align: center;
-  }
-
-  .count-badge {
-    display: grid;
-    place-items: center;
-    min-width: 1.25rem;
-    height: 1.25rem;
-    margin-left: auto;
-    padding: 0 0.25rem;
-    border-radius: 999px;
-    background: var(--accent);
-    color: var(--bg);
-    font-size: 0.72rem;
-    font-variant-numeric: tabular-nums;
-  }
-
-  @media (min-width: 769px) and (max-width: 900px) {
-    :global(.tool-fan.panel-open) .fan-row--root :global(.fan-action) {
-      min-width: 0;
-      width: 92px;
-      padding-inline: 0.55rem;
-      font-size: 0.78rem;
-    }
-  }
-
-  @media (max-width: 520px) {
-    .fan-panel {
-      width: min(304px, calc(100vw - 16px));
-      padding: 0.6rem;
-    }
-
-    .fan-panel.root {
-      width: max-content;
-      max-width: min(304px, calc(100vw - 16px));
-      padding: 0;
-    }
-
-    .fan-row {
-      gap: 0.35rem;
-    }
-
-    .fan-panel.root .fan-row--root :global(.fan-action) {
-      min-width: 0;
-      width: 92px;
-      padding-inline: 0.55rem;
-      font-size: 0.78rem;
-    }
-
-    .fan-row--branch :global(.fan-action) {
-      flex: 1 1 132px;
-      min-width: 132px;
-    }
-  }
-
-  @media (prefers-reduced-transparency: reduce) {
-    .fan-panel:not(.root) {
-      background-color: var(--panel-solid);
-      backdrop-filter: none;
-    }
-  }
-
-  @media (prefers-reduced-motion: reduce) {
-    .fan-panel,
-    .fan-row--root .fan-slot {
-      transition: none;
+  @media (min-width: 769px) {
+    :global(.tool-fan.panel-open) .create-menu {
+      width: min(
+        var(--tool-fan-menu-width),
+        calc(100vw - var(--context-panel-width) - 24px)
+      );
     }
   }
 </style>

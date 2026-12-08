@@ -120,17 +120,18 @@ test.describe("Farbschema", () => {
           "color-mix(in srgb, var(--wg-surface) 94%, transparent)",
         );
         await page.goto("/map");
-        await page.getByTestId("tool-fan-trigger").click();
-        await expect(page.locator(".fan-panel.root")).toHaveCSS(
+        await expect(page.getByTestId("tool-fan-dock")).toHaveCSS(
           "background-image",
           "none",
         );
-        await page.getByTestId("tool-fan-weave").click();
-        const fan = await expectMaterial(
-          page.locator(".fan-panel"),
-          "var(--panel)",
+        await expect(page.getByTestId("tool-fan-dock")).toHaveCSS(
+          "backdrop-filter",
+          "none",
         );
-        expect(fan.blur).toBe("blur(12px)");
+        await page.getByTestId("tool-fan-weave").click();
+        const fan = page.locator("#tool-fan-actions");
+        await expect(fan).toHaveCSS("background-image", "none");
+        await expect(fan).toHaveCSS("backdrop-filter", "none");
         await expect(page.getByTestId("tool-fan-create-node")).toHaveCSS(
           "background-image",
           "none",
@@ -730,10 +731,9 @@ test.describe("Farbschema", () => {
     await page.goto("/map");
 
     await expectReadableSurface(
-      page.getByTestId("tool-fan-trigger"),
-      "Werkzeugauslöser",
+      page.getByTestId("tool-fan-dock"),
+      "Aktionsdock",
     );
-    await page.getByTestId("tool-fan-trigger").click();
     await expectReadableSurface(
       page.getByTestId("tool-fan-find"),
       "Werkzeugaktion",
@@ -746,7 +746,6 @@ test.describe("Farbschema", () => {
     );
     await page.getByRole("button", { name: "Finden schließen" }).click();
 
-    await page.getByTestId("tool-fan-trigger").click();
     await page.getByTestId("tool-fan-map-content").click();
     await expectReadableSurface(
       page.getByTestId("filter-overlay"),

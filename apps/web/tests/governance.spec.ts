@@ -220,7 +220,7 @@ test("the map drops the Governance fan while the canonical governance filters st
   await page.goto("/map");
 
   await expect(page.getByTestId("governance-fan-trigger")).toHaveCount(0);
-  await page.getByTestId("tool-fan-trigger").click();
+  await page.getByTestId("tool-fan-weave").click();
   await expect(page.getByTestId("tool-fan")).toHaveAttribute(
     "data-expanded",
     "true",
@@ -607,7 +607,6 @@ test("a guest reaches the Weber application as a distinct weaving action", async
     deferListResponse: true,
   });
   await page.goto("/map");
-  await page.getByTestId("tool-fan-trigger").click();
   await page.getByTestId("tool-fan-weave").click();
   const applicationAction = page.getByTestId("tool-fan-create-proposal");
   await expect(applicationAction).toHaveAttribute(
@@ -895,11 +894,14 @@ test("Weber veto opens the second phase and voting uses yes greater than no with
   const veto = governance.requests.find((entry) =>
     entry.pathname.endsWith("/veto"),
   );
-  const vote = governance.requests.find((entry) =>
-    entry.pathname.endsWith("/vote"),
-  );
   expect(veto?.body).toEqual({
     reason: "Bitte die offene Verantwortungsfrage zuerst klären.",
   });
-  expect(vote?.body).toEqual({ choice: "ja" });
+  await expect
+    .poll(
+      () =>
+        governance.requests.find((entry) => entry.pathname.endsWith("/vote"))
+          ?.body,
+    )
+    .toEqual({ choice: "ja" });
 });

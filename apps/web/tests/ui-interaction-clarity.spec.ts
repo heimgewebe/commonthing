@@ -50,13 +50,10 @@ test.describe("Interaction Clarity & State Feedback", () => {
     await expect(panel).toBeVisible();
   });
 
-  test("Weben is an explicit branch and reports active composition after reopening", async ({
-    page,
-  }) => {
+  test("Erstellen reports active composition directly", async ({ page }) => {
     await activateToolFanAction(page, "weave");
     await expect(page.getByTestId("context-panel")).toBeVisible();
 
-    await page.getByTestId("tool-fan-trigger").click();
     await expect(page.getByTestId("tool-fan-weave")).toHaveAttribute(
       "aria-pressed",
       "true",
@@ -83,45 +80,41 @@ test.describe("Interaction Clarity & State Feedback", () => {
     await expect(page).toHaveURL(/\/settings#meine-garnrolle$/);
   });
 
-  test("focus does not return to the tool fan trigger when entering komposition from Finden", async ({
+  test("focus does not return to the lens trigger when entering komposition from Finden", async ({
     page,
   }) => {
-    const trigger = page.getByTestId("tool-fan-trigger");
+    const trigger = page.getByTestId("tool-fan-find");
 
-    // Open search overlay (sets restore target to the tool fan trigger)
+    // Open search overlay (sets restore target to the lens trigger)
     await trigger.click();
-    await page.getByTestId("tool-fan-find").click();
     const searchOverlay = page.locator('[data-testid="search-overlay"]');
     await expect(searchOverlay).toBeVisible();
 
     // Trigger "Weben" — suppressNextRestore should prevent focus restore
-    await trigger.click();
     await page.getByTestId("tool-fan-weave").click();
     await page.getByTestId("tool-fan-create-node").click();
     await expect(searchOverlay).toHaveCount(0);
 
-    // Focus must NOT be on the tool fan trigger
+    // Focus must NOT be on the lens trigger
     await expect(trigger).not.toBeFocused();
   });
 
-  test("focus does not return to the tool fan trigger when entering komposition from Sicht", async ({
+  test("focus does not return to the lens trigger when entering komposition from Sicht", async ({
     page,
   }) => {
-    const trigger = page.getByTestId("tool-fan-trigger");
+    const trigger = page.getByTestId("tool-fan-map-content");
 
-    // Open filter overlay (sets restore target to the tool fan trigger)
+    // Open filter overlay (sets restore target to the lens trigger)
     await trigger.click();
-    await page.getByTestId("tool-fan-map-content").click();
     const filterOverlay = page.locator('[data-testid="filter-overlay"]');
     await expect(filterOverlay).toBeVisible();
 
     // Trigger "Weben" — suppressNextRestore should prevent focus restore
-    await trigger.click();
     await page.getByTestId("tool-fan-weave").click();
     await page.getByTestId("tool-fan-create-node").click();
     await expect(filterOverlay).toHaveCount(0);
 
-    // Focus must NOT be on the tool fan trigger
+    // Focus must NOT be on the lens trigger
     await expect(trigger).not.toBeFocused();
   });
 });

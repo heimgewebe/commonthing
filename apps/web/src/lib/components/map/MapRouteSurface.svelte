@@ -82,6 +82,15 @@
     height: 44px;
   }
 
+  /* Narrow maps reserve the bottom for the action dock and attribution.
+   * Keep native zoom controls accessible below the toolbar. */
+  @media (max-width: 520px) {
+    #map:not(.panel-open) :global(.maplibregl-ctrl-bottom-right) {
+      top: calc(env(safe-area-inset-top) + var(--toolbar-offset) + 8px);
+      bottom: auto !important;
+    }
+  }
+
   @media (min-width: 769px) {
     #map.panel-open :global(.maplibregl-ctrl-bottom-right) {
       right: calc(

@@ -14,7 +14,6 @@ export async function activateToolFanAction(
   page: Page,
   action: ToolFanAction,
 ): Promise<void> {
-  await page.getByTestId("tool-fan-trigger").click();
   await page.getByTestId(TOOL_FAN_TEST_ID[action]).click();
   if (action === "weave") {
     await page.getByTestId(TOOL_FAN_TEST_ID.createNode).click();

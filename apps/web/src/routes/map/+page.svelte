@@ -301,9 +301,7 @@
     const toolObstacle =
       toolFan?.dataset.expanded === "true"
         ? document.getElementById("tool-fan-actions")
-        : document.querySelector<HTMLElement>(
-            '[data-testid="tool-fan-trigger"]',
-          );
+        : document.querySelector<HTMLElement>('[data-testid="tool-fan-dock"]');
     const toolRect = toolObstacle?.getBoundingClientRect();
     if (toolRect && toolRect.height > 0) {
       bottom = Math.min(bottom, toolRect.top - mapRect.top - edgeInset);
@@ -1489,7 +1487,6 @@
     $contextPanelOpen;
     $isFilterOpen;
     $mapChrome.toolFanOpen;
-    $mapChrome.toolFanBranch;
     $mapChrome.attentionOverflowOpen;
     $mapChrome.attentionCardOpen;
     if (map) tick().then(refreshSearchViewportObservers);

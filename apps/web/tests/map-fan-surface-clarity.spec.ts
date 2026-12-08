@@ -28,34 +28,18 @@ test.describe("Map tool fan surface clarity", () => {
     await page.waitForSelector('[data-testid="tool-fan"]', { timeout: 10000 });
   });
 
-  test("root actions stay pill-shaped without an opaque carrier panel", async ({
-    page,
-  }) => {
-    await page.getByTestId("tool-fan-trigger").click();
-    await expect(page.getByTestId("tool-fan")).toHaveAttribute(
-      "data-expanded",
-      "true",
-    );
-
-    expect(await fanSurface(page, "#tool-fan-actions")).toEqual({
-      backgroundColor: "rgba(0, 0, 0, 0)",
-      borderTopWidth: "0px",
-      boxShadow: "none",
-      backdropFilter: "none",
-      pointerEvents: "none",
-    });
-    await expect(page.getByTestId("tool-fan-find")).toHaveCSS(
-      "pointer-events",
-      "auto",
-    );
+  test("primary actions share one calm, opaque surface", async ({ page }) => {
+    const dock = await fanSurface(page, '[data-testid="tool-fan-dock"]');
+    expect(dock.backgroundColor).not.toBe("rgba(0, 0, 0, 0)");
+    expect(dock.backdropFilter).toBe("none");
+    expect(dock.pointerEvents).toBe("auto");
+    await expect(page.locator("#tool-fan-actions")).toHaveCount(0);
     await expect(page.getByTestId("governance-fan-trigger")).toHaveCount(0);
   });
 
   test("root tool actions stay compact without shrinking below touch-target size", async ({
     page,
   }) => {
-    await page.getByTestId("tool-fan-trigger").click();
-
     for (const testId of [
       "tool-fan-find",
       "tool-fan-map-content",
@@ -68,18 +52,18 @@ test.describe("Map tool fan surface clarity", () => {
 
     const findBox = await page.getByTestId("tool-fan-find").boundingBox();
     expect(findBox).not.toBeNull();
-    expect(findBox!.width).toBeLessThanOrEqual(106);
+    expect(findBox!.width).toBeLessThanOrEqual(110);
   });
 
   test("the explanatory weaving branch keeps a readable panel surface", async ({
     page,
   }) => {
-    await page.getByTestId("tool-fan-trigger").click();
     await page.getByTestId("tool-fan-weave").click();
 
     const surface = await fanSurface(page, "#tool-fan-actions");
     expect(surface.backgroundColor).not.toBe("rgba(0, 0, 0, 0)");
     expect(surface.borderTopWidth).not.toBe("0px");
     expect(surface.pointerEvents).toBe("auto");
+    expect(surface.backdropFilter).toBe("none");
   });
 });

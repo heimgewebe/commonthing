@@ -383,7 +383,6 @@ test.describe("Komposition Flow (gast/anonymous)", () => {
   }) => {
     await gotoMapAs(page, { authenticated: false, role: "gast" });
 
-    await page.getByTestId("tool-fan-trigger").click();
     const weave = page.getByTestId("tool-fan-weave");
     await expect(weave).toBeDisabled();
     await expect(weave).toHaveAttribute(

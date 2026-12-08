@@ -376,7 +376,7 @@ test.describe("Sicht mode", () => {
   });
 
   test("Case D: Focus management for Sicht", async ({ page }) => {
-    const trigger = page.getByTestId("tool-fan-trigger");
+    const trigger = page.getByTestId("tool-fan-map-content");
 
     // Open Sicht
     await activateToolFanAction(page, "sight");

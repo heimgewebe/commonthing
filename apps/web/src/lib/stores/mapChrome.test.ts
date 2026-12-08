@@ -1,12 +1,11 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import { get } from "svelte/store";
 import {
-  TOOL_FAN_BRANCH,
   closeMapFans,
+  closeToolFan,
   mapChrome,
   setAttentionCardOpen,
   setAttentionOverflowOpen,
-  showToolFanBranch,
   toggleToolFan,
 } from "./mapChrome";
 
@@ -17,7 +16,6 @@ describe("mapChrome", () => {
     toggleToolFan();
     expect(get(mapChrome)).toEqual({
       toolFanOpen: true,
-      toolFanBranch: TOOL_FAN_BRANCH.root,
       attentionOverflowOpen: false,
       attentionCardOpen: false,
     });
@@ -25,7 +23,6 @@ describe("mapChrome", () => {
     toggleToolFan();
     expect(get(mapChrome)).toEqual({
       toolFanOpen: false,
-      toolFanBranch: TOOL_FAN_BRANCH.root,
       attentionOverflowOpen: false,
       attentionCardOpen: false,
     });
@@ -36,7 +33,6 @@ describe("mapChrome", () => {
     toggleToolFan();
     expect(get(mapChrome)).toEqual({
       toolFanOpen: true,
-      toolFanBranch: TOOL_FAN_BRANCH.root,
       attentionOverflowOpen: true,
       attentionCardOpen: false,
     });
@@ -49,16 +45,14 @@ describe("mapChrome", () => {
     expect(get(mapChrome).attentionCardOpen).toBe(false);
   });
 
-  it("resets the weaving branch whenever the tool fan closes", () => {
-    showToolFanBranch(TOOL_FAN_BRANCH.weave);
-    expect(get(mapChrome).toolFanBranch).toBe(TOOL_FAN_BRANCH.weave);
-
+  it("closing creation preserves independent attention state", () => {
     toggleToolFan();
+    setAttentionCardOpen(true);
+    closeToolFan();
     expect(get(mapChrome)).toEqual({
       toolFanOpen: false,
-      toolFanBranch: TOOL_FAN_BRANCH.root,
       attentionOverflowOpen: false,
-      attentionCardOpen: false,
+      attentionCardOpen: true,
     });
   });
 });

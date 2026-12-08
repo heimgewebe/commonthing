@@ -135,13 +135,12 @@
             "required_selectors": [
               "canvas.maplibregl-canvas",
               ".map-marker",
-              "[data-testid=\"tool-fan-trigger\"]"
+              "[data-testid=\"tool-fan-find\"]"
             ],
             "timeout_ms": 10000
           },
           "interaction": {
             "test_ids": [
-              "tool-fan-trigger",
               "tool-fan-find"
             ],
             "expected_test_id": "search-overlay",

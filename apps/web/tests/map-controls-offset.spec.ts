@@ -35,7 +35,7 @@ test.describe("MapLibre control placement", () => {
   }) => {
     const zoom = page.locator(".maplibregl-ctrl-bottom-right").first();
     const attribution = page.locator(".maplibregl-ctrl-bottom-left").first();
-    const trigger = page.getByTestId("tool-fan-trigger");
+    const trigger = page.getByTestId("tool-fan-dock");
     const [zoomBox, attributionBox, triggerBox] = await Promise.all([
       zoom.boundingBox(),
       attribution.boundingBox(),
@@ -62,7 +62,7 @@ test.describe("MapLibre control placement", () => {
     const baselineZoom = await zoom.boundingBox();
     const baselineAttribution = await attribution.boundingBox();
 
-    await page.getByTestId("tool-fan-trigger").click();
+    await page.getByTestId("tool-fan-weave").click();
     await expect(page.getByTestId("tool-fan")).toHaveAttribute(
       "data-expanded",
       "true",
@@ -73,7 +73,6 @@ test.describe("MapLibre control placement", () => {
 
   test("fan branches and controls do not overlap", async ({ page }) => {
     await page.emulateMedia({ reducedMotion: "reduce" });
-    await page.getByTestId("tool-fan-trigger").click();
 
     const controlBoxes = await Promise.all([
       page.locator(".maplibregl-ctrl-bottom-right").first().boundingBox(),
@@ -131,7 +130,7 @@ test.describe("MapLibre control placement", () => {
     const panelBox = await page.getByTestId("context-panel").boundingBox();
     expect(panelBox).not.toBeNull();
 
-    await page.getByTestId("tool-fan-trigger").click();
+    await page.getByTestId("tool-fan-weave").click();
     const toolMenuBox = await page.locator("#tool-fan-actions").boundingBox();
     expect(toolMenuBox).not.toBeNull();
     expect(toolMenuBox!.x).toBeGreaterThanOrEqual(0);
@@ -148,7 +147,6 @@ test.describe("MapLibre control placement", () => {
     const panel = page.getByTestId("context-panel");
     await expect(panel).toBeVisible();
 
-    await page.getByTestId("tool-fan-trigger").click();
     await page.getByTestId("tool-fan-map-content").click();
     const lens = page.getByTestId("filter-overlay");
     await expect(lens).toBeVisible();
@@ -182,6 +180,27 @@ test.describe("MapLibre control placement", () => {
         Math.abs(panelBox!.width - expectedPanelWidth),
         `expected ${expectedPanelWidth}px context panel at ${viewportWidth}px viewport`,
       ).toBeLessThanOrEqual(2);
+    });
+  }
+
+  for (const width of [320, 390]) {
+    test(`mobile action dock leaves native map controls clear at ${width}px`, async ({
+      page,
+    }) => {
+      await page.setViewportSize({ width, height: 640 });
+      const dock = await page.getByTestId("tool-fan-dock").boundingBox();
+      expect(dock).not.toBeNull();
+      for (const selector of [
+        ".maplibregl-ctrl-bottom-right",
+        ".maplibregl-ctrl-bottom-left",
+      ]) {
+        const control = await page.locator(selector).first().boundingBox();
+        expect(control).not.toBeNull();
+        expect(
+          overlap(control!, dock!),
+          `${selector}: ${JSON.stringify(control)} overlaps dock ${JSON.stringify(dock)}`,
+        ).toBe(false);
+      }
     });
   }
 
