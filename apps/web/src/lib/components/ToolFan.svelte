@@ -224,7 +224,9 @@
     font-variant-numeric: tabular-nums;
   }
 
-  @media (max-width: 520px) {
+  /* The attribution stays below the dock until the full map is wide
+     enough to keep both corner controls beside it. */
+  @media (max-width: 768px) {
     .tool-fan {
       bottom: calc(42px + var(--tool-fan-edge) + env(safe-area-inset-bottom));
     }
@@ -239,11 +241,13 @@
   @media (min-width: 769px) {
     .tool-fan.panel-open {
       left: calc((100vw - var(--context-panel-width)) / 2);
-      width: min(330px, calc(100vw - var(--context-panel-width) - 24px));
+      /* Leave room for the native zoom control in the remaining map,
+         even just above the mobile focus-panel breakpoint. */
+      width: min(330px, calc(100vw - var(--context-panel-width) - 148px));
     }
   }
 
-  @media (min-width: 769px) and (max-width: 950px) {
+  @media (min-width: 769px) and (max-width: 1040px) {
     .tool-fan.panel-open {
       bottom: calc(42px + var(--tool-fan-edge) + env(safe-area-inset-bottom));
     }

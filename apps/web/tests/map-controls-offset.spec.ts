@@ -177,26 +177,64 @@ test.describe("MapLibre control placement", () => {
     });
   }
 
-  for (const width of [320, 390]) {
-    test(`mobile action dock leaves native map controls clear at ${width}px`, async ({
-      page,
-    }) => {
-      await page.setViewportSize({ width, height: 640 });
-      const dock = await page.getByTestId("tool-fan-dock").boundingBox();
-      expect(dock).not.toBeNull();
-      for (const selector of [
-        ".maplibregl-ctrl-bottom-right",
-        ".maplibregl-ctrl-bottom-left",
-      ]) {
-        const control = await page.locator(selector).first().boundingBox();
-        expect(control).not.toBeNull();
-        expect(
-          overlap(control!, dock!),
-          `${selector}: ${JSON.stringify(control)} overlaps dock ${JSON.stringify(dock)}`,
-        ).toBe(false);
-      }
-    });
+  async function expectDockClear(
+    page: import("@playwright/test").Page,
+    width: number,
+  ) {
+    const dock = await page.getByTestId("tool-fan-dock").boundingBox();
+    expect(dock, "dock must be visible at " + width).not.toBeNull();
+    for (const selector of [
+      ".maplibregl-ctrl-bottom-right",
+      ".maplibregl-ctrl-attrib",
+    ]) {
+      const control = await page.locator(selector).first().boundingBox();
+      expect(control, selector).not.toBeNull();
+      expect(control!.width, selector).toBeGreaterThan(0);
+      expect(control!.height, selector).toBeGreaterThan(0);
+      expect(
+        overlap(control!, dock!),
+        width +
+          "px: " +
+          selector +
+          " " +
+          JSON.stringify(control) +
+          " overlaps dock " +
+          JSON.stringify(dock),
+      ).toBe(false);
+    }
+    const panel = page.getByTestId("context-panel");
+    if (await panel.count()) {
+      const panelBox = await panel.boundingBox();
+      expect(panelBox).not.toBeNull();
+      expect(overlap(panelBox!, dock!), "dock overlaps context panel").toBe(
+        false,
+      );
+    }
   }
+
+  test("action dock leaves native controls clear across viewport breakpoints", async ({
+    page,
+  }) => {
+    await page.emulateMedia({ reducedMotion: "reduce" });
+    for (const width of [
+      320, 390, 520, 521, 600, 640, 641, 768, 769, 820, 1280,
+    ]) {
+      await page.setViewportSize({ width, height: 800 });
+      await expectDockClear(page, width);
+    }
+  });
+
+  test("focused desktop dock leaves room for attribution and zoom", async ({
+    page,
+  }) => {
+    await page.emulateMedia({ reducedMotion: "reduce" });
+    await page.locator(".map-marker").first().click();
+    await expect(page.getByTestId("context-panel")).toBeVisible();
+    for (const width of [769, 780, 800, 950, 951, 1024, 1040, 1041, 1280]) {
+      await page.setViewportSize({ width, height: 800 });
+      await expectDockClear(page, width);
+    }
+  });
 
   test("mobile focus sheet moves both corner controls above the sheet", async ({
     page,
