@@ -295,13 +295,9 @@
       top = Math.max(top, filterRect.bottom - mapRect.top + edgeInset);
     }
 
-    const toolFan = document.querySelector<HTMLElement>(
-      '[data-testid="tool-fan"]',
+    const toolObstacle = document.querySelector<HTMLElement>(
+      '[data-testid="tool-fan-dock"]',
     );
-    const toolObstacle =
-      toolFan?.dataset.expanded === "true"
-        ? document.getElementById("tool-fan-actions")
-        : document.querySelector<HTMLElement>('[data-testid="tool-fan-dock"]');
     const toolRect = toolObstacle?.getBoundingClientRect();
     if (toolRect && toolRect.height > 0) {
       bottom = Math.min(bottom, toolRect.top - mapRect.top - edgeInset);
@@ -341,7 +337,6 @@
       '[data-testid="attention-overflow-menu"]',
       '[data-testid="attention-card"]',
       '[data-testid="tool-fan"]',
-      "#tool-fan-actions",
       '[data-testid="context-panel"]',
     ]) {
       const element = document.querySelector<HTMLElement>(selector);
@@ -1486,7 +1481,6 @@
     $isSearchOpen;
     $contextPanelOpen;
     $isFilterOpen;
-    $mapChrome.toolFanOpen;
     $mapChrome.attentionOverflowOpen;
     $mapChrome.attentionCardOpen;
     if (map) tick().then(refreshSearchViewportObservers);

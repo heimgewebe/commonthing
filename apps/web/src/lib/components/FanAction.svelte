@@ -5,8 +5,6 @@
     testId: string;
     href?: string | null;
     active?: boolean | undefined;
-    expanded?: boolean;
-    controls?: string;
     disabled?: boolean;
     tabIndex?: number;
     ariaLabel?: string | undefined;
@@ -21,8 +19,6 @@
     testId,
     href = null,
     active = undefined,
-    expanded = undefined,
-    controls = undefined,
     disabled = false,
     tabIndex = 0,
     ariaLabel = undefined,
@@ -56,8 +52,6 @@
     data-testid={testId}
     aria-label={ariaLabel}
     aria-pressed={active === undefined ? undefined : active}
-    aria-expanded={expanded}
-    aria-controls={controls}
     {disabled}
     tabindex={tabIndex}
     {title}

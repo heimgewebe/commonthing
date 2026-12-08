@@ -50,7 +50,7 @@ test.describe("Interaction Clarity & State Feedback", () => {
     await expect(panel).toBeVisible();
   });
 
-  test("Erstellen reports active composition directly", async ({ page }) => {
+  test("Beitragen reports active composition directly", async ({ page }) => {
     await activateToolFanAction(page, "weave");
     await expect(page.getByTestId("context-panel")).toBeVisible();
 
@@ -92,7 +92,6 @@ test.describe("Interaction Clarity & State Feedback", () => {
 
     // Trigger "Weben" — suppressNextRestore should prevent focus restore
     await page.getByTestId("tool-fan-weave").click();
-    await page.getByTestId("tool-fan-create-node").click();
     await expect(searchOverlay).toHaveCount(0);
 
     // Focus must NOT be on the lens trigger
@@ -111,7 +110,6 @@ test.describe("Interaction Clarity & State Feedback", () => {
 
     // Trigger "Weben" — suppressNextRestore should prevent focus restore
     await page.getByTestId("tool-fan-weave").click();
-    await page.getByTestId("tool-fan-create-node").click();
     await expect(filterOverlay).toHaveCount(0);
 
     // Focus must NOT be on the lens trigger

@@ -105,22 +105,17 @@ Das kompakte, schwebende Aktionsdock macht drei stabile Hauptaktionen direkt sic
 
 - **Suchen** öffnet die Suchlinse;
 - **Filter** öffnet die Auswahl der sichtbaren Kartenarten und zeigt aktive Filter auch bei geschlossener Linse an;
-- **Erstellen** öffnet eine einzige, nichtmodale Auswahl realer Webungsaktionen.
+- **Beitragen** öffnet für angemeldete Accounts direkt die Knotenerstellung im Fokuspanel; nicht angemeldete Besucher werden zur vorhandenen Anmeldung geführt. Während eine Anmeldung noch ungeklärt ist, bleibt eine nicht bestätigte Schreibhandlung gesperrt.
 
-Die Aktionsleiste ersetzt den früheren vorgeschalteten Wurzelknopf. Sie ist kein zusätzlicher globaler UI-Zustand. Nur die Erstellen-Auswahl besitzt einen eigenen lokalen Offen-Zustand.
-
-Die Erstellen-Auswahl bietet im aktuellen Produktstand:
-
-- **Eintrag erstellen** (Knoten knüpfen) für jeden angemeldeten Account;
-- **Weberstatus beantragen** für Gäste als direkter Einstieg in den produktiv vorhandenen Weberantrag.
+Das Dock besitzt keinen eigenen Offen- oder Verzweigungszustand. Ein bereits begonnener Entwurf wird durch erneutes Betätigen von Beitragen nicht ersetzt. Die Garnrollenplatzierung bleibt geschützt. Der Weberantrag ist über die vorhandene Gast-Rollenanzeige und den Fachraum Anträge erreichbar.
 
 Gäste können eigene Knoten im Fokuspanel bearbeiten. An fremden oder historisch
 eigentümerlosen Knoten bleibt der Bearbeitungstab verborgen; Weber und
 Administratoren erhalten dort die gemeinschaftliche Pflegeaktion.
 
-Weitere Antragstypen dürfen erst erscheinen, wenn ihr Serververtrag tatsächlich produktiv ist. Eine deaktivierte oder beschriftete Oberfläche darf keine nicht vorhandene Schreibfähigkeit vortäuschen. Rollenabhängige Berechtigungen verschieben die drei Hauptaktionen nicht.
+Weitere Antragstypen dürfen erst erscheinen, wenn ihr Serververtrag tatsächlich produktiv ist. Rollenabhängige Berechtigungen verschieben die drei Hauptaktionen nicht.
 
-Die Erstellen-Auswahl schließt durch erneutes Betätigen, Escape, Fokuswechsel nach außen, Auswahl außerhalb oder Öffnen einer Kartenlinse. Sie hält den Tastaturfokus nicht gefangen. Beim Schließen per Escape kehrt der Fokus zu Erstellen zurück; Suche und Filter stellen den Fokus auf ihr eigenes Auslöseelement zurück. Auf kleinen Bildschirmen erhält die Kartenattribution einen eigenen freien Bereich unter dem Dock; ein geöffnetes mobiles Fokuspanel hat Vorrang.
+Suche und Filter stellen beim Schließen den Fokus auf ihr eigenes Auslöseelement zurück. Beim Wechsel in die Komposition wird die Fokuswiederherstellung der geschlossenen Linse unterdrückt. Auf kleinen Bildschirmen erhält die Kartenattribution einen freien Bereich unter dem Dock; ein geöffnetes mobiles Fokuspanel hat Vorrang.
 
 ## Aufmerksamkeit und Governance
 
@@ -162,7 +157,7 @@ Allgemeine Governance-Navigation ist keine persönliche Aufmerksamkeit. Die Voll
 - Gespräche mit tatsächlichen Beiträgen;
 - laufende Abstimmungen.
 
-Das Stellen eines Antrags bleibt eine Webungsaktion im Aktionsdock beziehungsweise im passenden Fachraum. Ein zusätzlicher Governancefächer in der Kartenmitte ist nicht Teil der kanonischen Chrome.
+Das Stellen eines Antrags bleibt eine Webungsaktion im passenden Fachraum. Ein zusätzlicher Governancefächer in der Kartenmitte ist nicht Teil der kanonischen Chrome.
 
 ## Kartenlinsen
 

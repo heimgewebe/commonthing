@@ -55,15 +55,14 @@ test.describe("Map tool fan surface clarity", () => {
     expect(findBox!.width).toBeLessThanOrEqual(110);
   });
 
-  test("the explanatory weaving branch keeps a readable panel surface", async ({
+  test("contributing opens the existing focus panel directly", async ({
     page,
   }) => {
     await page.getByTestId("tool-fan-weave").click();
-
-    const surface = await fanSurface(page, "#tool-fan-actions");
-    expect(surface.backgroundColor).not.toBe("rgba(0, 0, 0, 0)");
-    expect(surface.borderTopWidth).not.toBe("0px");
-    expect(surface.pointerEvents).toBe("auto");
-    expect(surface.backdropFilter).toBe("none");
+    await expect(page.getByTestId("context-panel")).toBeVisible();
+    await expect(page.locator("#tool-fan-actions")).toHaveCount(0);
+    await expect(
+      page.getByTestId("context-panel").locator("#title"),
+    ).toBeFocused();
   });
 });

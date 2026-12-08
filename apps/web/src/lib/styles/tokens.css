@@ -24,8 +24,6 @@
   --context-panel-width: clamp(320px, 30vw, 400px);
   --tool-fan-size: 52px;
   --tool-fan-edge: 16px;
-  --tool-fan-menu-gap: 12px;
-  --tool-fan-menu-width: 390px;
   --map-control-edge: 12px;
   --motion-ui-duration: 250ms;
   --motion-fan-duration: 180ms;

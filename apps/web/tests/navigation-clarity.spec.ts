@@ -74,7 +74,7 @@ test("Hauptmenü führt verständlich zu Kartenfunktionen und Seiten", async ({
   await expect(page.getByTestId("tool-fan-map-content")).toContainText(
     "Filter",
   );
-  await expect(page.getByTestId("tool-fan-weave")).toContainText("Erstellen");
+  await expect(page.getByTestId("tool-fan-weave")).toContainText("Beitragen");
 });
 
 for (const [width, height] of [

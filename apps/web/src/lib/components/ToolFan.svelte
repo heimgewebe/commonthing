@@ -1,7 +1,6 @@
 <script lang="ts">
   import { tick } from "svelte";
   import FanAction from "./FanAction.svelte";
-  import ToolFanMenu from "./ToolFanMenu.svelte";
   import {
     contextPanelOpen,
     systemState,
@@ -19,11 +18,6 @@
     toggleFilterExclusive,
   } from "$lib/stores/overlayManager";
   import {
-    mapChrome,
-    toggleToolFan,
-    closeToolFan as closeToolFanState,
-  } from "$lib/stores/mapChrome";
-  import {
     setRestoreTarget,
     suppressNextRestore,
   } from "$lib/utils/focusManager";
@@ -31,11 +25,13 @@
 
   let fanEl: HTMLDivElement | undefined = $state();
 
-  let open = $derived($mapChrome.toolFanOpen);
   let canCreateNode = $derived($authStore.authenticated);
-  let canCreateProposal = $derived(
-    $authStore.authenticated && $authStore.role === "gast",
+  let needsLogin = $derived($authStore.state === "unauthenticated");
+  let creatingNode = $derived($kompositionDraft?.mode === "new-knoten");
+  let placingGarnrolle = $derived(
+    $kompositionDraft?.mode === "place-garnrolle",
   );
+  let restoreAfterComposition = false;
 
   function actionElement(testId: string): HTMLElement | undefined {
     return (
@@ -55,85 +51,56 @@
     }
   }
 
-  function closeFan(restoreFocus = false): void {
-    if (!open) return;
-    closeToolFanState();
-    if (restoreFocus)
-      void tick().then(() => actionElement("tool-fan-weave")?.focus());
-  }
-
   function onFind(): void {
     const target = actionElement("tool-fan-find");
     if (target) setRestoreTarget("search", target);
-    closeFan();
     toggleSearchExclusive();
   }
 
   function onMapContent(): void {
     const target = actionElement("tool-fan-map-content");
     if (target) setRestoreTarget("filter", target);
-    closeFan();
     toggleFilterExclusive();
   }
 
-  function toggleCreateMenu(): void {
-    if (!canCreateNode) return;
-    if (open) {
-      closeFan();
+  function onCreateNode(): void {
+    if (!canCreateNode || placingGarnrolle) return;
+    closeLensesWithoutRestore();
+    // Repeated activation must not discard an existing draft.
+    if (creatingNode) {
+      void tick().then(() =>
+        document
+          .querySelector<HTMLElement>('[data-testid="context-panel"] #title')
+          ?.focus(),
+      );
       return;
     }
-    closeLensesWithoutRestore();
-    toggleToolFan();
-    void tick().then(() => actionElement("tool-fan-create-node")?.focus());
-  }
-
-  function onCreateNode(): void {
-    if (!canCreateNode) return;
-    closeLensesWithoutRestore();
-    closeToolFanState();
+    restoreAfterComposition = true;
     enterKomposition({ mode: "new-knoten", source: "tool-fan" });
   }
 
-  function handleWindowPointerDown(event: PointerEvent): void {
-    if (open && fanEl && !fanEl.contains(event.target as Node)) closeFan();
-  }
-
-  function handleWindowKeydown(event: KeyboardEvent): void {
-    if (!open || event.defaultPrevented || event.repeat) return;
-    if (event.key === "Escape") {
-      event.preventDefault();
-      closeFan(true);
-    }
-  }
-
-  function handleFocusOut(event: FocusEvent): void {
-    if (!open) return;
-    const next = event.relatedTarget as Node | null;
-    if (next && fanEl?.contains(next)) return;
-    void tick().then(() => {
-      if (open && fanEl && !fanEl.contains(document.activeElement)) closeFan();
-    });
-  }
-
-  // Auth changes must not leave a stale creation popover accessible.
   $effect(() => {
-    if (!canCreateNode && open) closeToolFanState();
+    if ($systemState === "navigation" && restoreAfterComposition) {
+      restoreAfterComposition = false;
+      void tick().then(() => {
+        if (
+          $systemState === "navigation" &&
+          document.activeElement === document.body
+        )
+          actionElement("tool-fan-weave")?.focus();
+      });
+    } else if ($systemState === "fokus") {
+      restoreAfterComposition = false;
+    }
   });
 </script>
-
-<svelte:window
-  onpointerdown={handleWindowPointerDown}
-  onkeydown={handleWindowKeydown}
-/>
 
 <div
   class="tool-fan"
   class:panel-open={$contextPanelOpen}
-  class:placing-garnrolle={$kompositionDraft?.mode === "place-garnrolle"}
+  class:placing-garnrolle={placingGarnrolle}
   bind:this={fanEl}
   data-testid="tool-fan"
-  data-expanded={open ? "true" : "false"}
-  onfocusout={handleFocusOut}
 >
   <div
     class="action-dock"
@@ -164,29 +131,17 @@
       {/if}
     </FanAction>
     <FanAction
-      label="Erstellen"
+      label="Beitragen"
       symbol="+"
       testId="tool-fan-weave"
-      active={$systemState === "komposition"}
-      expanded={canCreateNode ? open : undefined}
-      controls={open ? "tool-fan-actions" : undefined}
-      disabled={!canCreateNode}
-      ariaLabel={canCreateNode
-        ? undefined
-        : "Erstellen – Anmeldung erforderlich"}
-      title={canCreateNode
-        ? "Eintrag oder Antrag erstellen"
-        : "Zum Erstellen ist eine Anmeldung erforderlich"}
-      onclick={toggleCreateMenu}
+      active={creatingNode}
+      href={needsLogin ? "/login" : null}
+      disabled={placingGarnrolle || (!canCreateNode && !needsLogin)}
+      ariaLabel={needsLogin ? "Beitragen – zuerst anmelden" : undefined}
+      title={needsLogin ? "Zum Beitragen anmelden" : "Eintrag erstellen"}
+      onclick={onCreateNode}
     />
   </div>
-  <ToolFanMenu
-    {open}
-    {canCreateNode}
-    {canCreateProposal}
-    on:createNode={onCreateNode}
-    on:close={() => closeToolFanState()}
-  />
 </div>
 
 <style>
@@ -229,8 +184,7 @@
     font-weight: 600;
   }
 
-  .action-dock :global(.fan-action.active),
-  .action-dock :global(.fan-action[aria-expanded="true"]) {
+  .action-dock :global(.fan-action.active) {
     border-color: var(--accent);
     background: var(--accent-soft);
   }
@@ -242,6 +196,19 @@
   .action-dock
     :global(.fan-action[data-testid="tool-fan-weave"]:not(:disabled)) {
     border-color: var(--accent);
+    background: var(--accent);
+    color: var(--bg);
+  }
+
+  .action-dock
+    :global(
+      .fan-action[data-testid="tool-fan-weave"]:not(:disabled) .fan-symbol
+    ) {
+    color: var(--bg);
+  }
+
+  .action-dock :global(.fan-action[data-testid="tool-fan-weave"].active) {
+    box-shadow: inset 0 0 0 2px var(--bg);
   }
 
   .count-badge {

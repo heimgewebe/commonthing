@@ -1,4 +1,4 @@
-import { test, expect, type Page } from "@playwright/test";
+import { test, expect } from "@playwright/test";
 import { mockApiResponses } from "./fixtures/mockApi";
 
 const ROOT_ACTIONS = [
@@ -7,14 +7,6 @@ const ROOT_ACTIONS = [
   "tool-fan-weave",
 ] as const;
 
-async function openCreation(page: Page) {
-  await page.getByTestId("tool-fan-weave").click();
-  await expect(page.getByTestId("tool-fan-weave")).toHaveAttribute(
-    "aria-expanded",
-    "true",
-  );
-}
-
 test.describe("Direct map action dock", () => {
   test.beforeEach(async ({ page }) => {
     await mockApiResponses(page, {
@@ -22,6 +14,11 @@ test.describe("Direct map action dock", () => {
     });
     await page.goto("/map");
     await expect(page.getByTestId("tool-fan-dock")).toBeVisible();
+    await expect(page.getByTestId("tool-fan-weave")).toHaveJSProperty(
+      "tagName",
+      "BUTTON",
+    );
+    await expect(page.getByTestId("tool-fan-weave")).toBeEnabled();
   });
 
   test("all three actions are immediately visible in stable order", async ({
@@ -30,7 +27,7 @@ test.describe("Direct map action dock", () => {
     const dock = page.getByTestId("tool-fan-dock");
     const actions = dock.locator(".fan-action");
     await expect(actions).toHaveCount(3);
-    for (const [index, label] of ["Suchen", "Filter", "Erstellen"].entries()) {
+    for (const [index, label] of ["Suchen", "Filter", "Beitragen"].entries()) {
       await expect(actions.nth(index)).toBeVisible();
       await expect(actions.nth(index)).toHaveAttribute(
         "data-testid",
@@ -43,7 +40,7 @@ test.describe("Direct map action dock", () => {
       "Filter",
     );
     await expect(page.getByTestId("tool-fan-weave")).toHaveAttribute(
-      "aria-expanded",
+      "aria-pressed",
       "false",
     );
     await expect(page.locator("#tool-fan-actions")).toHaveCount(0);
@@ -69,7 +66,7 @@ test.describe("Direct map action dock", () => {
     }
   });
 
-  test("keyboard reaches all primary actions and creation does not trap focus", async ({
+  test("keyboard reaches each action and opens the composer immediately", async ({
     page,
   }) => {
     await page.getByTestId(ROOT_ACTIONS[0]).focus();
@@ -78,60 +75,60 @@ test.describe("Direct map action dock", () => {
       await expect(page.getByTestId(id)).toBeFocused();
     }
     await page.keyboard.press("Enter");
-    await expect(page.getByTestId("tool-fan-create-node")).toBeFocused();
-    // A real focus change outside the dock dismisses the non-modal popover.
-    await page.getByTestId("site-menu-trigger").focus();
-    await expect(page.locator("#tool-fan-actions")).toHaveCount(0);
-    await expect(page.getByTestId("site-menu-trigger")).toBeFocused();
-  });
-
-  test("Erstellen starts node composition", async ({ page }) => {
-    await openCreation(page);
-    const node = page.getByTestId("tool-fan-create-node");
-    await expect(node).toBeEnabled();
-    await expect(node).toBeFocused();
-    await expect(page.getByTestId("tool-fan-create-proposal")).toBeDisabled();
-    await node.click();
     await expect(page.getByTestId("context-panel")).toBeVisible();
     await expect(
       page.getByTestId("context-panel").locator("#title"),
     ).toBeFocused();
+    await expect(page.locator("#tool-fan-actions")).toHaveCount(0);
   });
 
-  test("Escape closes creation and restores focus", async ({ page }) => {
-    await openCreation(page);
+  test("repeated contribution preserves the current draft", async ({
+    page,
+  }) => {
+    await page.getByTestId("tool-fan-weave").click();
+    const title = page.getByTestId("context-panel").locator("#title");
+    await expect(title).toBeFocused();
+    await title.fill("Gemeinsamer Werkzeugpool");
+    await page.getByTestId("tool-fan-weave").click();
+    await expect(title).toHaveValue("Gemeinsamer Werkzeugpool");
+    await expect(title).toBeFocused();
+  });
+
+  test("Escape closes a new empty composer and restores focus", async ({
+    page,
+  }) => {
+    await page.getByTestId("tool-fan-weave").click();
+    await expect(
+      page.getByTestId("context-panel").locator("#title"),
+    ).toBeFocused();
     await page.keyboard.press("Escape");
-    await expect(page.locator("#tool-fan-actions")).toHaveCount(0);
+    await expect(page.getByTestId("context-panel")).toHaveCount(0);
     await expect(page.getByTestId("tool-fan-weave")).toBeFocused();
   });
 
-  test("creation and map lenses are mutually exclusive", async ({ page }) => {
+  test("starting composition closes either open lens", async ({ page }) => {
     for (const [id, lens] of [
       ["tool-fan-find", "search-overlay"],
       ["tool-fan-map-content", "filter-overlay"],
     ]) {
       await page.getByTestId(id).click();
       await expect(page.getByTestId(lens)).toBeVisible();
-      await openCreation(page);
+      await page.getByTestId("tool-fan-weave").click();
       await expect(page.getByTestId(lens)).toHaveCount(0);
-      await page.getByTestId(id).click();
-      await expect(page.locator("#tool-fan-actions")).toHaveCount(0);
-      await expect(page.getByTestId(lens)).toBeVisible();
+      await expect(
+        page.getByTestId("context-panel").locator("#title"),
+      ).toBeFocused();
       await page.keyboard.press("Escape");
+      await expect(page.getByTestId("context-panel")).toHaveCount(0);
     }
   });
 
-  test("primary and creation actions fit a 320 pixel viewport with touch targets", async ({
+  test("primary actions fit a 320 pixel viewport with touch targets", async ({
     page,
   }) => {
     await page.setViewportSize({ width: 320, height: 568 });
     await page.emulateMedia({ reducedMotion: "reduce" });
-    await openCreation(page);
-    for (const id of [
-      ...ROOT_ACTIONS,
-      "tool-fan-create-node",
-      "tool-fan-create-proposal",
-    ]) {
+    for (const id of ROOT_ACTIONS) {
       const box = await page.getByTestId(id).boundingBox();
       expect(box, id).not.toBeNull();
       expect(box!.x).toBeGreaterThanOrEqual(0);
@@ -145,30 +142,28 @@ test.describe("Direct map action dock", () => {
       .getByTestId("tool-fan")
       .evaluate((el) => getComputedStyle(el).transitionDuration);
     expect(duration).toMatch(/^0s(,\s*0s)*$/);
+    await page.getByTestId("tool-fan-weave").click();
+    await expect(page.getByTestId("context-panel")).toBeVisible();
   });
 });
 
-test.describe("Tool Fan Layout — guest role", () => {
-  test("Weben exposes the real Weberantrag action without a wide disabled root button", async ({
-    page,
-  }) => {
-    await mockApiResponses(page, {
-      auth: { authenticated: true, account_id: "e2e-guest", role: "gast" },
-    });
-    await page.setViewportSize({ width: 320, height: 568 });
-    await page.emulateMedia({ reducedMotion: "reduce" });
-    await page.goto("/map");
-
-    const weave = page.getByTestId("tool-fan-weave");
-    await expect(weave).toBeEnabled();
-    await expect(weave).toContainText("Erstellen");
-    expect((await weave.boundingBox())!.width).toBeLessThan(120);
-
-    await weave.click();
-    await expect(page.getByTestId("tool-fan-create-node")).toBeEnabled();
-    const proposal = page.getByTestId("tool-fan-create-proposal");
-    await expect(proposal).toBeEnabled();
-    await expect(proposal).toHaveAttribute("href", "/antraege#antrag-stellen");
-    await expect(page.getByTestId("tool-fan-create-node")).toBeFocused();
+test("authenticated guests contribute directly and keep the role badge", async ({
+  page,
+}) => {
+  await mockApiResponses(page, {
+    auth: { authenticated: true, account_id: "e2e-guest", role: "gast" },
   });
+  await page.setViewportSize({ width: 320, height: 568 });
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await page.goto("/map");
+  const weave = page.getByTestId("tool-fan-weave");
+  await expect(weave).toBeEnabled();
+  await expect(weave).toContainText("Beitragen");
+  await expect(page.getByTestId("topbar-guest-badge")).toBeVisible();
+  expect((await weave.boundingBox())!.width).toBeLessThan(120);
+  await weave.click();
+  await expect(page.getByTestId("context-panel")).toBeVisible();
+  await expect(
+    page.getByTestId("context-panel").locator("#title"),
+  ).toBeFocused();
 });

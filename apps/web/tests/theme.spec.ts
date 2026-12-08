@@ -128,15 +128,14 @@ test.describe("Farbschema", () => {
           "backdrop-filter",
           "none",
         );
-        await page.getByTestId("tool-fan-weave").click();
-        const fan = page.locator("#tool-fan-actions");
-        await expect(fan).toHaveCSS("background-image", "none");
-        await expect(fan).toHaveCSS("backdrop-filter", "none");
-        await expect(page.getByTestId("tool-fan-create-node")).toHaveCSS(
+        await expect(page.getByTestId("tool-fan-weave")).toHaveCSS(
           "background-image",
           "none",
         );
-        await page.keyboard.press("Escape");
+        await expectReadableSurface(
+          page.getByTestId("tool-fan-weave"),
+          "Beitragen",
+        );
         await activateToolFanAction(page, "sight");
         const filter = await expectMaterial(
           page.getByTestId("filter-overlay"),

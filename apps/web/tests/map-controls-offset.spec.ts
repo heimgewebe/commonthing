@@ -53,25 +53,20 @@ test.describe("MapLibre control placement", () => {
     );
   });
 
-  test("opening the centered tool fan does not move MapLibre controls", async ({
-    page,
-  }) => {
+  test("opening search does not move MapLibre controls", async ({ page }) => {
     await page.emulateMedia({ reducedMotion: "reduce" });
     const zoom = page.locator(".maplibregl-ctrl-bottom-right").first();
     const attribution = page.locator(".maplibregl-ctrl-bottom-left").first();
     const baselineZoom = await zoom.boundingBox();
     const baselineAttribution = await attribution.boundingBox();
 
-    await page.getByTestId("tool-fan-weave").click();
-    await expect(page.getByTestId("tool-fan")).toHaveAttribute(
-      "data-expanded",
-      "true",
-    );
+    await page.getByTestId("tool-fan-find").click();
+    await expect(page.getByTestId("search-overlay")).toBeVisible();
     expect(await zoom.boundingBox()).toEqual(baselineZoom);
     expect(await attribution.boundingBox()).toEqual(baselineAttribution);
   });
 
-  test("fan branches and controls do not overlap", async ({ page }) => {
+  test("dock actions and controls do not overlap", async ({ page }) => {
     await page.emulateMedia({ reducedMotion: "reduce" });
 
     const controlBoxes = await Promise.all([
@@ -130,8 +125,7 @@ test.describe("MapLibre control placement", () => {
     const panelBox = await page.getByTestId("context-panel").boundingBox();
     expect(panelBox).not.toBeNull();
 
-    await page.getByTestId("tool-fan-weave").click();
-    const toolMenuBox = await page.locator("#tool-fan-actions").boundingBox();
+    const toolMenuBox = await page.getByTestId("tool-fan-dock").boundingBox();
     expect(toolMenuBox).not.toBeNull();
     expect(toolMenuBox!.x).toBeGreaterThanOrEqual(0);
     expect(toolMenuBox!.x + toolMenuBox!.width).toBeLessThanOrEqual(
