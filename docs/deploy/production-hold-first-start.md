@@ -122,6 +122,10 @@ bestehenden Kreis-/Sitzungsnachweis abgedeckten Routen
 Backend-Tests und begleitende Markdown-Dokumentation. Änderungen an Worker,
 gemeinsamem Persistenzcode, Authentifizierung, Migrationen, Abhängigkeiten,
 externen Zustellungen oder Produktions-/CI-Autorität bleiben Ausnahmefälle.
+Auch Änderungen an `policies/performance.v1.json` sind bei aktivierter
+Backend-Freigabe Ausnahmefälle: Die Datei wird in das API-Image kopiert und
+ist daher keine reine UI-Änderung. Die bisherige Web-Freigabe ohne
+Backend-Opt-in bleibt unverändert.
 Die Prüfung ist kein umfassender Beweis beliebiger Seiteneffekte; bei einer
 fachlich nicht abgedeckten Änderung ist eine ausdrückliche Ausnahme erforderlich.
 

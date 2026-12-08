@@ -483,7 +483,10 @@ def _routine_source_projection(repository: Path, grant: dict[str, object], targe
         backend_path = path in ROUTINE_BACKEND_SOURCE or path.startswith(b"apps/api/tests/")
         backend_opt_in = grant.get("routine_backend_releases") is True
         if not (path.startswith((b"apps/web/src/", b"apps/web/tests/"))
-                or path == b"policies/performance.v1.json"
+                # The policy is copied into the API runtime image; the legacy
+                # web-only grant may retain its previous scope, but backend opt-in
+                # cannot classify a changed policy as an unproved UI-only release.
+                or (not backend_opt_in and path == b"policies/performance.v1.json")
                 or (changed_renderer and path == LOCK_SOURCE_PATH.encode())
                 or (backend_opt_in and (backend_path or
                     (path.startswith(b"docs/") and path.endswith(b".md"))))):
