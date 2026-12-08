@@ -17,7 +17,7 @@ import subprocess
 import sys
 import unicodedata
 from bisect import bisect_left
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Iterable, Sequence
 
@@ -1112,6 +1112,7 @@ class MergeGroupProof:
     head_sha: str
     diff_sha256: str
     reusable_bases: frozenset[str]
+    observed_pr_base_sha: str | None = None
 
 
 def _queue_fail(message: str) -> None:
@@ -1379,6 +1380,7 @@ def _verify_queue_delta(
     pr_files: Sequence[dict[str, Any]],
     comparison: dict[str, Any],
     group_diff: bytes,
+    projected_base_comparison: dict[str, Any] | None = None,
 ) -> None:
     branch, number, base = _queue_run_identity(
         run, repository=repository, run_id=run_id, expected_group_sha=expected_group_sha
@@ -1392,8 +1394,7 @@ def _verify_queue_delta(
         or (pr.get("base") or {}).get("ref") != "main"
         or ((pr.get("base") or {}).get("repo") or {}).get("full_name") != repository
         or ((pr.get("head") or {}).get("repo") or {}).get("full_name") != repository
-        or (pr.get("base") or {}).get("sha") != base
-        or bundle.base_sha != base
+        or (pr.get("base") or {}).get("sha") != bundle.base_sha
         or (pr.get("head") or {}).get("sha") != bundle.head_sha
         or commit.get("sha") != expected_group_sha
         # Only exact single-PR MERGE or SQUASH shapes; the latter also
@@ -1404,6 +1405,18 @@ def _verify_queue_delta(
         or (ref.get("object") or {}).get("sha") != expected_group_sha
     ):
         _queue_fail("PR, live queue ref or single-PR merge parents do not bind")
+    # GitHub can retain an older PR base projection even after main advances.
+    # Only an exact forward ancestry comparison with a complete, disjoint
+    # context permits group evaluation against that stable PR observation.
+    if bundle.base_sha != base:
+        if not isinstance(projected_base_comparison, dict):
+            _queue_fail("missing projected-base ancestry evidence")
+        projected_delta = _queue_paths(_queue_compare_files(
+            projected_base_comparison, base=bundle.base_sha, head=base,
+        ))
+        reviewed_paths = set(bundle.stats.changed_files) | set(bundle.stats.attention_files)
+        if _queue_tree_paths_overlap(projected_delta, reviewed_paths):
+            _queue_fail("projected base advance overlaps reviewed paths")
     files = _queue_compare_files(comparison, base=base, head=expected_group_sha)
     if (
         not isinstance(pr_files, list)
@@ -1462,7 +1475,7 @@ def _queue_reusable_bases(
             # exact-current-base evaluation remains available.
             return frozenset()
         reviewed_paths = set(bundle.stats.changed_files) | set(bundle.stats.attention_files)
-        if paths.isdisjoint(reviewed_paths):
+        if not _queue_tree_paths_overlap(paths, reviewed_paths):
             result.add(prior)
     return frozenset(result)
 
@@ -1687,6 +1700,10 @@ def _observe_merge_group(
     )
     pr = _queue_api(repository, f"pulls/{number}")
     compare = f"compare/{base}...{expected_group_sha}"
+    projected_base_comparison = (
+        _queue_api(repository, f"compare/{bundle.base_sha}...{base}")
+        if bundle.base_sha != base else None
+    )
     _verify_queue_delta(
         run=run,
         repository=repository,
@@ -1699,11 +1716,19 @@ def _observe_merge_group(
         pr_files=pr_files,
         comparison=_queue_api(repository, compare),
         group_diff=_queue_api(repository, compare, raw_diff=True),
+        projected_base_comparison=projected_base_comparison,
     )
+    # Reuse is judged against the actual tested group base, never merely the
+    # lagging PR projection. Keep the original materialized bundle unchanged.
+    group_bundle = replace(bundle, base_sha=base)
     prior_comparisons = {}
     try:
-        for prior in sorted(_queue_reuse_candidates(bundle, comments, allowed_attesters)):
-            prior_comparisons[prior] = _queue_api(repository, f"compare/{prior}...{base}")
+        for prior in sorted(_queue_reuse_candidates(group_bundle, comments, allowed_attesters)):
+            prior_comparisons[prior] = (
+                projected_base_comparison
+                if prior == bundle.base_sha and projected_base_comparison is not None
+                else _queue_api(repository, f"compare/{prior}...{base}")
+            )
     except _QUEUE_DISCOVERY_ERRORS:
         # Optional historical evidence must not block exact current reviews.
         # Discard ALL reuse if any candidate base cannot be observed. The
@@ -1720,7 +1745,7 @@ def _observe_merge_group(
     if (
         live_pr.get("state") != "open"
         or live_pr.get("draft") is not False
-        or (live_pr.get("base") or {}).get("sha") != base
+        or (live_pr.get("base") or {}).get("sha") != bundle.base_sha
         or (live_pr.get("head") or {}).get("sha") != bundle.head_sha
     ):
         _queue_fail("PR changed during observation")
@@ -1732,8 +1757,9 @@ def _observe_merge_group(
         head_sha=bundle.head_sha,
         diff_sha256=bundle.diff_sha256,
         reusable_bases=_queue_reusable_bases(
-            bundle=bundle, prior_comparisons=prior_comparisons
+            bundle=group_bundle, prior_comparisons=prior_comparisons
         ),
+        observed_pr_base_sha=bundle.base_sha if bundle.base_sha != base else None,
     )
 
 
@@ -1748,10 +1774,22 @@ def evaluate_evidence(
     canonical_product_docs: frozenset[str] | None = None,
     merge_group_proof: MergeGroupProof | None = None,
 ) -> dict[str, Any]:
-    review_bases = {bundle.base_sha}
+    current_review_base = bundle.base_sha
     if merge_group_proof is not None:
-        if (merge_group_proof.base_sha, merge_group_proof.pr_number, merge_group_proof.head_sha, merge_group_proof.diff_sha256) != (bundle.base_sha, bundle.pr_number, bundle.head_sha, bundle.diff_sha256):
+        observed_base = (
+            merge_group_proof.base_sha if merge_group_proof.observed_pr_base_sha is None
+            else merge_group_proof.observed_pr_base_sha
+        )
+        if (
+            (observed_base, merge_group_proof.pr_number, merge_group_proof.head_sha,
+             merge_group_proof.diff_sha256)
+            != (bundle.base_sha, bundle.pr_number, bundle.head_sha, bundle.diff_sha256)
+            or not _queue_sha(merge_group_proof.base_sha)
+        ):
             _queue_fail("proof does not bind this review bundle")
+        current_review_base = merge_group_proof.base_sha
+    review_bases = {current_review_base}
+    if merge_group_proof is not None:
         review_bases.update(merge_group_proof.reusable_bases)
     if not allowed_attesters or any(
         not isinstance(login, str) or not GITHUB_LOGIN_RE.fullmatch(login)
@@ -2045,7 +2083,7 @@ def evaluate_evidence(
         previous = latest.get(key)
         if previous is None or ordering(record) >= ordering(previous):
             latest[key] = record
-        if record.get("base_sha") == bundle.base_sha:
+        if record.get("base_sha") == current_review_base:
             previous_current = current_latest.get(key)
             if previous_current is None or ordering(record) >= ordering(previous_current):
                 current_latest[key] = record
@@ -2246,6 +2284,8 @@ def evaluate_evidence(
             "run_id": merge_group_proof.run_id,
             "group_sha": merge_group_proof.group_sha,
             "base_sha": merge_group_proof.base_sha,
+            **({"observed_pr_base_sha": merge_group_proof.observed_pr_base_sha}
+               if merge_group_proof.observed_pr_base_sha is not None else {}),
             "reusable_bases": sorted(merge_group_proof.reusable_bases),
         }} if merge_group_proof else {}),
     }
