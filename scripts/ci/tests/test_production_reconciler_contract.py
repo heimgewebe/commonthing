@@ -19,6 +19,145 @@ class ProductionReconcilerContractTests(unittest.TestCase):
     def read(self, relative: str) -> str:
         return (ROOT / relative).read_text(encoding="utf-8")
 
+    def test_namespace_boot_recovery_reuses_native_lock_and_pending_guard(self) -> None:
+        source = self.read("scripts/ops/reconcile-production-main-vps.sh")
+        start = source.index("# Restore already-deployed namespace peers")
+        end = source.index("# Read-only remote identity check", start)
+        guard = source[start:end]
+        for marker in ('recover_namespace_peers probe', 'acquire_production_lock',
+                       'pending_runtime_rollback', '--preflight',
+                       'recover_namespace_peers apply', 'exec 9>&-'):
+            self.assertIn(marker, guard)
+        self.assertLess(guard.index('acquire_production_lock'), guard.index('pending_runtime_rollback'))
+        self.assertLess(guard.index('--preflight'), guard.index('recover_namespace_peers apply'))
+        self.assertLess(source.index('python3 -I "$AUTHORIZER" --preflight'), start)
+
+    def test_namespace_boot_recovery_exercises_engine_start_failure(self) -> None:
+        import contextlib
+        import io
+        from unittest.mock import patch
+
+        source = self.read("scripts/ops/reconcile-production-main-vps.sh")
+        python = source.split("<< 'PY_NAMESPACE_BOOT'\n", 1)[1].split("\nPY_NAMESPACE_BOOT", 1)[0]
+        commit = "a" * 40
+        aid, oid, wid = ("1" * 64, "2" * 64, "3" * 64)
+        ai, oi = ("sha256:" + "4" * 64, "sha256:" + "5" * 64)
+        error = "cannot join network of a non running container: " + aid
+
+        def row(name, cid, image, namespace, *, running=True, healthy=True, error=""):
+            return {"Id": cid, "Image": image, "Config": {"Labels": {
+                "com.docker.compose.project": "weltgewebe",
+                "com.docker.compose.service": name,
+                "com.docker.compose.oneoff": "False",
+                "com.docker.compose.project.working_dir": str(release / "infra/compose"),
+                "com.docker.compose.image": image},
+                "Image": "ollama/ollama:0.12.6@sha256:" + "6" * 64
+                if name == "ollama" else "weltgewebe-api:test"},
+                "State": {"Status": "running" if running else "exited", "Running": running,
+                          "Health": {"Status": "healthy" if healthy else "starting"},
+                          "Error": error},
+                "HostConfig": {"NetworkMode": namespace, "RestartPolicy": {"Name": "always"}}}
+
+        with tempfile.TemporaryDirectory() as temporary:
+            state = Path(temporary) / "state"
+            releases = Path(temporary) / "releases"
+            release = releases / commit
+            release.mkdir(parents=True)
+            (state / "receipts").mkdir(parents=True)
+            (state / "current-release").symlink_to(release)
+            (state / "current.json").symlink_to(f"receipts/{commit}.json")
+            receipt = {"schema_version": 5, "environment": "production",
+                       "result": "verified", "lock_domain": "weltgewebe-production-deployment-v1",
+                       "commit": commit, "api_commit": commit, "frontend_commit": commit}
+
+            def execute(case, mode="apply"):
+                rows = {
+                    "api": row("api", aid, ai, "weltgewebe_default"),
+                    "ollama": row("ollama", oid, oi, "container:" + aid),
+                    "search-worker": row("search-worker", wid, ai, "container:" + aid,
+                                         running=False, error=error),
+                }
+                starts = []
+                version = commit
+                data = dict(receipt)
+                if case == "both":
+                    rows["ollama"]["State"].update(Status="exited", Running=False, Error=error)
+                elif case == "manual_stop":
+                    rows["search-worker"]["State"]["Error"] = ""
+                elif case == "wrong_namespace":
+                    rows["search-worker"]["HostConfig"]["NetworkMode"] = "container:" + "9" * 64
+                elif case == "wrong_error":
+                    rows["search-worker"]["State"]["Error"] = error[:-1] + "9"
+                elif case == "unhealthy_api":
+                    rows["api"]["State"]["Health"]["Status"] = "starting"
+                elif case == "wrong_image":
+                    rows["search-worker"]["Image"] = oi
+                    rows["search-worker"]["Config"]["Labels"]["com.docker.compose.image"] = oi
+                elif case == "wrong_provider_digest":
+                    rows["ollama"]["Config"]["Image"] = "ollama/ollama:latest"
+                elif case == "wrong_provider_bytes":
+                    rows["ollama"]["Config"]["Image"] = "ollama/ollama@sha256:" + "7" * 64
+                elif case == "wrong_release":
+                    version = "b" * 40
+                elif case == "unverified":
+                    data["result"] = "failed"
+                elif case == "provider_starting":
+                    rows["ollama"]["State"]["Health"]["Status"] = "starting"
+                by_id = {r["Id"]: r for r in rows.values()}
+                def docker(argv, **kwargs):
+                    command = argv[1]
+                    if command == "ps":
+                        return "\n".join(r["Id"] for r in rows.values()
+                                         if r["State"]["Status"] == "exited")
+                    if command == "inspect":
+                        return json.dumps([by_id[i] if i in by_id else rows[i.removeprefix("weltgewebe-").removesuffix("-1")] for i in argv[2:]])
+                    if command == "exec":
+                        return json.dumps({"commit": version})
+                    if command == "image":
+                        self.assertEqual(argv[2:], ["inspect", oi])
+                        return json.dumps([{"Id": oi, "RepoDigests": ["ollama/ollama@sha256:" + "6" * 64]}])
+                    if command == "start":
+                        starts.append(argv[2])
+                        by_id[argv[2]]["State"].update(Status="running", Running=True)
+                        return argv[2]
+                    self.fail(f"unexpected Docker effect: {command}")
+                real_lstat = Path.lstat
+
+                def fixture_lstat(path, *args, **kwargs):
+                    observed = real_lstat(path, *args, **kwargs)
+                    if path in (state / "current-release", state / "current.json"):
+                        # Preserve the actual file type, inode and device;
+                        # only simulate root ownership of these two markers.
+                        return os.stat_result((*observed[:4], 0, *observed[5:]))
+                    return observed
+
+                ops = str(ROOT / "scripts/ops")
+                sys.path.insert(0, ops)
+                try:
+                    import weltgewebe_secure_receipt_io as receipts
+                    # Fixture ownership differs from the production root;
+                    # substitute only the metadata/receipt readers.
+                    with patch.object(receipts, "validate_secure_directory"), \
+                         patch.object(receipts, "read_secure_json", return_value=data), \
+                         patch.object(Path, "lstat", autospec=True, side_effect=fixture_lstat), \
+                         patch.object(subprocess, "check_output", side_effect=docker), \
+                         patch.object(sys, "argv", ["-", mode, str(state), str(releases)]), \
+                         patch.dict(os.environ, {"WELTGEWEBE_OPS_SCRIPT_DIR": ops}), \
+                         contextlib.redirect_stdout(io.StringIO()):
+                        exec(compile(python, "<namespace-boot>", "exec"), {})
+                finally:
+                    sys.path.remove(ops)
+                return starts
+
+            self.assertEqual(execute("worker", mode="probe"), [])
+            self.assertEqual(execute("worker"), [wid])
+            self.assertEqual(execute("both"), [oid])
+            for case in ("manual_stop", "wrong_namespace", "wrong_error", "unhealthy_api",
+                         "wrong_image", "wrong_provider_digest", "wrong_provider_bytes",
+                         "wrong_release", "unverified", "provider_starting"):
+                with self.subTest(case=case):
+                    self.assertEqual(execute(case), [])
+
     def test_privileged_inline_python_uses_isolated_import_path(self) -> None:
         scripts = (
             self.read("scripts/ops/deploy-exact-commit-vps.sh"),
