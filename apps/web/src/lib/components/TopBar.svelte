@@ -35,7 +35,10 @@
     min-height: var(--toolbar-offset);
     z-index: var(--z-map-topbar);
     display: grid;
-    grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+    grid-template-columns: minmax(0, 1fr) max-content;
+    column-gap: 8px;
+    container-type: inline-size;
+    container-name: maptopbar;
     align-items: center;
     padding: env(safe-area-inset-top) 12px 0;
     background: linear-gradient(

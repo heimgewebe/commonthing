@@ -381,9 +381,11 @@ test.describe("top-left attention bubbles", () => {
 
     const attention = page.getByTestId("attention-bubbles");
     const bubbles = attention.locator(".attention-bubble");
-    await expect(bubbles).toHaveCount(2);
-    await expect(attention.locator(".attention-overflow-trigger")).toHaveText(
-      "+3",
+    // With only menu and messages at 390px, the actual available track fits
+    // all five items; the previous half-width estimate hid three needlessly.
+    await expect(bubbles).toHaveCount(5);
+    await expect(attention.locator(".attention-overflow-trigger")).toHaveCount(
+      0,
     );
 
     const [attentionBox, authBox] = await Promise.all([
@@ -606,3 +608,175 @@ test.describe("top-left attention bubbles", () => {
     );
   });
 });
+
+for (const role of ["gast", "weber"] as const) {
+  test(`adaptive attention preserves every item and focus for ${role}`, async ({
+    page,
+  }) => {
+    test.setTimeout(60000);
+    await mockApiResponses(page, {
+      auth: { authenticated: true, account_id: `adaptive-${role}`, role },
+    });
+    const conversations = Array.from({ length: 8 }, (_, index) =>
+      directConversation(
+        `adaptive-${index}`,
+        1,
+        new Date(Date.UTC(2026, 7, 17, 8, 0) - index * 60000).toISOString(),
+      ),
+    );
+    await page.route("**/api/direct-conversations", (route) =>
+      route.fulfill({ json: { items: conversations } }),
+    );
+    await page.route("**/api/proposals", (route) =>
+      route.fulfill({ json: [] }),
+    );
+    await page.addInitScript(() =>
+      localStorage.setItem("commonthing.map-welcome.dismissed.v1", "1"),
+    );
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.emulateMedia({ reducedMotion: "reduce" });
+    await page.goto("/map");
+    const attention = page.getByTestId("attention-bubbles");
+    const overflow = attention.locator(".attention-overflow-trigger");
+    await expect(attention.locator("[data-attention-id]")).toHaveCount(8);
+
+    async function checkLayout(width: number) {
+      await page.setViewportSize({ width, height: 800 });
+      await expect
+        .poll(
+          async () =>
+            page.evaluate(() => {
+              const nav =
+                document.querySelector<HTMLElement>(".attention-bubbles");
+              const row = nav?.querySelector<HTMLElement>(".attention-row");
+              const auth = document.querySelector<HTMLElement>(".auth-slot");
+              const topbar = document.querySelector<HTMLElement>(".topbar");
+              if (!nav || !row || !auth || !topbar) return ["missing controls"];
+              const navBox = nav.getBoundingClientRect();
+              const authBox = auth.getBoundingClientRect();
+              const topBox = topbar.getBoundingClientRect();
+              const gap =
+                Number.parseFloat(getComputedStyle(row).columnGap) || 0;
+              const available = authBox.left - navBox.left - 8;
+              const capacity = Math.max(
+                1,
+                Math.min(7, Math.floor((available + gap) / (44 + gap))),
+              );
+              const direct = [
+                ...row.querySelectorAll<HTMLElement>(".attention-bubble"),
+              ];
+              const hidden = [
+                ...row.querySelectorAll<HTMLElement>(
+                  ".attention-overflow-item",
+                ),
+              ];
+              const trigger = row.querySelector<HTMLElement>(
+                ".attention-overflow-trigger",
+              );
+              const issues: string[] = [];
+              if (direct.length !== capacity - 1)
+                issues.push("wrong direct count");
+              if (hidden.length !== 8 - direct.length)
+                issues.push("lost overflow items");
+              if (trigger?.textContent?.trim() !== "+" + hidden.length)
+                issues.push("wrong overflow count");
+              if (
+                new Set(
+                  [...direct, ...hidden].map((e) => e.dataset.attentionId),
+                ).size !== 8
+              )
+                issues.push("lost or duplicate item");
+              for (const control of [
+                ...direct,
+                ...(trigger ? [trigger] : []),
+              ]) {
+                const rect = control.getBoundingClientRect();
+                if (rect.left < topBox.left || rect.right > authBox.left - 7.5)
+                  issues.push("overlap");
+                if (rect.width < 44 || rect.height < 44)
+                  issues.push("small target");
+              }
+              for (const control of auth.querySelectorAll<HTMLElement>(
+                ":scope > a, :scope > button, .site-menu > summary",
+              )) {
+                const rect = control.getBoundingClientRect();
+                if (
+                  rect.left < authBox.left ||
+                  rect.right > topBox.right ||
+                  rect.width < 44 ||
+                  rect.height < 44
+                )
+                  issues.push("account control outside or too small");
+              }
+              return issues;
+            }),
+          { message: `controls fit the actual track at ${width}px` },
+        )
+        .toEqual([]);
+    }
+
+    for (const width of [320, 390, 510, 511, 640, 768, 769, 820, 960, 1280]) {
+      await checkLayout(width);
+    }
+    await page.getByTestId("tool-fan-weave").click();
+    await expect(page.getByTestId("context-panel")).toBeVisible();
+    for (const width of [769, 780, 820, 960, 1280]) {
+      await checkLayout(width);
+    }
+    await page.setViewportSize({ width: 769, height: 800 });
+    const siteTrigger = page.getByTestId("site-menu-trigger");
+    await siteTrigger.click();
+    const [menuBox, barBox] = await Promise.all([
+      page.locator(".site-menu-links").boundingBox(),
+      page.locator(".topbar").boundingBox(),
+    ]);
+    expect(menuBox && barBox).toBeTruthy();
+    expect(menuBox!.x).toBeGreaterThanOrEqual(barBox!.x);
+    expect(menuBox!.x + menuBox!.width).toBeLessThanOrEqual(
+      barBox!.x + barBox!.width,
+    );
+    await page.keyboard.press("Escape");
+    await expect(siteTrigger).toBeFocused();
+    // The existing composer may also handle Escape; ensure it has closed.
+    if (await page.getByTestId("context-panel").isVisible()) {
+      await page.keyboard.press("Escape");
+    }
+    await expect(page.getByTestId("context-panel")).toBeHidden();
+
+    await checkLayout(1280);
+    const item = attention.locator(
+      '.attention-bubble[data-attention-id="direct:adaptive-5"]',
+    );
+    await expect(item).toBeVisible();
+    await item.focus();
+    await checkLayout(320);
+    await expect(overflow).toBeFocused();
+    await overflow.click();
+    const hiddenItem = attention.locator(
+      '.attention-overflow-item[data-attention-id="direct:adaptive-5"]',
+    );
+    await expect(hiddenItem).toBeVisible();
+    const overflowMenuBox = await page
+      .getByTestId("attention-overflow-menu")
+      .boundingBox();
+    expect(overflowMenuBox).not.toBeNull();
+    expect(overflowMenuBox!.x).toBeGreaterThanOrEqual(0);
+    expect(overflowMenuBox!.x + overflowMenuBox!.width).toBeLessThanOrEqual(
+      320,
+    );
+    await hiddenItem.focus();
+    await checkLayout(1280);
+    await expect(item).toBeFocused();
+    await page.keyboard.press("Escape");
+    await checkLayout(320);
+    await overflow.click();
+    await hiddenItem.click();
+    const link = page
+      .getByTestId("attention-card")
+      .getByRole("link", { name: "Nachricht öffnen" });
+    await expect(link).toHaveAttribute("href", "/nachrichten?id=adaptive-5");
+    await expect(link).toBeFocused();
+    await page.keyboard.press("Escape");
+    await expect(overflow).toBeFocused();
+  });
+}
