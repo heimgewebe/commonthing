@@ -121,6 +121,16 @@ class ProductionReconcilerContractTests(unittest.TestCase):
                         by_id[argv[2]]["State"].update(Status="running", Running=True)
                         return argv[2]
                     self.fail(f"unexpected Docker effect: {command}")
+                real_lstat = Path.lstat
+
+                def fixture_lstat(path, *args, **kwargs):
+                    observed = real_lstat(path, *args, **kwargs)
+                    if path in (state / "current-release", state / "current.json"):
+                        # Preserve the actual file type, inode and device;
+                        # only simulate root ownership of these two markers.
+                        return os.stat_result((*observed[:4], 0, *observed[5:]))
+                    return observed
+
                 ops = str(ROOT / "scripts/ops")
                 sys.path.insert(0, ops)
                 try:
@@ -129,7 +139,7 @@ class ProductionReconcilerContractTests(unittest.TestCase):
                     # substitute only the metadata/receipt readers.
                     with patch.object(receipts, "validate_secure_directory"), \
                          patch.object(receipts, "read_secure_json", return_value=data), \
-                         patch.object(Path, "lstat", autospec=True, side_effect=lambda p: type("S", (), {"st_uid": 0})()), \
+                         patch.object(Path, "lstat", autospec=True, side_effect=fixture_lstat), \
                          patch.object(subprocess, "check_output", side_effect=docker), \
                          patch.object(sys, "argv", ["-", mode, str(state), str(releases)]), \
                          patch.dict(os.environ, {"WELTGEWEBE_OPS_SCRIPT_DIR": ops}), \
