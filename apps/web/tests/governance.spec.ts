@@ -220,11 +220,8 @@ test("the map drops the Governance fan while the canonical governance filters st
   await page.goto("/map");
 
   await expect(page.getByTestId("governance-fan-trigger")).toHaveCount(0);
-  await page.getByTestId("tool-fan-trigger").click();
-  await expect(page.getByTestId("tool-fan")).toHaveAttribute(
-    "data-expanded",
-    "true",
-  );
+  await expect(page.getByTestId("tool-fan-weave")).toBeVisible();
+  await expect(page.locator("#tool-fan-actions")).toHaveCount(0);
   await expect(page.getByTestId("tool-fan-proposals")).toHaveCount(0);
 
   await page.goto("/antraege");
@@ -597,19 +594,18 @@ test("the conversation view excludes voting proposals without contributions", as
   ).toBeVisible();
 });
 
-test("a guest reaches the Weber application as a distinct weaving action", async ({
+test("a guest reaches the Weber application through the existing role badge", async ({
   page,
 }) => {
   await mockApiResponses(page, {
     auth: { authenticated: true, account_id: GUEST_ID, role: "gast" },
   });
   const governance = await installGovernanceRoutes(page, {
-    deferListResponse: true,
+    existingApplicantId: "another-guest",
   });
   await page.goto("/map");
-  await page.getByTestId("tool-fan-trigger").click();
-  await page.getByTestId("tool-fan-weave").click();
-  const applicationAction = page.getByTestId("tool-fan-create-proposal");
+  const applicationAction = page.getByTestId("topbar-guest-badge");
+  await expect(applicationAction).toHaveAttribute("data-state", "available");
   await expect(applicationAction).toHaveAttribute(
     "href",
     "/antraege#antrag-stellen",
@@ -625,7 +621,6 @@ test("a guest reaches the Weber application as a distinct weaving action", async
       ),
     )
     .toBe(true);
-  governance.releaseListResponse();
 });
 
 test("guest exit requests fresh step-up confirmation before deleting the account", async ({
@@ -895,11 +890,14 @@ test("Weber veto opens the second phase and voting uses yes greater than no with
   const veto = governance.requests.find((entry) =>
     entry.pathname.endsWith("/veto"),
   );
-  const vote = governance.requests.find((entry) =>
-    entry.pathname.endsWith("/vote"),
-  );
   expect(veto?.body).toEqual({
     reason: "Bitte die offene Verantwortungsfrage zuerst klären.",
   });
-  expect(vote?.body).toEqual({ choice: "ja" });
+  await expect
+    .poll(
+      () =>
+        governance.requests.find((entry) => entry.pathname.endsWith("/vote"))
+          ?.body,
+    )
+    .toEqual({ choice: "ja" });
 });

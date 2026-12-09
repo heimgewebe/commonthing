@@ -245,10 +245,22 @@ test.describe("Sicht mode", () => {
     await activateToolFanAction(page, "sight");
 
     const sichtOverlay = page.getByTestId("filter-overlay");
-    const garnrolleLabel = page.locator("label.filter-item", {
-      hasText: "Garnrolle",
+    // Wait for the full initial fixture before selecting a row: asynchronously
+    // arriving map types may otherwise shift the label under the pointer.
+    await expect(
+      sichtOverlay.getByRole("checkbox", {
+        name: /^(Ereignis|Garnrollen|Ort|Webgemeindezentren) 1$/,
+      }),
+    ).toHaveCount(4);
+    await expect(
+      sichtOverlay.getByText("Alle 4 Elemente auf der Karte"),
+    ).toBeVisible();
+    const garnrolle = sichtOverlay.getByRole("checkbox", {
+      name: "Garnrollen 1",
+      exact: true,
     });
-    await garnrolleLabel.click();
+    await garnrolle.check();
+    await expect(garnrolle).toBeChecked();
 
     // Sicht itself carries no automatic hit list — only the active count.
     await expect(sichtOverlay.getByText(/^1 Auswahl aktiv/)).toBeVisible();
@@ -376,7 +388,7 @@ test.describe("Sicht mode", () => {
   });
 
   test("Case D: Focus management for Sicht", async ({ page }) => {
-    const trigger = page.getByTestId("tool-fan-trigger");
+    const trigger = page.getByTestId("tool-fan-map-content");
 
     // Open Sicht
     await activateToolFanAction(page, "sight");

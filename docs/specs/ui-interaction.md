@@ -1,7 +1,7 @@
 ---
 id: specs.ui-interaction
 title: UI-Interaktionsvertrag
-summary: Kanonischer Vertrag für Karte, Fokuspanel, Werkzeugfächer, Aufmerksamkeit, Kartenlinsen, Farbschema, Komposition und Zugänglichkeit.
+summary: Kanonischer Vertrag für Karte, Fokuspanel, Aktionsdock, Aufmerksamkeit, Kartenlinsen, Farbschema, Komposition und Zugänglichkeit.
 doc_type: specification
 status: canonical
 canonicality: normative
@@ -55,7 +55,7 @@ commonThing ist ein kartenbasiertes Koordinationsinterface. Die Karte ist der ö
 | -------------- | --------------------------------------------------- |
 | Karte          | räumlicher Überblick, Auswahl und sichtbares Gewebe |
 | Fokuspanel     | Details, Gespräche, Entscheidungen und Handlungen   |
-| Werkzeugfächer | Finden, Karteninhalt und Webungsaktionen            |
+| Aktionsdock    | Suchen, Filter und Webungsaktionen                 |
 
 Aktuelle Aufmerksamkeit ist keine vierte Hauptfläche. Sie erscheint als kompakte, nichtmodale Orientierung in der Kartenleiste und führt in die bereits vorhandenen Fachräume.
 
@@ -99,26 +99,23 @@ Typische Tabs:
 
 Tabs sind lokal. Sie werden erst Teil der URL, wenn ein eigener verbindlicher Tab-Vertrag existiert.
 
-## Werkzeugfächer
+## Aktionsdock
 
-Der Werkzeugfächer formuliert Absichten, ohne der Karte dauerhaft eine Leiste zu entziehen. Sein kompakter Wurzelknopf sitzt unten mittig. Geöffnet besitzt die erste Ebene genau drei stabile Hauptäste:
+Das kompakte, schwebende Aktionsdock macht drei stabile Hauptaktionen direkt sichtbar, ohne der Karte dauerhaft einen Bildschirmstreifen zu entziehen:
 
-- **Finden** öffnet die Suchlinse;
-- **Karteninhalt** öffnet die Auswahl der sichtbaren Kartenarten;
-- **Weben** öffnet eine zweite, höchstens eine Ebene tiefe Auswahl realer Webungsaktionen.
+- **Suchen** öffnet die Suchlinse;
+- **Filter** öffnet die Auswahl der sichtbaren Kartenarten und zeigt aktive Filter auch bei geschlossener Linse an;
+- **Beitragen** öffnet für angemeldete Accounts direkt die Knotenerstellung im Fokuspanel; nicht angemeldete Besucher werden zur vorhandenen Anmeldung geführt. Während eine Anmeldung noch ungeklärt ist, bleibt eine nicht bestätigte Schreibhandlung gesperrt.
 
-Die Webungsebene trennt die fachliche Kategorie von der konkreten Handlung. Der aktuelle Produktstand bietet dort:
-
-- **Knoten knüpfen** für jeden angemeldeten Account;
-- **Antrag stellen** für Gäste als direkter Einstieg in den produktiv vorhandenen Weberantrag.
+Das Dock besitzt keinen eigenen Offen- oder Verzweigungszustand. Ein bereits begonnener Entwurf wird durch erneutes Betätigen von Beitragen nicht ersetzt. Die Garnrollenplatzierung bleibt geschützt. Der Weberantrag ist über die vorhandene Gast-Rollenanzeige und den Fachraum Anträge erreichbar.
 
 Gäste können eigene Knoten im Fokuspanel bearbeiten. An fremden oder historisch
 eigentümerlosen Knoten bleibt der Bearbeitungstab verborgen; Weber und
 Administratoren erhalten dort die gemeinschaftliche Pflegeaktion.
 
-Weitere Antragstypen dürfen erst erscheinen, wenn ihr Serververtrag tatsächlich produktiv ist. Eine deaktivierte oder beschriftete Oberfläche darf keine nicht vorhandene Schreibfähigkeit vortäuschen. Rollenabhängige Berechtigungen dürfen die drei Hauptäste nicht verschieben.
+Weitere Antragstypen dürfen erst erscheinen, wenn ihr Serververtrag tatsächlich produktiv ist. Rollenabhängige Berechtigungen verschieben die drei Hauptaktionen nicht.
 
-Der Werkzeugfächer schließt durch erneutes Betätigen, Escape, Fokuswechsel nach außen oder Auswahl außerhalb. Er ist kein modaler Dialog und hält den Tastaturfokus daher nicht gefangen. Beim Schließen per Escape kehrt der Fokus zum Wurzelknopf zurück. Animationen verwenden Transformation und Deckkraft und entfallen bei reduzierter Bewegung.
+Suche und Filter stellen beim Schließen den Fokus auf ihr eigenes Auslöseelement zurück. Beim Wechsel in die Komposition wird die Fokuswiederherstellung der geschlossenen Linse unterdrückt. Auf kleinen Bildschirmen erhält die Kartenattribution einen freien Bereich unter dem Dock; ein geöffnetes mobiles Fokuspanel hat Vorrang.
 
 ## Aufmerksamkeit und Governance
 
@@ -160,7 +157,7 @@ Allgemeine Governance-Navigation ist keine persönliche Aufmerksamkeit. Die Voll
 - Gespräche mit tatsächlichen Beiträgen;
 - laufende Abstimmungen.
 
-Das Stellen eines Antrags bleibt eine Webungsaktion im Werkzeugfächer beziehungsweise im passenden Fachraum. Ein zusätzlicher Governancefächer in der Kartenmitte ist nicht Teil der kanonischen Chrome.
+Das Stellen eines Antrags bleibt eine Webungsaktion im passenden Fachraum. Ein zusätzlicher Governancefächer in der Kartenmitte ist nicht Teil der kanonischen Chrome.
 
 ## Kartenlinsen
 
@@ -173,7 +170,7 @@ Finden und Karteninhalt sind lokale Kartenlinsen:
 - die Karte bleibt die primäre Trefferfläche; Finden zeigt höchstens sechs automatische Vorschläge, weitere Treffer öffnen nur auf bewusste Anforderung; Sicht zeigt keine automatische Trefferliste, nur Typauswahl, aktive Anzahl und Rücksetzen;
 - passende Knoten und Garnrollen werden auf der Karte hervorgehoben;
 - liegt ein Treffer außerhalb des nutzbaren Kartenausschnitts, zeigt ein Richtungsmarker am Bildschirmrand zu ihm;
-- Richtungsmarker bleiben außerhalb von Topbar, sichtbaren Kartenlinsen, sichtbarer Aufmerksamkeitskarte oder sichtbarem Aufmerksamkeitsüberlauf, Werkzeugfächer und Fokuspanel und besitzen mindestens 44 × 44 Pixel;
+- Richtungsmarker bleiben außerhalb von Topbar, sichtbaren Kartenlinsen, sichtbarer Aufmerksamkeitskarte oder sichtbarem Aufmerksamkeitsüberlauf, Aktionsdock und Fokuspanel und besitzen mindestens 44 × 44 Pixel;
 - ein Treffer oder Richtungsmarker kann die Karte fokussieren und das Fokuspanel öffnen;
 - ein API-Fehler darf nicht wie eine normale leere Ergebnismenge aussehen.
 

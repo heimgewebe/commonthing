@@ -383,16 +383,15 @@ test.describe("Komposition Flow (gast/anonymous)", () => {
   }) => {
     await gotoMapAs(page, { authenticated: false, role: "gast" });
 
-    await page.getByTestId("tool-fan-trigger").click();
     const weave = page.getByTestId("tool-fan-weave");
-    await expect(weave).toBeDisabled();
-    await expect(weave).toHaveAttribute(
-      "aria-label",
-      "Erstellen – Anmeldung erforderlich",
-    );
+    await expect(weave).toHaveAttribute("href", "/login");
+    await expect(weave).toHaveAccessibleName("Beitragen – zuerst anmelden");
     await expect(page.locator('[data-testid="context-panel"]')).toHaveCount(0);
 
     await longPressMapCenter(page);
     await expect(page.locator('[data-testid="context-panel"]')).toHaveCount(0);
+    await weave.click();
+    await expect(page).toHaveURL(/\/login$/);
+    await expect(page.getByTestId("login-page")).toBeVisible();
   });
 });
