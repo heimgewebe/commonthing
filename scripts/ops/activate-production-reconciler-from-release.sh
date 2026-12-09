@@ -96,6 +96,16 @@ reconciler_service_state="$(systemctl show --property=ActiveState --value weltge
   fail "cannot inspect current reconciler service ActiveState"
 case "$reconciler_service_state" in
   active | activating | inactive) ;;
+  failed)
+    # A failed oneshot is terminal, not a running reconciliation. A direct
+    # recovery of an existing timer is possible, but never by a routine grant
+    # or as a new initial bootstrap. Preserve the native failure record; the
+    # installer quiesces the existing timer before replacing its contract.
+    approved_commit="$(python3 -I "$authorization_checker" --approved-commit)" ||
+      fail "failed reconciler recovery requires exact production approval"
+    [[ "$approved_commit" == "$COMMIT" ]] ||
+      fail "failed reconciler recovery requires exact production approval"
+    ;;
   *) fail "unsupported reconciler service state: $reconciler_service_state" ;;
 esac
 if [[ "$reconciler_service_state" == "active" || "$reconciler_service_state" == "activating" ]]; then
@@ -138,6 +148,9 @@ select_reconciler_start_mode() {
 }
 
 install_mode="$(select_reconciler_start_mode)"
+if [[ "$reconciler_service_state" == failed && "$install_mode" != deferred ]]; then
+  fail "failed reconciler recovery requires the existing enabled and active timer"
+fi
 installer_options=(--commit "$COMMIT" --build-user "$BUILD_USER")
 if [[ "$install_mode" == "deferred" ]]; then
   installer_options+=(--defer-reconcile)

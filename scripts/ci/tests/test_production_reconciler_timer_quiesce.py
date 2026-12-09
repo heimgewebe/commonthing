@@ -144,11 +144,12 @@ class ProductionTimerUpgradeTests(unittest.TestCase):
 
     def _invoke_running_service_gate(
         self, *, timer_enabled: str, timer_active: str,
-        service_state: str = "activating", valid_handoff: bool = True
+        service_state: str = "activating", valid_handoff: bool = True,
+        exact_approval: bool = True,
     ) -> subprocess.CompletedProcess[str]:
         source = ACTIVATOR.read_text(encoding="utf-8")
         begin = source.index('reconciler_service_state="$(systemctl show --property=ActiveState --value ' + SERVICE + ')"')
-        end = source.index("\n# The release authorization above", begin)
+        end = source.index("\ninstaller_options=", begin)
         actual_guard = source[begin:end]
         with tempfile.TemporaryDirectory(prefix="timer-upgrade-gate-") as temp:
             binary = Path(temp) / "systemctl"
@@ -170,9 +171,18 @@ class ProductionTimerUpgradeTests(unittest.TestCase):
                 encoding="utf-8",
             )
             binary.chmod(0o755)
+            checker = Path(temp) / "python3"
+            checker.write_text(
+                '#!/usr/bin/env bash\n'
+                '[[ "$3" == "--approved-commit" ]] || exit 24\n'
+                'printf "%s\\n" "$MOCK_APPROVED_COMMIT"\n',
+                encoding="utf-8",
+            )
+            checker.chmod(0o755)
             env = {
                 **os.environ,
                 "PATH": temp + os.pathsep + os.environ.get("PATH", ""),
+                "MOCK_APPROVED_COMMIT": ("a" if exact_approval else "b") * 40,
                 "MOCK_SERVICE_STATE": service_state,
                 "MOCK_TIMER_ENABLED": timer_enabled,
                 "MOCK_TIMER_ACTIVE": timer_active,
@@ -185,7 +195,8 @@ class ProductionTimerUpgradeTests(unittest.TestCase):
                 "set -Eeuo pipefail\n"
                 "fail() { echo \"ERROR: $*\" >&2; exit 1; }\n"
                 "COMMIT=" + "a" * 40 + "\nrelease_dir_real=/tmp/test-release\n"
-                + actual_guard + "\nprintf 'CONTINUED\\n'\n"
+                "authorization_checker=/tmp/test-checker\n"
+                + actual_guard + '\nprintf "CONTINUED mode=%s\\n" "$install_mode"\n'
             )
             return subprocess.run(["bash", "-c", command], env=env,
                                   capture_output=True, text=True, timeout=8)
@@ -230,8 +241,35 @@ class ProductionTimerUpgradeTests(unittest.TestCase):
                 self.assertIn("already_running", result.stdout)
                 self.assertNotIn("CONTINUED", result.stdout)
 
-    def test_unknown_and_failed_service_states_fail_closed(self) -> None:
-        for service_state in ("failed", "deactivating", "reloading", ""):
+    def test_failed_service_allows_only_exact_deferred_recovery(self) -> None:
+        allowed = self._invoke_running_service_gate(
+            timer_enabled="enabled", timer_active="active",
+            service_state="failed", valid_handoff=False,
+        )
+        self.assertEqual(allowed.returncode, 0, allowed.stderr)
+        self.assertIn("CONTINUED mode=deferred", allowed.stdout)
+        self.assertNotIn("already_running", allowed.stdout)
+
+        routine = self._invoke_running_service_gate(
+            timer_enabled="enabled", timer_active="active",
+            service_state="failed", valid_handoff=False, exact_approval=False,
+        )
+        self.assertNotEqual(routine.returncode, 0, routine.stdout)
+        self.assertIn("failed reconciler recovery requires exact production approval", routine.stderr)
+        self.assertNotIn("CONTINUED", routine.stdout)
+
+        for enabled, active in (("disabled", "inactive"), ("disabled", "active"),
+                                ("enabled", "inactive")):
+            with self.subTest(timer=(enabled, active)):
+                denied = self._invoke_running_service_gate(
+                    timer_enabled=enabled, timer_active=active,
+                    service_state="failed", valid_handoff=False,
+                )
+                self.assertNotEqual(denied.returncode, 0, denied.stdout)
+                self.assertNotIn("CONTINUED", denied.stdout)
+
+    def test_unknown_service_states_fail_closed(self) -> None:
+        for service_state in ("deactivating", "reloading", ""):
             with self.subTest(service_state=service_state):
                 result = self._invoke_running_service_gate(
                     timer_enabled="disabled", timer_active="inactive",

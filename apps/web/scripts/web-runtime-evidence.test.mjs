@@ -37,11 +37,11 @@ function sample(runIndex, offset = 0) {
     interaction_to_next_paint_ms: 40 + offset,
     usable_map_ms: 1500 + offset,
     interaction_metric_source: "event-timing-and-next-paint-fallback",
-    observed_interactions: 2,
+    observed_interactions: 1,
     observed_event_entries: 6,
-    observed_fallback_samples: 2,
-    observed_fallback_test_ids: ["tool-fan-trigger", "tool-fan-find"],
-    observed_event_timing_test_ids: ["tool-fan-trigger", "tool-fan-find"],
+    observed_fallback_samples: 1,
+    observed_fallback_test_ids: ["tool-fan-find"],
+    observed_event_timing_test_ids: ["tool-fan-find"],
     lcp_entry_count: 1,
   };
 }
@@ -213,7 +213,7 @@ test("rejects missing runs, stale revisions and manipulated aggregates", () => {
 
 test("rejects incomplete or internally impossible interaction evidence", () => {
   const missingFallbackCoverage = evidence();
-  missingFallbackCoverage.profiles.desktop.samples[0].observed_fallback_samples = 1;
+  missingFallbackCoverage.profiles.desktop.samples[0].observed_fallback_samples = 0;
   assert.throws(
     () =>
       validateWebRuntimeEvidence(missingFallbackCoverage, {
@@ -224,7 +224,7 @@ test("rejects incomplete or internally impossible interaction evidence", () => {
 
   const wrongFallbackIdentity = evidence();
   wrongFallbackIdentity.profiles.desktop.samples[0].observed_fallback_test_ids =
-    ["tool-fan-trigger", "unscripted-click"];
+    ["unscripted-click"];
   assert.throws(
     () =>
       validateWebRuntimeEvidence(wrongFallbackIdentity, {
@@ -235,19 +235,11 @@ test("rejects incomplete or internally impossible interaction evidence", () => {
 
   const impossibleExtraInteraction = evidence();
   Object.assign(impossibleExtraInteraction.profiles.desktop.samples[0], {
-    observed_interactions: 3,
-    observed_event_entries: 3,
-    observed_fallback_samples: 3,
-    observed_fallback_test_ids: [
-      "tool-fan-trigger",
-      "tool-fan-find",
-      "unscripted-click",
-    ],
-    observed_event_timing_test_ids: [
-      "tool-fan-trigger",
-      "tool-fan-find",
-      "unscripted-click",
-    ],
+    observed_interactions: 2,
+    observed_event_entries: 2,
+    observed_fallback_samples: 2,
+    observed_fallback_test_ids: ["tool-fan-find", "unscripted-click"],
+    observed_event_timing_test_ids: ["tool-fan-find", "unscripted-click"],
   });
   assert.throws(
     () =>
