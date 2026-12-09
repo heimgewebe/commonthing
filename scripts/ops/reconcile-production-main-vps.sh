@@ -2750,6 +2750,152 @@ prune_releases() {
   git -C "$SOURCE_CHECKOUT" worktree prune --expire=now
 }
 
+# Docker's restart manager does not retry an engine-level namespace join
+# failure after boot. Recover only existing peers of the verified live API;
+# never create containers, pull images or select a new release here.
+recover_namespace_peers() {
+  run_ops_python "$1" "$STATE_ROOT" "$RELEASE_ROOT" << 'PY_NAMESPACE_BOOT'
+import json
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+sys.path.insert(0, os.environ["WELTGEWEBE_OPS_SCRIPT_DIR"])
+from weltgewebe_secure_receipt_io import read_secure_json, validate_secure_directory
+
+mode, state_root, release_root = sys.argv[1:]
+state_root = Path(state_root)
+release_root = Path(release_root)
+peers = ("ollama", "search-worker")
+error_prefix = "cannot join network of a non running container: "
+
+def docker(*args):
+    return subprocess.check_output(
+        ["docker", *args], text=True, stderr=subprocess.DEVNULL, timeout=30
+    )
+
+def inspect(*ids):
+    return json.loads(docker("inspect", *ids))
+
+def service(row):
+    labels = row["Config"]["Labels"] or {}
+    return labels.get("com.docker.compose.service")
+
+def candidates():
+    ids = docker("ps", "-aq", "--filter", "status=exited", "--filter",
+                 "label=com.docker.compose.project=weltgewebe").splitlines()
+    if not ids:
+        return []
+    return [row for row in inspect(*ids)
+            if service(row) in peers
+            and row["State"].get("Status") == "exited"
+            and row["State"].get("Error", "").startswith(error_prefix)]
+
+def member(row, name, release):
+    labels = row["Config"]["Labels"] or {}
+    return (re.fullmatch(r"[0-9a-f]{64}", row["Id"])
+            and re.fullmatch(r"sha256:[0-9a-f]{64}", row["Image"])
+            and labels.get("com.docker.compose.project") == "weltgewebe"
+            and service(row) == name
+            and labels.get("com.docker.compose.oneoff", "").lower() == "false"
+            and labels.get("com.docker.compose.project.working_dir")
+                == str(release / "infra/compose")
+            and labels.get("com.docker.compose.image") == row["Image"]
+            and row["HostConfig"]["RestartPolicy"]["Name"] == "always")
+
+def healthy(row):
+    return (row["State"].get("Running") is True
+            and row["State"].get("Health", {}).get("Status") == "healthy")
+
+def recover():
+    stopped = candidates()
+    if not stopped:
+        return
+    if mode == "probe":
+        print("candidate")
+        return
+    if mode != "apply":
+        raise ValueError("invalid mode")
+    validate_secure_directory(state_root)
+    marker = state_root / "current-release"
+    current = state_root / "current.json"
+    if not marker.is_symlink() or not current.is_symlink():
+        return
+    if marker.lstat().st_uid != 0 or current.lstat().st_uid != 0:
+        return
+    release = marker.resolve(strict=True)
+    commit = release.name
+    if release.parent != release_root.resolve(strict=True) or not re.fullmatch(r"[0-9a-f]{40}", commit):
+        return
+    validate_secure_directory(release)
+    if os.readlink(current) != f"receipts/{commit}.json":
+        return
+    receipt = read_secure_json(state_root / "receipts" / f"{commit}.json")
+    if (receipt.get("schema_version") != 5
+            or receipt.get("environment") != "production"
+            or receipt.get("result") != "verified"
+            or receipt.get("lock_domain") != "weltgewebe-production-deployment-v1"
+            or any(receipt.get(k) != commit for k in ("commit", "api_commit", "frontend_commit"))):
+        return
+    # Inspect the canonical existing containers, not a mutable image tag.
+    api, ollama, worker = inspect("weltgewebe-api-1", "weltgewebe-ollama-1",
+                                  "weltgewebe-search-worker-1")
+    if not member(api, "api", release) or not healthy(api):
+        return
+    if json.loads(docker("exec", api["Id"], "wget", "-qO-",
+                         "http://127.0.0.1:8080/version")).get("commit") != commit:
+        return
+    if (not member(ollama, "ollama", release)
+            or not member(worker, "search-worker", release)
+            or worker["Image"] != api["Image"]
+            or any(row["HostConfig"]["NetworkMode"] != "container:" + api["Id"]
+                   for row in (ollama, worker))):
+        return
+    # The existing provider must still identify its digest-pinned image.
+    provider_ref = ollama["Config"].get("Image", "")
+    if not re.fullmatch(r"(?:docker\.io/)?ollama/ollama(?::[^@]+)?@sha256:[0-9a-f]{64}",
+                        provider_ref):
+        return
+    provider_image = json.loads(docker("image", "inspect", ollama["Image"]))[0]
+    digest = provider_ref.split("@", 1)[1]
+    if (provider_image.get("Id") != ollama["Image"]
+            or not any(ref.removeprefix("docker.io/") == "ollama/ollama@" + digest
+                       for ref in provider_image.get("RepoDigests") or [])):
+        return
+    # A worker may start only after that existing provider is healthy.
+    selected = {row["Id"] for row in stopped}
+    for row in (ollama, worker):
+        if row["Id"] not in selected:
+            continue
+        if service(row) == "search-worker" and not healthy(ollama):
+            return
+        fresh = inspect(row["Id"])[0]
+        if (fresh["State"].get("Status") != "exited"
+                or fresh["State"].get("Error") != error_prefix + api["Id"]
+                or not member(fresh, service(row), release)
+                or fresh["Image"] != row["Image"]
+                or fresh["HostConfig"]["NetworkMode"] != "container:" + api["Id"]
+                or not healthy(inspect(api["Id"])[0])):
+            continue
+        docker("start", fresh["Id"])
+        if not inspect(fresh["Id"])[0]["State"].get("Running"):
+            raise ValueError("namespace peer did not start")
+        print("production_namespace_peer_recovered=" + service(fresh))
+        # Wait until a subsequent timer invocation observes Ollama healthy.
+        if service(fresh) == "ollama":
+            return
+
+try:
+    recover()
+except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+    # No release or receipt is written. Ordinary release reconciliation may
+    # still repair degraded runtime state; do not emit secrets or inspect JSON.
+    print("production_namespace_peer_recovery=unavailable", file=sys.stderr)
+    raise SystemExit(1)
+PY_NAMESPACE_BOOT
+}
+
 [[ "$EUID" -eq 0 ]] || fail "production reconciler must run as root"
 [[ -d "$SOURCE_CHECKOUT" && ! -L "$SOURCE_CHECKOUT" ]] || fail "source checkout is unsafe: $SOURCE_CHECKOUT"
 [[ -f "$RUNTIME_ENV" && ! -L "$RUNTIME_ENV" ]] || fail "runtime environment is missing or unsafe: $RUNTIME_ENV"
@@ -2858,6 +3004,25 @@ if [[ -d "$RECEIPT_ROOT" || -L "$RECEIPT_ROOT" ]]; then
       resume_pending_runtime_rollback "$pending_runtime" ||
         fail "previous deployment is not settled; recovery remains pending"
       exit 0
+    fi
+    exec 9>&-
+  fi
+fi
+
+# Restore already-deployed namespace peers after an engine boot ordering
+# failure even if a newer main is held or a previous target rolled back.
+# This is not new-release admission. The existing lock and prior verified
+# receipt are mandatory; unsettled runtime rollback always takes precedence.
+if [[ -L "$STATE_ROOT/current-release" && -f "$PRODUCTION_LOCK_FILE" &&
+  ! -L "$PRODUCTION_LOCK_FILE" ]]; then
+  namespace_candidate="$(recover_namespace_peers probe)" || namespace_candidate=""
+  if [[ "$namespace_candidate" == "candidate" ]]; then
+    acquire_production_lock
+    pending_runtime="$(pending_runtime_rollback)" || fail "pending deployment evidence is unsafe"
+    if [[ -z "$pending_runtime" ]]; then
+      python3 -I "$AUTHORIZER" --preflight ||
+        fail "production HOLD withdrawn before namespace recovery"
+      recover_namespace_peers apply || true
     fi
     exec 9>&-
   fi
