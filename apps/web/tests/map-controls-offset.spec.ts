@@ -224,6 +224,52 @@ test.describe("MapLibre control placement", () => {
     }
   });
 
+  test("mobile zoom remains operable with either map lens open", async ({
+    page,
+  }) => {
+    await page.emulateMedia({ reducedMotion: "reduce" });
+    for (const [width, height] of [
+      [320, 640],
+      [390, 844],
+      [520, 600],
+      [521, 600],
+      [768, 600],
+    ]) {
+      await page.setViewportSize({ width, height });
+      for (const [action, overlay, closeLabel] of [
+        ["tool-fan-find", "search-overlay", "Finden schließen"],
+        ["tool-fan-map-content", "filter-overlay", "Karteninhalt schließen"],
+      ]) {
+        await page.getByTestId(action).click();
+        const lens = page.getByTestId(overlay);
+        await expect(lens).toBeVisible();
+        const zoomIn = page.locator(".maplibregl-ctrl-zoom-in");
+        const zoomOut = page.locator(".maplibregl-ctrl-zoom-out");
+        const lensBox = await lens.boundingBox();
+        expect(lensBox).not.toBeNull();
+        for (const control of [zoomIn, zoomOut]) {
+          const box = await control.boundingBox();
+          expect(box).not.toBeNull();
+          expect(
+            overlap(box!, lensBox!),
+            `${width}x${height}: ${overlay} covers a zoom button`,
+          ).toBe(false);
+          await control.click({ trial: true, timeout: 3000 });
+        }
+        const readZoom = () =>
+          page.evaluate(() => (window as any).__TEST_MAP__.getZoom());
+        const initialZoom = await readZoom();
+        await zoomIn.click({ timeout: 3000 });
+        await expect.poll(readZoom).toBeGreaterThan(initialZoom + 0.5);
+        await zoomOut.click({ timeout: 3000 });
+        await expect.poll(readZoom).toBeCloseTo(initialZoom, 1);
+        await expect(lens).toBeVisible();
+        await lens.getByRole("button", { name: closeLabel }).click();
+        await expect(lens).toBeHidden();
+      }
+    }
+  });
+
   test("focused desktop dock leaves room for attribution and zoom", async ({
     page,
   }) => {
