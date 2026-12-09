@@ -82,6 +82,40 @@
     height: 44px;
   }
 
+  /* Narrow maps reserve the bottom for the action dock and attribution.
+   * Keep native zoom controls accessible below the toolbar. */
+  @media (max-width: 520px) {
+    #map:not(.panel-open) :global(.maplibregl-ctrl-bottom-right) {
+      top: calc(env(safe-area-inset-top) + var(--toolbar-offset) + 8px);
+      bottom: auto !important;
+    }
+  }
+
+  /* Keep the native 44px controls and their MapLibre margin outside the
+     lenses. On touch layouts the lens can scroll, but must not cover the
+     zoom buttons; the same rail works for top and bottom control placement. */
+  @media (max-width: 768px) {
+    .shell:not(.panel-open) {
+      --lens-control-rail: calc(
+        env(safe-area-inset-right) + var(--map-control-edge) + 44px + 10px + 8px
+      );
+    }
+
+    .shell:not(.panel-open) :global(.search-overlay),
+    .shell:not(.panel-open) :global(.filter-overlay) {
+      left: auto;
+      right: var(--lens-control-rail);
+      max-width: calc(
+        100vw - var(--lens-control-rail) - 10px - env(safe-area-inset-left)
+      );
+      transform: none;
+    }
+
+    .shell:not(.panel-open) :global(.filter-overlay) {
+      width: min(380px, calc(100vw - 20px));
+    }
+  }
+
   @media (min-width: 769px) {
     #map.panel-open :global(.maplibregl-ctrl-bottom-right) {
       right: calc(

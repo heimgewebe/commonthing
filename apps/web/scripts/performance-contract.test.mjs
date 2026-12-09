@@ -83,7 +83,7 @@ function validContract(overrides = {}) {
               timeout_ms: 10000,
             },
             interaction: {
-              test_ids: ["tool-fan-trigger", "tool-fan-find"],
+              test_ids: ["tool-fan-find"],
               expected_test_id: "search-overlay",
               settle_frames: 2,
             },

@@ -1,10 +1,11 @@
 <script lang="ts">
   import { tick } from "svelte";
-  import ToolFanMenu from "./ToolFanMenu.svelte";
+  import FanAction from "./FanAction.svelte";
   import {
     contextPanelOpen,
     systemState,
     enterKomposition,
+    kompositionDraft,
   } from "$lib/stores/uiView";
   import { isSearchOpen, closeSearch } from "$lib/stores/searchStore";
   import {
@@ -17,28 +18,27 @@
     toggleFilterExclusive,
   } from "$lib/stores/overlayManager";
   import {
-    mapChrome,
-    TOOL_FAN_BRANCH,
-    toggleToolFan,
-    closeToolFan as closeToolFanState,
-    showToolFanBranch,
-  } from "$lib/stores/mapChrome";
-  import {
     setRestoreTarget,
     suppressNextRestore,
   } from "$lib/utils/focusManager";
   import { authStore } from "$lib/auth/store";
 
   let fanEl: HTMLDivElement | undefined = $state();
-  let triggerEl: HTMLButtonElement | undefined = $state();
 
-  let open = $derived($mapChrome.toolFanOpen);
-  let branch = $derived($mapChrome.toolFanBranch);
   let canCreateNode = $derived($authStore.authenticated);
-  let canCreateProposal = $derived(
-    $authStore.authenticated && $authStore.role === "gast",
+  let needsLogin = $derived($authStore.state === "unauthenticated");
+  let creatingNode = $derived($kompositionDraft?.mode === "new-knoten");
+  let placingGarnrolle = $derived(
+    $kompositionDraft?.mode === "place-garnrolle",
   );
-  let hasWeavingAction = $derived(canCreateNode || canCreateProposal);
+  let restoreAfterComposition = false;
+
+  function actionElement(testId: string): HTMLElement | undefined {
+    return (
+      fanEl?.querySelector<HTMLElement>('[data-testid="' + testId + '"]') ??
+      undefined
+    );
+  }
 
   function closeLensesWithoutRestore(): void {
     if ($isSearchOpen) {
@@ -51,116 +51,97 @@
     }
   }
 
-  function closeFan(restoreFocus = false): void {
-    if (!open) return;
-    closeToolFanState();
-    if (restoreFocus) tick().then(() => triggerEl?.focus());
-  }
-
-  function handleTrigger(): void {
-    if (!open) closeLensesWithoutRestore();
-    toggleToolFan();
-  }
-
   function onFind(): void {
-    if (triggerEl) setRestoreTarget("search", triggerEl);
-    closeToolFanState();
+    const target = actionElement("tool-fan-find");
+    if (target) setRestoreTarget("search", target);
     toggleSearchExclusive();
   }
 
   function onMapContent(): void {
-    if (triggerEl) setRestoreTarget("filter", triggerEl);
-    closeToolFanState();
+    const target = actionElement("tool-fan-map-content");
+    if (target) setRestoreTarget("filter", target);
     toggleFilterExclusive();
   }
 
-  function openWeaveBranch(): void {
-    showToolFanBranch(TOOL_FAN_BRANCH.weave);
-    tick().then(() => {
-      fanEl
-        ?.querySelector<HTMLElement>(
-          '[data-testid="tool-fan-create-node"]:not(:disabled), [data-testid="tool-fan-create-proposal"]:not(:disabled)',
-        )
-        ?.focus();
-    });
-  }
-
   function onCreateNode(): void {
-    if (!canCreateNode) return;
+    if (!canCreateNode || placingGarnrolle) return;
     closeLensesWithoutRestore();
-    enterKomposition({ mode: "new-knoten", source: "tool-fan" });
-    closeToolFanState();
-  }
-
-  function handleWindowPointerDown(event: PointerEvent): void {
-    if (!open || !fanEl) return;
-    if (!fanEl.contains(event.target as Node)) closeFan();
-  }
-
-  function handleWindowKeydown(event: KeyboardEvent): void {
-    if (!open || event.defaultPrevented || event.repeat) return;
-    if (event.key === "Escape") {
-      event.preventDefault();
-      closeFan(true);
+    // Repeated activation must not discard an existing draft.
+    if (creatingNode) {
+      void tick().then(() =>
+        document
+          .querySelector<HTMLElement>('[data-testid="context-panel"] #title')
+          ?.focus(),
+      );
+      return;
     }
+    restoreAfterComposition = true;
+    enterKomposition({ mode: "new-knoten", source: "tool-fan" });
   }
 
-  function handleFocusOut(event: FocusEvent): void {
-    if (!open) return;
-    const next = event.relatedTarget as Node | null;
-    if (next && fanEl?.contains(next)) return;
-    tick().then(() => {
-      if (open && fanEl && !fanEl.contains(document.activeElement)) closeFan();
-    });
-  }
+  $effect(() => {
+    if ($systemState === "navigation" && restoreAfterComposition) {
+      restoreAfterComposition = false;
+      void tick().then(() => {
+        if (
+          $systemState === "navigation" &&
+          document.activeElement === document.body
+        )
+          actionElement("tool-fan-weave")?.focus();
+      });
+    } else if ($systemState === "fokus") {
+      restoreAfterComposition = false;
+    }
+  });
 </script>
-
-<svelte:window
-  onpointerdown={handleWindowPointerDown}
-  onkeydown={handleWindowKeydown}
-/>
 
 <div
   class="tool-fan"
   class:panel-open={$contextPanelOpen}
-  class:expanded={open}
+  class:placing-garnrolle={placingGarnrolle}
   bind:this={fanEl}
   data-testid="tool-fan"
-  data-expanded={open ? "true" : "false"}
-  data-branch={branch}
-  onfocusout={handleFocusOut}
 >
-  <button
-    type="button"
-    class="fan-trigger"
-    bind:this={triggerEl}
-    data-testid="tool-fan-trigger"
-    aria-label={open ? "Aktionen schließen" : "Aktionen öffnen"}
-    aria-expanded={open}
-    aria-controls="tool-fan-actions"
-    onclick={handleTrigger}
+  <div
+    class="action-dock"
+    role="group"
+    aria-label="Kartenaktionen"
+    data-testid="tool-fan-dock"
   >
-    <span class="trigger-symbol" aria-hidden="true">{open ? "×" : "✣"}</span>
-    <span>Aktionen</span>
-  </button>
-
-  <ToolFanMenu
-    {open}
-    {branch}
-    searchOpen={$isSearchOpen}
-    filterOpen={$isFilterOpen}
-    compositionActive={$systemState === "komposition"}
-    activeFilterCount={$activeFilterCount}
-    {canCreateNode}
-    {canCreateProposal}
-    {hasWeavingAction}
-    on:find={onFind}
-    on:mapContent={onMapContent}
-    on:openWeave={openWeaveBranch}
-    on:back={() => showToolFanBranch(TOOL_FAN_BRANCH.root)}
-    on:createNode={onCreateNode}
-    on:close={() => closeToolFanState()}
-  />
+    <FanAction
+      label="Suchen"
+      symbol="⌕"
+      testId="tool-fan-find"
+      active={$isSearchOpen}
+      onclick={onFind}
+    />
+    <FanAction
+      label="Filter"
+      symbol="☷"
+      testId="tool-fan-map-content"
+      active={$isFilterOpen}
+      onclick={onMapContent}
+    >
+      {#if $activeFilterCount > 0}
+        <span
+          class="count-badge"
+          aria-label={String($activeFilterCount) + " aktiv"}
+          >{$activeFilterCount}</span
+        >
+      {/if}
+    </FanAction>
+    <FanAction
+      label="Beitragen"
+      symbol="+"
+      testId="tool-fan-weave"
+      active={creatingNode}
+      href={needsLogin ? "/login" : null}
+      disabled={placingGarnrolle || (!canCreateNode && !needsLogin)}
+      ariaLabel={needsLogin ? "Beitragen – zuerst anmelden" : undefined}
+      title={needsLogin ? "Zum Beitragen anmelden" : "Eintrag erstellen"}
+      onclick={onCreateNode}
+    />
+  </div>
 </div>
 
 <style>
@@ -169,43 +150,89 @@
     left: 50%;
     bottom: calc(var(--tool-fan-edge) + env(safe-area-inset-bottom));
     z-index: var(--z-map-fan);
-    width: max-content;
+    width: min(330px, calc(100vw - 24px));
     transform: translateX(-50%);
-    transition:
-      left var(--motion-ui),
-      bottom var(--motion-ui);
+    /* Width-dependent bottom offsets must take effect immediately: native
+       attribution moves synchronously when the viewport changes. */
+    transition: left var(--motion-ui);
   }
 
-  .fan-trigger {
-    box-sizing: border-box;
-    min-width: var(--tool-fan-collapsed-width);
-    min-height: var(--tool-fan-size);
-    padding: 0 0.9rem;
+  .action-dock {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 2px;
+    padding: 4px;
     border: 1px solid var(--panel-border-strong);
-    border-radius: 999px;
-    background: var(--panel);
-    color: var(--text);
+    border-radius: 16px;
+    background: var(--panel-solid);
     box-shadow: var(--shadow);
-    backdrop-filter: blur(var(--map-lens-blur));
-    display: inline-flex;
-    align-items: center;
+  }
+
+  .action-dock :global(.fan-action) {
+    min-width: 0;
+    width: 100%;
+    min-height: 48px;
+    padding: 0 0.3rem;
     justify-content: center;
-    gap: 0.45rem;
-    font-weight: 700;
-    cursor: pointer;
+    gap: 0.2rem;
+    border-color: transparent;
+    border-radius: 11px;
+    background: transparent;
+    box-shadow: none;
+    backdrop-filter: none;
+    font-size: 0.875rem;
+    font-weight: 600;
   }
 
-  .trigger-symbol {
-    font-size: 1.2rem;
-    line-height: 1;
+  .action-dock :global(.fan-action.active) {
+    border-color: var(--accent);
+    background: var(--accent-soft);
   }
 
-  .fan-trigger:focus-visible {
-    outline: 3px solid var(--accent);
-    outline-offset: 3px;
+  .action-dock :global(.fan-action:hover:not(:disabled)) {
+    border-color: var(--panel-border-strong);
   }
 
+  .action-dock
+    :global(.fan-action[data-testid="tool-fan-weave"]:not(:disabled)) {
+    border-color: var(--accent);
+    background: var(--accent);
+    color: var(--bg);
+  }
+
+  .action-dock
+    :global(
+      .fan-action[data-testid="tool-fan-weave"]:not(:disabled) .fan-symbol
+    ) {
+    color: var(--bg);
+  }
+
+  .action-dock :global(.fan-action[data-testid="tool-fan-weave"].active) {
+    box-shadow: inset 0 0 0 2px var(--bg);
+  }
+
+  .count-badge {
+    min-width: 1.15rem;
+    height: 1.15rem;
+    padding: 0 0.15rem;
+    display: grid;
+    place-items: center;
+    border-radius: 999px;
+    background: var(--accent);
+    color: var(--bg);
+    font-size: 0.75rem;
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* The attribution stays below the dock until the full map is wide
+     enough to keep both corner controls beside it. */
   @media (max-width: 768px) {
+    .tool-fan {
+      bottom: calc(42px + var(--tool-fan-edge) + env(safe-area-inset-bottom));
+    }
+  }
+
+  @media (max-width: 768px), (max-height: 500px) and (pointer: coarse) {
     .tool-fan.panel-open {
       display: none;
     }
@@ -214,17 +241,21 @@
   @media (min-width: 769px) {
     .tool-fan.panel-open {
       left: calc((100vw - var(--context-panel-width)) / 2);
-      --tool-fan-menu-width: max(
-        304px,
-        calc(100vw - var(--context-panel-width) - 24px)
-      );
+      /* Leave room for the native zoom control in the remaining map,
+         even just above the mobile focus-panel breakpoint. */
+      width: min(330px, calc(100vw - var(--context-panel-width) - 148px));
     }
   }
 
-  @media (prefers-reduced-transparency: reduce) {
-    .fan-trigger {
-      background: var(--panel-solid);
-      backdrop-filter: none;
+  @media (min-width: 769px) and (max-width: 1040px) {
+    .tool-fan.panel-open {
+      bottom: calc(42px + var(--tool-fan-edge) + env(safe-area-inset-bottom));
+    }
+  }
+
+  @media (max-width: 1024px), (max-width: 1400px) and (any-pointer: coarse) {
+    .tool-fan.placing-garnrolle {
+      display: none;
     }
   }
 

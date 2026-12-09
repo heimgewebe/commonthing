@@ -69,13 +69,12 @@ test("Hauptmenü führt verständlich zu Kartenfunktionen und Seiten", async ({
   await page.keyboard.press("Escape");
   await expect(page.getByTestId("site-menu")).not.toHaveAttribute("open");
   await expect(trigger).toBeFocused();
-  await expect(page.getByTestId("tool-fan-trigger")).toContainText("Aktionen");
-  await page.getByTestId("tool-fan-trigger").click();
+  await expect(page.getByTestId("tool-fan-dock")).toBeVisible();
   await expect(page.getByTestId("tool-fan-find")).toContainText("Suchen");
   await expect(page.getByTestId("tool-fan-map-content")).toContainText(
     "Filter",
   );
-  await expect(page.getByTestId("tool-fan-weave")).toContainText("Erstellen");
+  await expect(page.getByTestId("tool-fan-weave")).toContainText("Beitragen");
 });
 
 for (const [width, height] of [
