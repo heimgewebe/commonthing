@@ -83,55 +83,43 @@
         data-testid="map-welcome"
       >
         <header>
-          <h2 id="map-welcome-title">Was möchtest du hier tun?</h2>
+          <h2 id="map-welcome-title">Finden, teilen, mitentscheiden</h2>
           <button
             aria-label="Einführung schließen"
             onclick={() => dismiss(true)}>×</button
           >
         </header>
-        <p>
-          Finde Menschen und Ideen in deiner Nähe oder bring etwas Eigenes ein.
-        </p>
         <div class="actions">
-          <button onclick={find}
-            >Suchen <small>Menschen, Orte und Projekte finden</small></button
-          >
+          <button onclick={find}>Suchen</button>
           {#if $authStore.authenticated}
-            <button onclick={offer}
-              >Eintrag erstellen <small>Etwas auf der Karte teilen</small
-              ></button
-            >
+            <button onclick={offer}>Eintrag erstellen</button>
           {:else}
             <a href="/login">Eintrag erstellen <small>Zuerst anmelden</small></a
             >
           {/if}
-          <a href="/antraege" onclick={() => dismiss()}
-            >Anträge ansehen <small>Gemeinsam entscheiden</small></a
-          >
+          <a href="/antraege" onclick={() => dismiss()}>Anträge ansehen</a>
         </div>
         <p class="terms">
-          Deine <strong>Garnrolle</strong> ist dein Profil. Ein
-          <strong>Knoten</strong>
-          ist ein Ort, Angebot oder Projekt. Ein <strong>Faden</strong> zeigt eine
-          Verbindung.
+          <strong>Garnrolle</strong>: dein Profil.
+          <strong>Knoten</strong>: Ort, Angebot oder Projekt.
+          <strong>Faden</strong>: Verbindung.
         </p>
       </section>
     {/if}
     <button
       class="recall"
       bind:this={trigger}
+      hidden={open}
       aria-expanded={open}
       aria-controls={open ? "map-welcome" : undefined}
       onclick={() => {
-        open = !open;
-        if (!open) dismiss();
-        else
-          void tick().then(() =>
-            card?.querySelector<HTMLButtonElement>(".actions button")?.focus(),
-          );
+        open = true;
+        void tick().then(() =>
+          card?.querySelector<HTMLButtonElement>(".actions button")?.focus(),
+        );
       }}
     >
-      {open ? "Später entdecken" : "Karte kennenlernen"}
+      Karte kennenlernen
     </button>
   </div>
 {/if}
@@ -157,9 +145,9 @@
     pointer-events: auto;
     box-sizing: border-box;
     width: 100%;
-    max-height: min(320px, 32dvh);
+    max-height: min(200px, 32dvh);
     overflow: auto;
-    padding: 12px;
+    padding: 8px;
     border: 1px solid var(--panel-border-strong);
     border-radius: 16px;
     background: var(--panel-solid);
@@ -172,21 +160,20 @@
     gap: 8px;
   }
   h2 {
-    font-size: 1rem;
+    font-size: 0.95rem;
+    line-height: 1.2;
     margin: 0;
     flex: 1;
   }
-  p {
-    font-size: 0.875rem;
-    line-height: 1.4;
-    margin: 8px 0;
-  }
   .terms {
-    margin-bottom: 0;
+    font-size: 0.8rem;
+    line-height: 1.35;
+    margin: 6px 0 0;
   }
   .actions {
     display: grid;
-    gap: 6px;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 4px;
   }
   button,
   a {
@@ -202,22 +189,37 @@
     text-decoration: none;
   }
   header button {
+    flex: 0 0 44px;
     min-width: 44px;
+    padding: 0;
   }
   .actions button,
   .actions a {
-    text-align: left;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    min-width: 0;
+    padding: 4px;
+    text-align: center;
+    font-size: 0.875rem;
+    line-height: 1.2;
+    overflow-wrap: anywhere;
     font-weight: 700;
   }
   small {
     display: block;
-    font-size: 0.8rem;
+    font-size: 0.75rem;
+    line-height: 1.2;
     font-weight: 400;
   }
   .recall {
     pointer-events: auto;
     font-size: 0.8rem;
     border-radius: 999px;
+  }
+  .recall[hidden] {
+    display: none;
   }
   button:focus-visible,
   a:focus-visible {
@@ -226,7 +228,12 @@
   }
   /* Initial map markers remain exposed; short landscape keeps the original
      top-anchored placement and native welcome-card touch scrolling. */
-  @media (max-width: 640px) and (min-height: 541px) {
+  @media (min-width: 641px) and (max-width: 900px) {
+    .welcome {
+      width: min(320px, calc(100vw - 48px));
+    }
+  }
+  @media (max-width: 768px) and (min-height: 541px) {
     .welcome {
       top: auto;
       bottom: calc(170px + env(safe-area-inset-bottom));
