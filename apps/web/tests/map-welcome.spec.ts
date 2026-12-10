@@ -48,7 +48,7 @@ for (const width of [320, 390]) {
       for (const selector of [
         ".topbar",
         ".maplibregl-ctrl-bottom-right",
-        "[data-testid=tool-fan-trigger]",
+        "[data-testid=tool-fan-dock]",
       ]) {
         const other = await page.locator(selector).first().boundingBox();
         expect(other).not.toBeNull();
@@ -199,9 +199,13 @@ test("storage failure and existing tools do not block the map", async ({
   await mockApiResponses(page);
   await page.goto("/map");
   await expect(page.getByTestId("map-welcome")).toBeVisible();
-  await page.getByTestId("tool-fan-trigger").click();
+  await page.getByTestId("tool-fan-find").click();
   await expect(page.getByTestId("map-welcome")).toHaveCount(0);
+  await expect(
+    page.getByRole("combobox", { name: "Suchbegriff" }),
+  ).toBeFocused();
   await page.keyboard.press("Escape");
+  await expect(page.getByTestId("search-overlay")).toHaveCount(0);
   await expect(
     page.getByRole("button", { name: "Karte kennenlernen" }),
   ).toBeVisible();

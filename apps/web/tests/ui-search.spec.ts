@@ -137,7 +137,7 @@ test.describe("Search mode", () => {
       directionBox!.x + directionBox!.width > searchBox!.x;
     expect(overlapsSearchBox).toBe(false);
     const toolTriggerBox = await page
-      .getByTestId("tool-fan-trigger")
+      .getByTestId("tool-fan-dock")
       .boundingBox();
     expect(toolTriggerBox).not.toBeNull();
     const overlapsToolTrigger =
@@ -392,7 +392,7 @@ test.describe("Search mode", () => {
     );
     await page.waitForSelector(".map-marker");
 
-    const trigger = page.getByTestId("tool-fan-trigger");
+    const trigger = page.getByTestId("tool-fan-find");
     await activateToolFanAction(page, "find");
 
     const searchOverlay = page.locator('[data-testid="search-overlay"]');

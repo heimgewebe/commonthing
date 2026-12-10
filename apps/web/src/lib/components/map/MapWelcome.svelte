@@ -18,7 +18,6 @@
     $contextPanelOpen ||
       $isSearchOpen ||
       $isFilterOpen ||
-      $mapChrome.toolFanOpen ||
       $mapChrome.attentionOverflowOpen ||
       $mapChrome.attentionCardOpen,
   );

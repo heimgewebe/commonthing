@@ -458,6 +458,28 @@ class HoldReleaseVerificationTests(unittest.TestCase):
             "backend_compatibility": rollback_proof,
             "runtime": {name: {"image": new} for name in ("api", "search-worker")}}), old)
 
+    def test_backend_routine_excludes_policy_changes_and_live_reverts(self) -> None:
+        repo, _ = self.fixture_repo()
+        path = "policies/performance.v1.json"
+        previous = self.change(repo, path, "{}")
+        # Preserve the pre-existing web-only opt-in semantics.
+        self.admit(repo, previous)
+        self.data["routine_backend_releases"] = True
+        self.write()
+        with self.assertRaises(verifier.HoldReleaseError):
+            verifier.verify_routine_source(repo, self.data, previous, expected_uid=self.uid)
+        # A later revert can make the cumulative grant delta purely web-only,
+        # but must not hide an actual policy change from the live baseline.
+        (repo / path).unlink()
+        self.commit(repo)
+        target = self.change(repo, "apps/web/src/test.ts")
+        self.admit(repo, target)
+        baseline = {"commit": previous, "archive": "web-old.tar.gz",
+                    "web_artifact_sha256": "a" * 64}
+        with self.assertRaises(verifier.HoldReleaseError):
+            verifier.verify_routine_backend_transition(
+                repo, target, baseline, root=self.root, expected_uid=self.uid)
+
     def test_backend_routine_excludes_unproved_worker_auth_and_persistence(self) -> None:
         repo, base = self.fixture_repo()
         self.data["routine_backend_releases"] = True
