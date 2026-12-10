@@ -158,8 +158,9 @@
 
 <style>
   .auth-slot {
-    grid-column: 3;
+    grid-column: 2;
     justify-self: end;
+    position: relative;
     display: flex;
     align-items: center;
     gap: 0.35rem;
@@ -167,7 +168,7 @@
   }
 
   .site-menu {
-    position: relative;
+    position: static;
     flex: 0 0 auto;
     color: var(--text);
   }
@@ -178,6 +179,7 @@
     align-items: center;
     justify-content: center;
     gap: 0.4rem;
+    min-width: 44px;
     min-height: 44px;
     padding: 0 0.8rem;
     border: 1px solid var(--panel-border-strong);
@@ -211,6 +213,7 @@
     display: grid;
     gap: 0.15rem;
     width: min(20rem, calc(100vw - 24px));
+    width: min(20rem, 100cqw);
     max-height: calc(100dvh - var(--toolbar-offset) - 1rem);
     overflow-y: auto;
     padding: 0.45rem;
@@ -235,16 +238,6 @@
   .site-menu-links a:hover,
   .site-menu-links a:focus-visible {
     background: var(--accent-soft);
-  }
-
-  @media (max-width: 768px) {
-    /* The guest badge can move the trigger away from the screen edge.
-     * Anchor the expanded navigation to the viewport, not that trigger. */
-    .site-menu-links {
-      position: fixed;
-      top: calc(var(--toolbar-offset) + env(safe-area-inset-top) + 0.5rem);
-      right: 12px;
-    }
   }
 
   .site-menu summary:focus-visible,
@@ -326,13 +319,14 @@
   }
 
   .auth-retry {
-    min-height: 36px;
+    min-width: 44px;
+    min-height: 44px;
     max-width: 9rem;
     padding: 0 0.65rem;
     font-size: 0.75rem;
   }
 
-  @media (max-width: 768px) {
+  @container maptopbar (max-width: 760px) {
     .message-entry {
       box-sizing: border-box;
       width: 44px;
@@ -363,7 +357,7 @@
     }
   }
 
-  @media (max-width: 510px) {
+  @container maptopbar (max-width: 486px) {
     .auth-slot {
       gap: 0.125rem;
     }

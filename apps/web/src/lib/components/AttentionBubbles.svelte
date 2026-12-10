@@ -1,6 +1,6 @@
 <script lang="ts">
   import { flip } from "svelte/animate";
-  import { onMount } from "svelte";
+  import { onMount, tick } from "svelte";
   import {
     accountAttentionRuntime,
     retainAccountAttentionRuntime,
@@ -16,14 +16,14 @@
   } from "./topBarAttentionState";
 
   let attentionEl: HTMLElement | undefined = $state();
-  let controlCapacity = $state(3);
+  let controlCapacity = $state(1);
   let reducedMotion = $state(false);
   let overflowOpen = $state(false);
   let activeItemId: string | null = $state(null);
 
   let visibleCount = $derived.by(() => {
     const total = $accountAttentionRuntime.items.length;
-    return total <= controlCapacity ? total : Math.max(1, controlCapacity - 1);
+    return total <= controlCapacity ? total : Math.max(0, controlCapacity - 1);
   });
   let visibleItems = $derived(
     $accountAttentionRuntime.items.slice(0, visibleCount),
@@ -73,6 +73,23 @@
   function selectOverflowAttention(id: string): void {
     activeItemId = id;
     overflowOpen = false;
+    void tick().then(() => {
+      if (activeItemId === id) {
+        attentionEl
+          ?.querySelector<HTMLElement>(".attention-card-action")
+          ?.focus();
+      }
+    });
+  }
+
+  function focusAttentionTrigger(id: string | null = null): void {
+    const direct = Array.from(
+      attentionEl?.querySelectorAll<HTMLElement>(".attention-bubble") ?? [],
+    ).find((element) => element.dataset.attentionId === id);
+    const fallback =
+      attentionEl?.querySelector<HTMLElement>(".attention-overflow-trigger") ??
+      attentionEl?.querySelector<HTMLElement>(".attention-bubble");
+    (direct ?? fallback)?.focus();
   }
 
   function closeAttentionSurfaces(): void {
@@ -88,25 +105,63 @@
   function handleWindowKeydown(event: KeyboardEvent): void {
     if (event.key !== "Escape" || (!activeItem && !overflowOpen)) return;
     event.preventDefault();
+    const restore = attentionEl?.contains(document.activeElement);
+    const id = activeItemId;
     closeAttentionSurfaces();
+    if (restore) void tick().then(() => focusAttentionTrigger(id));
   }
 
-  function syncViewportState(): void {
-    const topbar = document.querySelector<HTMLElement>(".topbar");
-    const topbarWidth =
-      topbar?.getBoundingClientRect().width ?? window.innerWidth;
-    const rootFontSize =
-      Number.parseFloat(getComputedStyle(document.documentElement).fontSize) ||
-      16;
-    const gap = rootFontSize * 0.35;
-    const leftTrackWidth = Math.max(44, (topbarWidth - 24) / 2);
-    controlCapacity = Math.max(
-      2,
-      Math.min(7, Math.floor((leftTrackWidth + gap) / (44 + gap))),
-    );
-  }
+  // Observe the allocated grid track, not the viewport or the row's
+  // intrinsic content width. Auth changes and the focus panel resize it.
+  $effect(() => {
+    const track = attentionEl;
+    if (!track) return;
+    const row = track.querySelector<HTMLElement>(".attention-row");
+    if (!row) return;
+    const syncCapacity = () => {
+      const gap = Number.parseFloat(getComputedStyle(row).columnGap) || 0;
+      const available = track.getBoundingClientRect().width;
+      controlCapacity = Math.max(
+        1,
+        Math.min(7, Math.floor((available + gap) / (44 + gap))),
+      );
+    };
+    const observer = new ResizeObserver(syncCapacity);
+    observer.observe(track);
+    syncCapacity();
+    return () => observer.disconnect();
+  });
+
+  // Moving an item between direct controls and overflow must not strand
+  // keyboard focus on a removed button. Never steal focus outside this nav.
+  $effect.pre(() => {
+    const visibleIds = new Set(visibleItems.map((item) => item.id));
+    const hiddenIds = new Set(hiddenItems.map((item) => item.id));
+    const focused = document.activeElement;
+    if (!(focused instanceof HTMLElement) || !attentionEl?.contains(focused))
+      return;
+    const id = focused.dataset.attentionId ?? null;
+    const disappearing =
+      (id !== null &&
+        focused.matches(".attention-bubble") &&
+        !visibleIds.has(id)) ||
+      (id !== null &&
+        focused.matches(".attention-overflow-item") &&
+        !hiddenIds.has(id)) ||
+      (focused.matches(".attention-overflow-trigger") && hiddenIds.size === 0);
+    if (!disappearing) return;
+    void tick().then(() => {
+      if (
+        document.activeElement === focused ||
+        document.activeElement === document.body
+      ) {
+        focusAttentionTrigger(id);
+      }
+    });
+  });
 
   $effect(() => {
+    if (hiddenItems.length === 0 && overflowOpen) overflowOpen = false;
     setAttentionOverflowOpen(hiddenItems.length > 0 && overflowOpen);
   });
 
@@ -124,10 +179,6 @@
     const syncMotion = () => {
       reducedMotion = motionQuery.matches;
     };
-    const topbar = document.querySelector<HTMLElement>(".topbar");
-    const resizeObserver = new ResizeObserver(syncViewportState);
-    if (topbar) resizeObserver.observe(topbar);
-    syncViewportState();
     syncMotion();
     motionQuery.addEventListener("change", syncMotion);
 
@@ -135,7 +186,6 @@
       setAttentionOverflowOpen(false);
       setAttentionCardOpen(false);
       releaseRuntime();
-      resizeObserver.disconnect();
       motionQuery.removeEventListener("change", syncMotion);
     };
   });
@@ -286,16 +336,18 @@
   .attention-bubbles {
     position: relative;
     grid-column: 1;
-    justify-self: start;
+    justify-self: stretch;
     min-width: 0;
-    pointer-events: auto;
+    pointer-events: none;
   }
 
   .attention-row {
     display: flex;
     align-items: center;
     gap: 0.35rem;
+    width: max-content;
     min-width: 0;
+    pointer-events: auto;
   }
 
   .attention-bubble,
@@ -394,7 +446,7 @@
   }
 
   .attention-overflow {
-    position: relative;
+    position: static;
   }
 
   .attention-overflow > summary {
@@ -417,6 +469,7 @@
     top: calc(100% + 8px);
     left: 0;
     width: min(290px, calc(100vw - 24px));
+    width: min(290px, 100cqw);
     max-height: min(55vh, 360px);
     overflow: auto;
     display: grid;
@@ -511,9 +564,11 @@
   .attention-card {
     box-sizing: border-box;
     position: absolute;
+    pointer-events: auto;
     top: calc(100% + 8px);
     left: 0;
     width: min(290px, calc(100vw - 24px));
+    width: min(290px, 100cqw);
     display: grid;
     grid-template-columns: 36px minmax(0, 1fr);
     gap: 0.6rem;
