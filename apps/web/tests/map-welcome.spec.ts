@@ -76,8 +76,11 @@ for (const width of [320, 390]) {
 for (const viewport of [
   { width: 320, height: 640 },
   { width: 390, height: 844 },
+  { width: 641, height: 600 },
+  { width: 768, height: 600 },
+  { width: 820, height: 1180 },
 ]) {
-  test(`mobile welcome does not cover the initial map markers at ${viewport.width}px`, async ({
+  test(`welcome does not cover the initial map markers at ${viewport.width}px`, async ({
     page,
   }) => {
     await page.setViewportSize(viewport);
@@ -129,7 +132,7 @@ test("short landscape keeps introduction controls below topbar", async ({
   await expect(welcome).toBeVisible();
   const bar = await page.locator(".topbar").boundingBox();
   const heading = await welcome
-    .getByRole("heading", { name: /Was möchtest/ })
+    .getByRole("heading", { name: /Finden, teilen, mitentscheiden/ })
     .boundingBox();
   const close = await welcome
     .getByRole("button", { name: "Einführung schließen" })
@@ -140,16 +143,14 @@ test("short landscape keeps introduction controls below topbar", async ({
   expect(close!.y + close!.height).toBeLessThanOrEqual(320);
 });
 
-test("short mobile welcome copy retains native scrolling", async ({ page }) => {
-  await page.setViewportSize({ width: 390, height: 640 });
+test("short landscape welcome retains native scrolling", async ({ page }) => {
+  await page.setViewportSize({ width: 568, height: 320 });
   await mockApiResponses(page);
   await page.goto("/map");
   const welcome = page.getByTestId("map-welcome");
   await expect(welcome).toBeVisible();
-  const paragraphs = welcome.locator("p");
-  const paragraph = paragraphs.first();
-  const paragraphBox = await paragraph.boundingBox();
-  expect(paragraphBox).not.toBeNull();
+  const headingBox = await welcome.getByRole("heading").boundingBox();
+  expect(headingBox).not.toBeNull();
   const area = await welcome.evaluate((element) => ({
     scrollHeight: element.scrollHeight,
     clientHeight: element.clientHeight,
@@ -158,8 +159,8 @@ test("short mobile welcome copy retains native scrolling", async ({ page }) => {
   expect(area.scrollHeight).toBeGreaterThan(area.clientHeight);
   expect(area.pointerEvents).toBe("auto");
   await page.mouse.move(
-    paragraphBox!.x + paragraphBox!.width / 2,
-    paragraphBox!.y + Math.min(14, paragraphBox!.height / 2),
+    headingBox!.x + headingBox!.width / 2,
+    headingBox!.y + Math.min(14, headingBox!.height / 2),
   );
   await page.mouse.wheel(0, 150);
   await expect
@@ -325,3 +326,68 @@ test("map interaction dismisses without returning or taking focus", async ({
     page.getByTestId("map-welcome").getByRole("button", { name: /Suchen/ }),
   ).toBeFocused();
 });
+
+for (const viewport of [
+  { width: 320, height: 640 },
+  { width: 390, height: 844 },
+  { width: 641, height: 600 },
+  { width: 768, height: 600 },
+  { width: 820, height: 1180 },
+  { width: 1180, height: 820 },
+]) {
+  test(`compact introduction exposes all actions without scrolling at ${viewport.width}px`, async ({
+    page,
+  }) => {
+    await page.setViewportSize(viewport);
+    await mockApiResponses(page);
+    await page.goto("/map");
+    const welcome = page.getByTestId("map-welcome");
+    await expect(welcome).toBeVisible();
+    const geometry = await welcome.evaluate((element) => {
+      const card = element.getBoundingClientRect();
+      const bounds = element.parentElement!.getBoundingClientRect();
+      const terms = element.querySelector(".terms")!.getBoundingClientRect();
+      const inside = (r: DOMRect) =>
+        r.top >= card.top - 1 &&
+        r.bottom <= card.bottom + 1 &&
+        r.left >= card.left - 1 &&
+        r.right <= card.right + 1;
+      const overlaps = (a: DOMRect, b: DOMRect) =>
+        a.x < b.right && a.right > b.x && a.y < b.bottom && a.bottom > b.y;
+      return {
+        scroll: element.scrollHeight - element.clientHeight,
+        targetsFit: [...element.querySelectorAll("button,a")].every(
+          (target) => {
+            const r = target.getBoundingClientRect();
+            return r.width >= 44 && r.height >= 44 && inside(r);
+          },
+        ),
+        termsFit: inside(terms),
+        obstructedControls: [
+          ".topbar",
+          ".maplibregl-ctrl-bottom-right",
+          '[data-testid="tool-fan-dock"]',
+        ].filter((selector) => {
+          const target = document.querySelector(selector);
+          return target && overlaps(bounds, target.getBoundingClientRect());
+        }),
+      };
+    });
+    expect(geometry.scroll).toBeLessThanOrEqual(1);
+    expect(geometry.targetsFit).toBe(true);
+    expect(geometry.termsFit).toBe(true);
+    expect(geometry.obstructedControls).toEqual([]);
+    await expect(
+      welcome.getByRole("heading", { name: "Finden, teilen, mitentscheiden" }),
+    ).toBeVisible();
+    for (const term of ["Garnrolle", "Knoten", "Faden"]) {
+      await expect(welcome.getByText(term, { exact: true })).toBeVisible();
+    }
+    await expect(
+      welcome.getByRole("link", { name: /Eintrag erstellen/ }),
+    ).toContainText("Zuerst anmelden");
+    await expect(
+      page.getByRole("button", { name: "Später entdecken" }),
+    ).toHaveCount(0);
+  });
+}
