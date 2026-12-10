@@ -1863,6 +1863,105 @@ class MergeGroupEvidenceTests(unittest.TestCase):
     def test_exact_single_pr_merge_delta(self) -> None:
         self._verify()
 
+    def _advanced_base_fixture(self):
+        projected = self.base
+        base = "3" * 40
+        branch = f"gh-readonly-queue/main/pr-42-{base}"
+        run = {**self.run, "head_branch": branch}
+        ref = {**self.ref, "ref": "refs/heads/" + branch}
+        commit = {**self.commit, "parents": [{"sha": base}, {"sha": self.head}]}
+        comparison = self._compare(base, self.group, self.files)
+        delta = [{"filename": "other.txt", "status": "modified", "sha": "4" * 40}]
+        advance = self._compare(projected, base, delta)
+        return base, branch, run, ref, commit, comparison, advance
+
+    def test_advanced_group_base_accepts_only_proven_disjoint_projection(self) -> None:
+        base, _, run, ref, commit, comparison, advance = self._advanced_base_fixture()
+        inputs = dict(run=run, ref=ref, commit=commit, comparison=comparison)
+        self._verify(**inputs, projected_base_comparison=advance)
+        for invalid in (
+            None,
+            {**advance, "status": "diverged"},
+            {**advance, "total_commits": 2},
+            {**advance, "merge_base_commit": {"sha": self.prior}},
+            {**advance, "files": self.files},
+            {**advance, "files": [{"filename": "docs", "status": "removed", "sha": "4" * 40}]},
+            {**advance, "files": [{**self.files[0], "filename": "other.txt", "status": "renamed", "previous_filename": "docs/example.md"}]},
+        ):
+            with self.subTest(invalid=invalid), self.assertRaises(GovernanceError):
+                self._verify(**inputs, projected_base_comparison=invalid)
+        with self.assertRaises(GovernanceError):
+            self._verify(**inputs, projected_base_comparison=advance,
+                         pr={**self.pr, "base": {**self.pr["base"], "sha": base}})
+
+    def test_advanced_group_base_uses_exact_projection_and_blocks_current_negative(self) -> None:
+        base, branch, run, ref, commit, comparison, advance = self._advanced_base_fixture()
+        projected_pass = _comment(
+            _record(self.bundle, reviewer="reviewer", axis="correctness", risk="R1"),
+            comment_id=2,
+        )
+        current_negative = _comment(
+            _record(replace(self.bundle, base_sha=base), reviewer="reviewer",
+                    axis="correctness", risk="R1", verdict="BLOCKED"),
+            comment_id=1,
+        )
+        endpoints = {
+            f"actions/runs/{self.run_id}": run,
+            "pulls/42": self.pr,
+            f"commits/{self.group}": commit,
+            f"git/ref/heads/{branch}": ref,
+            f"compare/{base}...{self.group}": comparison,
+            f"compare/{self.base}...{base}": advance,
+        }
+        def api(repo, endpoint, *, raw_diff=False):
+            self.assertEqual(repo, self.repository)
+            return self.diff if raw_diff else endpoints[endpoint]
+
+        with mock.patch("scripts.quality.review_governance._queue_api", side_effect=api):
+            proof = _observe_merge_group(
+                repository=self.repository, run_id=self.run_id,
+                expected_group_sha=self.group, bundle=self.bundle,
+                pr_files=self.files, comments=[projected_pass, current_negative],
+                allowed_attesters=ALLOWED_ATTESTERS,
+            )
+        self.assertEqual(proof.base_sha, base)
+        self.assertEqual(proof.observed_pr_base_sha, self.base)
+        self.assertEqual(proof.reusable_bases, frozenset({self.base}))
+        self.assertTrue(self._evaluate_group([projected_pass], proof)["pass"])
+        self.assertFalse(self._evaluate_group([projected_pass, current_negative], proof)["pass"])
+        self.assertFalse(self._evaluate_group(
+            [projected_pass], replace(proof, reusable_bases=frozenset())
+        )["pass"])
+        with self.assertRaises(GovernanceError):
+            self._evaluate_group([projected_pass], replace(proof, observed_pr_base_sha=self.prior))
+
+    def test_advanced_group_base_refuses_projection_drift_after_compare(self) -> None:
+        base, branch, run, ref, commit, comparison, advance = self._advanced_base_fixture()
+        endpoints = {
+            f"actions/runs/{self.run_id}": run,
+            f"commits/{self.group}": commit,
+            f"git/ref/heads/{branch}": ref,
+            f"compare/{base}...{self.group}": comparison,
+            f"compare/{self.base}...{base}": advance,
+        }
+        reads = 0
+        def api(repo, endpoint, *, raw_diff=False):
+            nonlocal reads
+            if raw_diff:
+                return self.diff
+            if endpoint == "pulls/42":
+                reads += 1
+                return self.pr if reads == 1 else {**self.pr, "base": {**self.pr["base"], "sha": base}}
+            return endpoints[endpoint]
+
+        with mock.patch("scripts.quality.review_governance._queue_api", side_effect=api):
+            with self.assertRaisesRegex(GovernanceError, "PR changed during observation"):
+                _observe_merge_group(
+                    repository=self.repository, run_id=self.run_id,
+                    expected_group_sha=self.group, bundle=self.bundle,
+                    pr_files=self.files, comments=[], allowed_attesters=ALLOWED_ATTESTERS,
+                )
+
     def test_wrong_run_repository_event_workflow_head_or_state(self) -> None:
         for changes in (
             {"id": 999}, {"event": "pull_request"},
@@ -1973,6 +2072,25 @@ class MergeGroupEvidenceTests(unittest.TestCase):
             self._verify(run=run, bundle=bundle, pr=pr, commit=commit, ref=ref,
                          expected_group_sha=group, pr_files=files,
                          comparison=self._compare(base, group, files))
+            # The real provider can project the old PR base while its live
+            # one-parent group already uses the new base. Require both the
+            # complete disjoint advance and the identical combined tree.
+            projected = responses[f"compare/{base}...{head}"]["merge_base_commit"]["sha"]
+            old_bundle = replace(bundle, base_sha=projected, merge_base_sha=projected)
+            old_pr = {**pr, "base": {**pr["base"], "sha": projected}}
+            advance = self._compare(projected, base, [{
+                "filename": "other", "status": "modified",
+                "sha": next(e["sha"] for e in responses[f"git/trees/{roots[base]}?recursive=1"]["tree"]
+                            if e["path"] == "other"),
+            }])
+            self._verify(run=run, bundle=old_bundle, pr=old_pr, commit=commit,
+                         ref=ref, expected_group_sha=group, pr_files=files,
+                         comparison=self._compare(base, group, files),
+                         projected_base_comparison=advance)
+            with self.assertRaisesRegex(GovernanceError, "missing projected-base"):
+                self._verify(run=run, bundle=old_bundle, pr=old_pr, commit=commit,
+                             ref=ref, expected_group_sha=group, pr_files=files,
+                             comparison=self._compare(base, group, files))
             # A different valid tree cannot be accepted as the combined tree.
             with self.assertRaisesRegex(GovernanceError, "combined tree differs"):
                 self._verify(run=run, bundle=bundle, pr=pr,
