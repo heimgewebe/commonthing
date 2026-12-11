@@ -99,11 +99,60 @@
           {/if}
           <a href="/antraege" onclick={() => dismiss()}>Anträge ansehen</a>
         </div>
-        <p class="terms">
-          <strong>Garnrolle</strong>: dein Profil.
-          <strong>Knoten</strong>: Ort, Angebot oder Projekt.
-          <strong>Faden</strong>: Verbindung.
-        </p>
+        <details class="signs">
+          <summary>
+            <strong>Gewebezeichen erklären:</strong>
+            <span class="terms">
+              <strong>Garnrolle</strong>: dein Profil.
+              <strong>Knoten</strong>: Ort, Angebot oder Projekt.
+              <strong>Faden</strong>: Verbindung.
+            </span>
+          </summary>
+          <dl class="sign-descriptions">
+            <dt>Garnrolle</dt>
+            <dd>
+              Dein persönlicher Ausgangspunkt im Gewebe. Eine Garnrolle ist nur
+              mit freigegebener Kartenposition sichtbar.
+            </dd>
+            <dt>Knüpfkern</dt>
+            <dd>
+              Das diagonale X aus zwei gekreuzten Garnsträngen steht für das
+              Anlegen und Bearbeiten eines Knotens.
+            </dd>
+            <dt>Gesprächsring</dt>
+            <dd>
+              Der Ring um das X zeigt aktive Gesprächsfäden. Mehr belegte
+              Gesprächsfäden vergrößern den Durchmesser bis zu einer Obergrenze;
+              ohne aktive Gesprächsfäden fehlt der Ring.
+            </dd>
+            <dt>Äußere Antragsbögen</dt>
+            <dd>
+              Die äußeren Bögen zeigen belegte aktive Anträge. Viele Anträge
+              werden teilweise gebündelt. Der Bogen zeigt keinen
+              Verfahrensstatus.
+            </dd>
+            <dt>Stimmstiche</dt>
+            <dd>
+              Stiche am jeweiligen Antragsbogen stehen für die zugehörigen
+              Stimmen, nicht für einen allgemeinen Stimmring.
+            </dd>
+            <dt>Fäden</dt>
+            <dd>
+              Fäden verbinden sichtbare Ausgangs- und Zielpunkte. Sie zeigen
+              belegte aktive Webungsbeziehungen: Knüpfen, Gespräch, Antrag und
+              Stimme, nicht jede einzelne vergangene Handlung.
+            </dd>
+            <dt>Farben</dt>
+            <dd>
+              Farben zeigen den verfügbaren Themenbezug. Lage, Form, Breite und
+              Muster unterscheiden die Fadenarten auch ohne Farbe.
+            </dd>
+          </dl>
+          <p class="sign-note">
+            Je nach Zoomstufe und Filter sind nicht alle Zeichen und Fäden
+            sichtbar. Die Karte zeigt nur belegte Beziehungen.
+          </p>
+        </details>
       </section>
     {/if}
     <button
@@ -165,10 +214,29 @@
     margin: 0;
     flex: 1;
   }
-  .terms {
+  .signs {
+    margin-top: 4px;
     font-size: 0.8rem;
     line-height: 1.35;
-    margin: 6px 0 0;
+  }
+  summary {
+    box-sizing: border-box;
+    min-height: 44px;
+    cursor: pointer;
+    padding: 0;
+  }
+  .sign-descriptions {
+    margin: 8px 0 0;
+  }
+  .sign-descriptions dt {
+    font-weight: 700;
+    margin-top: 8px;
+  }
+  .sign-descriptions dd {
+    margin: 2px 0 0;
+  }
+  .sign-note {
+    margin: 8px 0 0;
   }
   .actions {
     display: grid;
@@ -222,7 +290,8 @@
     display: none;
   }
   button:focus-visible,
-  a:focus-visible {
+  a:focus-visible,
+  summary:focus-visible {
     outline: 3px solid var(--accent);
     outline-offset: 2px;
   }
