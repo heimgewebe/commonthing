@@ -37,7 +37,6 @@ export function createPanelDetailsLoader<T>(
 
   let abortController: AbortController | null = null;
   let lastSelectionId: string | undefined;
-  let activeRequestId: string | undefined;
 
   const unsubscribe = selectionStore.subscribe((current) => {
     const currentId = current?.id;
@@ -57,18 +56,15 @@ export function createPanelDetailsLoader<T>(
       abortController = null;
     }
 
-    if (!currentId) {
-      activeRequestId = undefined;
-      return;
-    }
+    if (!currentId) return;
 
-    const requestId = currentId;
-    activeRequestId = requestId;
+    // The controller identifies the individual request, not just its resource.
+    // Selecting A → B → A must never revive the first request for A.
     const controller = new AbortController();
     abortController = controller;
     isLoading.set(true);
 
-    const endpoint = options.buildEndpoint(requestId);
+    const endpoint = options.buildEndpoint(currentId);
 
     fetcher(endpoint, { signal: controller.signal })
       .then((res) => {
@@ -78,22 +74,23 @@ export function createPanelDetailsLoader<T>(
         return res.json() as Promise<T>;
       })
       .then((data) => {
-        if (activeRequestId === requestId) {
+        if (abortController === controller) {
           details.set(data);
         }
       })
       .catch((error: unknown) => {
-        if ((error as { name?: string } | null)?.name === "AbortError") {
+        if (
+          abortController !== controller ||
+          (error as { name?: string } | null)?.name === "AbortError"
+        ) {
           return;
         }
         onError(error);
       })
       .finally(() => {
-        if (activeRequestId === requestId) {
+        if (abortController === controller) {
+          abortController = null;
           isLoading.set(false);
-          if (abortController === controller) {
-            abortController = null;
-          }
         }
       });
   });
@@ -107,7 +104,6 @@ export function createPanelDetailsLoader<T>(
       abortController.abort();
       abortController = null;
     }
-    activeRequestId = undefined;
     details.set(null);
     isLoading.set(false);
     unsubscribe();
