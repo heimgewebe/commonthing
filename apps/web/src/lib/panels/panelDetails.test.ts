@@ -22,7 +22,7 @@ type DeferredResponse = {
   endpoint: string;
 };
 
-function createDeferredFetcher() {
+function createDeferredFetcher(honorAbort = true) {
   const calls: DeferredResponse[] = [];
   const fetcher = vi.fn(
     (input: RequestInfo | URL, init?: RequestInit) =>
@@ -46,7 +46,7 @@ function createDeferredFetcher() {
           endpoint,
         };
         calls.push(deferred);
-        if (signal) {
+        if (signal && honorAbort) {
           signal.addEventListener("abort", () => {
             const abortError = new Error("Aborted");
             abortError.name = "AbortError";
@@ -191,6 +191,52 @@ describe("createPanelDetailsLoader", () => {
 
     loader.destroy();
   });
+
+  it.each([true, false])(
+    "keeps the newest request when returning to the same selection (honorAbort=%s)",
+    async (honorAbort) => {
+      const selection = writable<SelectionLike | null>(null);
+      const { fetcher, calls } = createDeferredFetcher(honorAbort);
+      const loader = createPanelDetailsLoader<{ id: string; title: string }>(
+        selection,
+        {
+          buildEndpoint: (id) => `/api/node/${id}`,
+          fetcher,
+          onError,
+        },
+      );
+
+      try {
+        selection.set({ id: "node-1" });
+        selection.set({ id: "node-2" });
+        selection.set({ id: "node-1" });
+
+        expect(calls).toHaveLength(3);
+        expect(calls[0].signal?.aborted).toBe(true);
+        expect(calls[1].signal?.aborted).toBe(true);
+        expect(calls[2].signal?.aborted).toBe(false);
+
+        calls[0].resolve({ id: "node-1", title: "Veraltet" });
+        calls[1].reject(new Error("Stale request failed"));
+        await flushMicrotasks();
+
+        expect(get(loader.isLoading)).toBe(true);
+        expect(get(loader.details)).toBeNull();
+        expect(onError).not.toHaveBeenCalled();
+
+        calls[2].resolve({ id: "node-1", title: "Aktuell" });
+        await flushMicrotasks();
+
+        expect(get(loader.isLoading)).toBe(false);
+        expect(get(loader.details)).toEqual({
+          id: "node-1",
+          title: "Aktuell",
+        });
+      } finally {
+        loader.destroy();
+      }
+    },
+  );
 
   it("clears state and skips fetching when the selection becomes null", async () => {
     const selection = writable<SelectionLike | null>({ id: "node-1" });
