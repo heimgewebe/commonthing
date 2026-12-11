@@ -1,5 +1,6 @@
 import { test, expect, type Page } from "@playwright/test";
-import { mockApiResponses } from "./fixtures/mockApi";
+import { mockApiResponses, mockListResponse } from "./fixtures/mockApi";
+import { demoNodes } from "../src/lib/demo/demoData";
 import { activateToolFanAction } from "./fixtures/toolFan";
 import {
   ACCOUNT_MARKER_SELECTOR,
@@ -18,6 +19,79 @@ async function centerDemoMarkers(page: Page) {
     map.jumpTo({ center: [10.060228407382967, 53.558894813662505], zoom: 14 });
   });
 }
+
+test.describe("Visible mobile marker navigation", () => {
+  test.use({
+    viewport: { width: 390, height: 844 },
+    hasTouch: true,
+    isMobile: true,
+  });
+
+  test("switching visible markers keeps the compact focus camera and the previous marker reachable", async ({
+    page,
+  }) => {
+    await page.emulateMedia({ reducedMotion: "reduce" });
+    const first = demoNodes[0];
+    const second = {
+      ...first,
+      id: "d1acebed-2222-4222-8222-222222222222",
+      title: "Nördlicher Knoten",
+      location: {
+        lat: first.location.lat + 0.0068,
+        lon: first.location.lon + 0.00528,
+      },
+    };
+    await page.addInitScript(() =>
+      localStorage.setItem("commonthing.map-welcome.dismissed.v1", "1"),
+    );
+    await mockApiResponses(page);
+    await page.route("**/api/nodes**", async (route) => {
+      const path = new URL(route.request().url()).pathname;
+      if (route.request().method() !== "GET") return route.fallback();
+      if (path === "/api/nodes") {
+        return route.fulfill({
+          json: mockListResponse(route.request().url(), [first, second]),
+        });
+      }
+      if (path === "/api/nodes/" + second.id) {
+        return route.fulfill({ json: second });
+      }
+      return route.fallback();
+    });
+    await page.goto("/map");
+    await centerDemoMarkers(page);
+    await waitForNodeMarker(page);
+
+    const markerA = page.getByTestId("marker-node-" + first.id);
+    const markerB = page.getByTestId("marker-node-" + second.id);
+    const panel = page.getByTestId("context-panel");
+    const camera = () =>
+      page.evaluate(() => {
+        const map = (window as any).__TEST_MAP__;
+        return { center: map.getCenter().toArray(), zoom: map.getZoom() };
+      });
+    const settled = () =>
+      page.waitForFunction(() => !(window as any).__TEST_MAP__.isMoving());
+
+    await markerA.tap();
+    await expect(panel.locator("h3").first()).toHaveText(first.title);
+    await expect(panel).toHaveAttribute("data-sheet-stage", "compact");
+    await settled();
+    const before = await camera();
+
+    await markerB.tap();
+    await expect(panel.locator("h3").first()).toHaveText(second.title);
+    await settled();
+    expect(await camera()).toEqual(before);
+
+    // The first marker must still be a real reachable touch target. Do not
+    // force a click through the sheet or move the map through test hooks.
+    await markerA.tap();
+    await expect(panel.locator("h3").first()).toHaveText(first.title);
+    await settled();
+    expect(await camera()).toEqual(before);
+  });
+});
 
 test.describe("ContextPanel mobile compact and full states", () => {
   test.beforeEach(async ({ page }) => {

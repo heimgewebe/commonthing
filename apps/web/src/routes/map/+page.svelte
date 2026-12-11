@@ -254,7 +254,9 @@
   let lastViewportBootstrapKey: string | null = null;
   let viewportBootstrapReleased = $state(false);
 
-  function measureUsableSearchViewport(): ViewportBounds | null {
+  function measureUsableMapViewport(
+    compactBottomSheetOnly = false,
+  ): ViewportBounds | null {
     if (!mapContainer) return null;
     const mapRect = mapContainer.getBoundingClientRect();
     const edgeInset = 28;
@@ -303,10 +305,28 @@
       bottom = Math.min(bottom, toolRect.top - mapRect.top - edgeInset);
     }
 
-    const panelRect = document
-      .querySelector<HTMLElement>('[data-testid="context-panel"]')
-      ?.getBoundingClientRect();
-    if (panelRect && panelRect.left > mapRect.left) {
+    const panelElement = document.querySelector<HTMLElement>(
+      '[data-testid="context-panel"]',
+    );
+    const panelRect = panelElement?.getBoundingClientRect();
+    // Use the actual layout, including rotated phones and safe-area insets.
+    // A bottom sheet reduces vertical map space; a side panel reduces width.
+    const bottomSheet =
+      panelRect &&
+      panelRect.height > 0 &&
+      panelRect.top > mapRect.top &&
+      panelRect.left <= mapRect.left + 1 &&
+      panelRect.right >= mapRect.right - 1 &&
+      panelRect.bottom >= mapRect.bottom - 1;
+    if (
+      compactBottomSheetOnly &&
+      (!bottomSheet || panelElement?.dataset.sheetStage !== "compact")
+    ) {
+      return null;
+    }
+    if (panelRect && bottomSheet) {
+      bottom = Math.min(bottom, panelRect.top - mapRect.top - edgeInset);
+    } else if (panelRect && panelRect.left > mapRect.left) {
       right = Math.min(right, panelRect.left - mapRect.left - edgeInset);
     }
 
@@ -315,7 +335,7 @@
 
   function getUsableSearchViewport(): ViewportBounds | null {
     if (searchViewportGeometryDirty) {
-      usableSearchViewportCache = measureUsableSearchViewport();
+      usableSearchViewportCache = measureUsableMapViewport();
       searchViewportGeometryDirty = false;
     }
     return usableSearchViewportCache;
@@ -432,12 +452,38 @@
     scheduleNextEdgeExpiryRefresh(weaveEdges);
   }
 
-  function focusAndFlyToPoint(item: MapEntityViewModel) {
-    // Selection state is owned by the map-view store (delegating to uiView);
-    // the route only keeps the map-side concern (flyTo).
+  function focusAndFlyToPoint(
+    item: MapEntityViewModel,
+    source: "marker" | "navigation" = "navigation",
+  ) {
+    // A direct tap on an already reachable marker should not move the
+    // previous marker behind the mobile sheet. Only keep a settled camera
+    // at the existing focus zoom; explicit search/deep-link navigation and
+    // initial focus retain their normal fly-to behavior.
+    let keepCamera = false;
+    if (
+      source === "marker" &&
+      map &&
+      get(systemState) === "fokus" &&
+      hasRenderableMapPosition(item) &&
+      map.getZoom() >= 14 &&
+      !map.isMoving()
+    ) {
+      const bounds = measureUsableMapViewport(true);
+      if (bounds) {
+        const { x, y } = map.project([item.lon, item.lat]);
+        keepCamera =
+          x >= bounds.left &&
+          x <= bounds.right &&
+          y >= bounds.top &&
+          y <= bounds.bottom;
+      }
+    }
+
+    // Selection state remains owned by the map-view store.
     selectMapEntity(item);
 
-    if (map && hasRenderableMapPosition(item)) {
+    if (map && hasRenderableMapPosition(item) && !keepCamera) {
       const currentZoom = map.getZoom();
       map.flyTo({
         center: [item.lon, item.lat],
@@ -1004,7 +1050,7 @@
       if (!entry) return;
 
       lastFocusedElement = markerBtn;
-      focusAndFlyToPoint(entry.item);
+      focusAndFlyToPoint(entry.item, "marker");
     };
 
     async function initialiseMap() {
@@ -1134,7 +1180,7 @@
             // Chooser buttons bypass handleMarkerClick. Preserve the selected
             // marker (or MapLibre canvas for native points) for focus return.
             if (focusReturnTarget) lastFocusedElement = focusReturnTarget;
-            focusAndFlyToPoint(item);
+            focusAndFlyToPoint(item, "marker");
           }
         },
       );
