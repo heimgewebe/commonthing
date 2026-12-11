@@ -10,6 +10,18 @@ relations:
 ---
 # Deployment-Änderungsprotokoll
 
+## 2026-12-10 - util-linux- und glibc-Sicherheitsaktualisierung im API-Image
+
+**Änderung:** Der vorhandene APT-Schritt aktualisiert die acht bereits
+installierten util-linux-Pakete sowie `libc6` und `libc-bin`. Trivy meldete
+CVE-2026-53613 und CVE-2026-136270. Die Versionen `2.38.1-5+deb12u4`
+(`bsdutils`: `1:2.38.1-5+deb12u4`) und `2.36-9+deb12u15` wurden in der
+exakt gepinnten Debian-Basis mit den bestehenden Laufzeitpaketen installiert
+und per `dpkg-query` verifiziert (Grabowski-Task `4e500a45fe65414ca56d2aba`).
+Basisimage-Digest, OCI-Mirror-Bindung und Sicherheitsprüfschwelle bleiben
+unverändert. Der vollständige Image-Neubau, erneute Scan und produktive
+Versions-/Funktionsnachweis sind zur Abnahme erforderlich.
+
 ## 2026-11-28 - libzstd1-Sicherheitsaktualisierung im API-Image
 
 **Änderung:** Die Runtime-Stage aktualisiert das bereits installierte
