@@ -373,14 +373,9 @@ test.describe("Basemap Real Hamburg Visual Runtime Proof", () => {
         )
         .toBeTruthy();
 
-      const styleLoaded = await page.evaluate(() => {
-        const map = (window as unknown as Record<string, unknown>)
-          .__TEST_MAP__ as { isStyleLoaded?: () => boolean } | undefined;
-        return map?.isStyleLoaded?.() ?? false;
-      });
-      expect(styleLoaded, "MapLibre isStyleLoaded() must resolve to true").toBe(
-        true,
-      );
+      // The successful poll already established that the initial style can
+      // load. A separate read here races subsequent tile/style updates.
+      // Capture the final style state together with the Hamburg features below.
 
       // This proof verifies the Hamburg artifact, not the product's default
       // camera. Keep the proof geographically explicit so a neutral product
@@ -429,6 +424,7 @@ test.describe("Basemap Real Hamburg Visual Runtime Proof", () => {
               ]),
             );
             return {
+              styleLoaded: map?.isStyleLoaded?.() ?? false,
               sourceLoaded: map?.isSourceLoaded?.(sourceId) ?? false,
               renderedFeatureCount: renderedFeatures.length,
               renderedFromExpectedSource: renderedFeatures.filter(
@@ -484,9 +480,9 @@ test.describe("Basemap Real Hamburg Visual Runtime Proof", () => {
         )
         .toBeGreaterThan(0);
 
-      // isSourceLoaded() is a momentary MapLibre state: return the exact
-      // evidence object that satisfies the final coherent proof predicate.
-      // Reading again after success would reopen a TOCTOU window.
+      // Both isStyleLoaded() and isSourceLoaded() are momentary MapLibre
+      // states. Return the exact evidence object satisfying all final proof
+      // conditions; a separate read after success would reopen the TOCTOU window.
       type FeatureEvidence = Awaited<ReturnType<typeof readFeatureEvidence>>;
       const waitForCoherentFeatureEvidence =
         async (): Promise<FeatureEvidence> => {
@@ -494,6 +490,7 @@ test.describe("Basemap Real Hamburg Visual Runtime Proof", () => {
           while (Date.now() < deadline) {
             const evidence = await readFeatureEvidence();
             const ready =
+              evidence.styleLoaded &&
               evidence.sourceLoaded &&
               evidence.renderedFromExpectedSource > 0 &&
               evidence.renderedLayerIds.includes("landcover") &&
@@ -509,11 +506,12 @@ test.describe("Basemap Real Hamburg Visual Runtime Proof", () => {
             await page.waitForTimeout(100);
           }
           throw new Error(
-            "Hamburg source and required feature layers were not coherent before timeout",
+            "Hamburg style, source and required feature layers were not coherent before timeout",
           );
         };
       const featureEvidence = await waitForCoherentFeatureEvidence();
 
+      expect(featureEvidence.styleLoaded).toBe(true);
       expect(featureEvidence.sourceLoaded).toBe(true);
       expect(featureEvidence.renderedLayerIds).toEqual(
         expect.arrayContaining(["landcover", "landuse"]),
@@ -560,7 +558,7 @@ test.describe("Basemap Real Hamburg Visual Runtime Proof", () => {
           (r) => r.status === 206,
         ).length,
         canvas_dimensions: canvasDimensions,
-        style_loaded: styleLoaded,
+        style_loaded: featureEvidence.styleLoaded,
         source_loaded: featureEvidence.sourceLoaded,
         rendered_feature_count: featureEvidence.renderedFeatureCount,
         rendered_from_expected_source:
