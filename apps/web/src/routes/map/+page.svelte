@@ -614,11 +614,12 @@
   }
 
   let discoveryHistoryId: string | undefined;
+  let focusedListQuery: string | null = $state(null);
   beforeNavigate(() => {
     rememberDiscoveryHistory(
       discoveryHistoryId,
       "map",
-      $isSearchOpen ? $searchQuery.trim() : null,
+      $isSearchOpen ? $searchQuery.trim() : focusedListQuery,
     );
   });
   afterNavigate(({ type }) => {
@@ -633,6 +634,7 @@
     }
     // Explicit focus, composition and filter URLs still win over a search.
     const parsed = parseMapUrlState($page.url.searchParams);
+    focusedListQuery = parsed.focus && !parsed.compose ? entry.query : null;
     if (parsed.compose || parsed.focus || parsed.lens === "filter") return;
     if (entry.query !== null || parsed.lens === "search") {
       searchQuery.set(entry.query ?? "");
@@ -644,6 +646,7 @@
 
   onMount(() =>
     onDiscoveryAccountChange(() => {
+      focusedListQuery = null;
       resetNodeSearch();
       if ($page.route.id !== "/map") return;
       if (
@@ -1599,6 +1602,7 @@
     loadNotice={resourceSummary.loadNotice}
     loading={isLoading}
     initFailed={mapInitFailed}
+    listQuery={$isSearchOpen ? $searchQuery : (focusedListQuery ?? "")}
     showDebug={import.meta.env.DEV || import.meta.env.MODE === "test"}
     nodeCount={markerCounts.nodes}
     accountCount={markerCounts.accounts}

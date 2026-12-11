@@ -1,5 +1,6 @@
 <script lang="ts">
   import { createEventDispatcher } from "svelte";
+  import { stageDiscoverySearch } from "$lib/stores/searchStore";
   import type { MapDiagnostics, MapLoadState } from "$lib/map/types";
 
   interface Props {
@@ -7,6 +8,7 @@
     loadNotice?: string | null;
     loading?: boolean;
     initFailed?: boolean;
+    listQuery?: string;
     showDebug?: boolean;
     nodeCount?: number;
     accountCount?: number;
@@ -20,6 +22,7 @@
     loadNotice = null,
     loading = true,
     initFailed = false,
+    listQuery = "",
     showDebug = false,
     nodeCount = 0,
     accountCount = 0,
@@ -64,7 +67,11 @@
       Die Karte kann gerade nicht dargestellt werden. Das kann an der
       Grafikunterstützung deines Browsers oder an der Verbindung liegen.
     </p>
-    <a class="map-init-error__list" href="/commons">Einträge als Liste öffnen</a
+    <a
+      class="map-init-error__list"
+      href="/commons"
+      onclick={(event) => stageDiscoverySearch(event, "commons", listQuery)}
+      >Einträge als Liste öffnen</a
     >
     <button
       type="button"
