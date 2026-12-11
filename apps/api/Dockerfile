@@ -52,10 +52,14 @@ WORKDIR /app
 # Refresh the four installed PAM packages together for CVE-2025-6020.
 # Refresh the installed libzstd1 for CVE-2026-124851.
 # Refresh zlib1g for CVE-2026-85091 (Debian fixed version: 1:1.2.13.dfsg-1+deb12u1).
+# Refresh the eight installed util-linux packages for CVE-2026-53613
+# and libc6/libc-bin for CVE-2026-136270 together from Debian repositories.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
        ca-certificates wget jq libssl3 apt libapt-pkg6.0 libpcre2-8-0 passwd perl-base \
        libpam-modules libpam-modules-bin libpam-runtime libpam0g libzstd1 zlib1g \
+       bsdutils libblkid1 libmount1 libsmartcols1 libuuid1 mount util-linux util-linux-extra \
+       libc6 libc-bin \
     && rm -rf /var/lib/apt/lists/*
 
 # Copy the binary from builder

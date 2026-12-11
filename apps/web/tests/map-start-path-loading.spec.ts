@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { expect, test, type Page } from "@playwright/test";
 import { mockApiResponses } from "./fixtures/mockApi";
+import { demoNodes } from "../src/lib/demo/demoData";
 import { centerDemoNode } from "./fixtures/mapCamera";
 import { activateToolFanAction } from "./fixtures/toolFan";
 
@@ -141,6 +142,66 @@ test("replaces the loading state with a recoverable error when the map runtime c
   page,
 }) => {
   await verifyMapFallback(page, "keyboard");
+});
+
+test("a list search survives opening a result and returning without WebGL", async ({
+  page,
+}) => {
+  await mockApiResponses(page);
+  await page.addInitScript(() => {
+    HTMLCanvasElement.prototype.getContext = new Proxy(
+      HTMLCanvasElement.prototype.getContext,
+      {
+        apply(getContext, canvas, args) {
+          if (["webgl", "experimental-webgl", "webgl2"].includes(args[0]))
+            return null;
+          return Reflect.apply(getContext, canvas, args);
+        },
+      },
+    );
+  });
+  const node = demoNodes[0];
+  const term = "Fair-Schenk";
+  await page.route("**/api/search?**", (route) =>
+    route.fulfill({
+      json: {
+        items:
+          new URL(route.request().url()).searchParams.get("q") === term
+            ? [node]
+            : [],
+        mode: "hybrid",
+        generation_id: "result-return",
+        offset: 0,
+      },
+    }),
+  );
+
+  await page.goto("/commons");
+  const input = page.getByLabel("Knoten suchen");
+  await input.fill(term);
+  await page.getByRole("button", { name: "Suchen", exact: true }).click();
+  const result = page.getByRole("link", { name: node.title, exact: true });
+  await expect(result).toBeVisible();
+  await input.fill("noch nicht abgesendet");
+  await result.click();
+
+  await expect(page).toHaveURL(new RegExp(`/map\\?focus=node:${node.id}$`));
+  const detail = page.getByTestId("context-panel");
+  await expect(detail).toContainText(node.title);
+  await expect(page.getByTestId("search-overlay")).toBeHidden();
+  await page.keyboard.press("Escape");
+  await expect(detail).toBeHidden();
+  await page.getByRole("link", { name: "Einträge als Liste öffnen" }).click();
+  await expect(page).toHaveURL(/\/commons\/?$/);
+  await expect(input).toHaveValue(term);
+  await expect(result).toBeVisible();
+  await expect(
+    page.getByRole("heading", { name: `Suchergebnisse für „${term}“` }),
+  ).toBeVisible();
+  const saved = await page.evaluate(() =>
+    JSON.stringify([history.state, { ...localStorage }, { ...sessionStorage }]),
+  );
+  expect(saved).not.toContain(term);
 });
 
 test.describe("mobile map fallback", () => {

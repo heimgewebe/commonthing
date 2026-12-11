@@ -173,7 +173,9 @@
     <ul aria-label="Knoten">
       {#each nodes as node (node.id)}
         <li>
-          <a href={`/map?focus=node:${encodeURIComponent(node.id)}`}
+          <a
+            href={`/map?focus=node:${encodeURIComponent(node.id)}`}
+            onclick={(event) => stageDiscoverySearch(event, "map", activeQuery)}
             >{node.title}</a
           >
           <p>
