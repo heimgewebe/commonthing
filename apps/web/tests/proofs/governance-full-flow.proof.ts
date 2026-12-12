@@ -162,11 +162,29 @@ test("proves withdrawal, consent, veto, voting, repeal, and atomic guest-to-Webe
   );
   await applicantVoting.page.goto(`/antraege?id=${withdrawalProposal.id}`);
   await expect(applicantVoting.page.getByText(/^Noch \d/)).toBeVisible();
-  applicantVoting.page.once("dialog", (dialog) => {
-    void dialog.accept();
+  const withdrawalTrigger = applicantVoting.page.getByRole("button", {
+    name: "Antrag zurückziehen",
+    exact: true,
   });
-  await applicantVoting.page
-    .getByRole("button", { name: "Antrag zurückziehen" })
+  const withdrawalDialog = applicantVoting.page.getByRole("alertdialog", {
+    name: "Antrag wirklich zurückziehen?",
+  });
+  const withdrawalPosts: string[] = [];
+  applicantVoting.page.on("request", (request) => {
+    const path = new URL(request.url()).pathname;
+    if (request.method() === "POST" && path.endsWith("/withdraw"))
+      withdrawalPosts.push(path);
+  });
+  await withdrawalTrigger.click();
+  await expect(
+    withdrawalDialog.getByRole("button", { name: "Abbrechen" }),
+  ).toBeFocused();
+  await applicantVoting.page.keyboard.press("Escape");
+  await expect(withdrawalTrigger).toBeFocused();
+  expect(withdrawalPosts).toEqual([]);
+  await withdrawalTrigger.click();
+  await withdrawalDialog
+    .getByRole("button", { name: "Endgültig zurückziehen" })
     .click();
   await expect(
     applicantVoting.page
@@ -178,6 +196,9 @@ test("proves withdrawal, consent, veto, voting, repeal, and atomic guest-to-Webe
     applicantVoting.page,
     `/api/proposals/${withdrawalProposal.id}`,
   );
+  expect(withdrawalPosts).toEqual([
+    `/api/proposals/${withdrawalProposal.id}/withdraw`,
+  ]);
   expect(withdrawn.status).toBe("withdrawn");
   expect(withdrawn.remaining_seconds).toBeUndefined();
 
