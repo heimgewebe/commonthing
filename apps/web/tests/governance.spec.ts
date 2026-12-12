@@ -823,6 +823,45 @@ test("guest can read, discuss, and submit the own Weber application", async ({
   ).toBeVisible();
 });
 
+test("withdrawal identifies the selected Sachantrag even with a long title", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 320, height: 568 });
+  await mockApiResponses(page, {
+    auth: { authenticated: true, account_id: WEBER_ID, role: "weber" },
+  });
+  const ownProposal = {
+    ...sachProposal(),
+    id: SECOND_PROPOSAL_ID,
+    title: "Werkstatt " + "Öffnungszeit".repeat(7),
+  };
+  await installGovernanceRoutes(page);
+  await page.route(`**/api/proposals/${ownProposal.id}`, (route) =>
+    route.fulfill({ json: ownProposal }),
+  );
+  await page.route(`**/api/proposals/${ownProposal.id}/messages`, (route) =>
+    route.fulfill({ json: [] }),
+  );
+  await page.goto(`/antraege?id=${ownProposal.id}`);
+  const trigger = page.getByRole("button", {
+    name: "Antrag zurückziehen",
+    exact: true,
+  });
+  await trigger.click();
+  const dialog = page.getByRole("alertdialog");
+  await expect(dialog).toHaveAccessibleName(
+    `Antrag wirklich zurückziehen? ${ownProposal.title}`,
+  );
+  await expect(
+    dialog.getByText(ownProposal.title, { exact: true }),
+  ).toBeVisible();
+  expect(await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(
+    true,
+  );
+  await dialog.getByRole("button", { name: "Abbrechen" }).click();
+  await expect(trigger).toBeFocused();
+});
+
 test("withdrawal preserves the draft on cancel and Escape and submits once on confirmation", async ({
   page,
 }) => {
@@ -852,7 +891,8 @@ test("withdrawal preserves the draft on cancel and Escape and submits once on co
     exact: true,
   });
   const dialog = page.getByRole("alertdialog", {
-    name: "Antrag wirklich zurückziehen?",
+    name: "Antrag wirklich zurückziehen? Weberstatus für Gast im Test",
+    exact: true,
   });
   const cancel = dialog.getByRole("button", { name: "Abbrechen" });
   const confirm = dialog.getByRole("button", {
@@ -861,6 +901,9 @@ test("withdrawal preserves the draft on cancel and Escape and submits once on co
 
   await trigger.press("Enter");
   await expect(cancel).toBeFocused();
+  await expect(
+    dialog.getByText("Weberstatus für Gast im Test", { exact: true }),
+  ).toBeVisible();
   await expect(dialog).toHaveAccessibleDescription(
     /endgültig.*bleiben sichtbar.*nicht gesendet/,
   );
