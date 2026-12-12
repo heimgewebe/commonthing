@@ -300,8 +300,8 @@
     section {
       padding-block: 5px;
     }
-    .actions {
-      margin-top: 4px;
+    summary {
+      line-height: 1.25;
     }
   }
   /* Initial map markers remain exposed; short landscape keeps the original
