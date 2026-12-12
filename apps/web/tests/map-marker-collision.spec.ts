@@ -228,6 +228,37 @@ test("focused marker Enter opens its detail directly despite nearby overlapping 
 test.describe("touchscreen emulation, not physical iPad Safari", () => {
   test.use({ hasTouch: true, viewport: { width: 820, height: 1180 } });
 
+  test("a nearby spool is counted separately from the tapped stack", async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 320, height: 680 });
+    const same = {
+      ...account,
+      id: "bff8798f-54f4-4a28-bcac-a54493ca04f1",
+      title: "Weitere Garnrolle im Stapel",
+    };
+    const nearby = {
+      ...account,
+      id: "9f1e89d3-6992-41eb-90ad-bbb4887cbbc8",
+      title: "Anderer Ort",
+      public_pos: { ...nearbyNode.location },
+      location: { ...nearbyNode.location },
+    };
+    await overlappingMap(page, [account, same, nearby]);
+    const stack = page.locator(".marker-household-stack");
+    await expect(stack).toHaveAttribute("data-household-count", "2");
+    await stack.tap();
+    const chooser = page.getByTestId("map-object-chooser");
+    await expect(chooser).toContainText(
+      "7 Objekte zur Auswahl · 2 Garnrollen im Stapel, 1 daneben",
+    );
+    expect(
+      await chooser.evaluate((el) => el.scrollWidth <= el.clientWidth),
+    ).toBe(true);
+    await page.getByTestId("choose-map-object-" + nearby.id).tap();
+    await expect(page.getByTestId("context-panel")).toContainText(nearby.title);
+  });
+
   test("ordinary touch on a household stacked over a node opens the shared chooser", async ({
     page,
   }) => {
