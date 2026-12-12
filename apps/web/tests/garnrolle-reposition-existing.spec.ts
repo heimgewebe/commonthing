@@ -120,6 +120,10 @@ test.describe("Bestehende Garnrolle erneut positionieren", () => {
 
     // The picker writes both a volatile and a sessionStorage return value.
     // Even when the volatile value wins, the stored copy must be consumed.
+    // The URL changes before the account-bound profile has consumed the point.
+    await expect(page.getByTestId("my-garnrolle-section")).toContainText(
+      "Privater Kartenanker übernommen",
+    );
     const leftover = await page.evaluate(
       (id) =>
         sessionStorage.getItem(`weltgewebe:garnrolle-return-location:${id}`),

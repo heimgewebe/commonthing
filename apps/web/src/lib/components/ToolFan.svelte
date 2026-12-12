@@ -22,8 +22,9 @@
     suppressNextRestore,
   } from "$lib/utils/focusManager";
   import { authStore } from "$lib/auth/store";
+  import { rememberNodeOffer } from "$lib/map/nodeContribution";
 
-  let fanEl: HTMLDivElement | undefined = $state();
+  let { fanEl = $bindable() }: { fanEl?: HTMLDivElement } = $props();
 
   let canCreateNode = $derived($authStore.authenticated);
   let needsLogin = $derived($authStore.state === "unauthenticated");
@@ -63,7 +64,11 @@
     toggleFilterExclusive();
   }
 
-  function onCreateNode(): void {
+  function onCreateNode(event: MouseEvent): void {
+    if (needsLogin && !placingGarnrolle) {
+      rememberNodeOffer(event);
+      return;
+    }
     if (!canCreateNode || placingGarnrolle) return;
     closeLensesWithoutRestore();
     // Repeated activation must not discard an existing draft.
@@ -256,6 +261,20 @@
   @media (max-width: 1024px), (max-width: 1400px) and (any-pointer: coarse) {
     .tool-fan.placing-garnrolle {
       display: none;
+    }
+  }
+
+  @media (max-width: 380px) {
+    .action-dock :global(.fan-symbol) {
+      display: none;
+    }
+    .action-dock :global(.fan-action) {
+      padding-inline: 0.1rem;
+    }
+    .action-dock :global(.fan-label) {
+      white-space: normal;
+      overflow-wrap: anywhere;
+      overflow: visible;
     }
   }
 

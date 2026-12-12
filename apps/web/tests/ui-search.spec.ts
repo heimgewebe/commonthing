@@ -116,6 +116,7 @@ test.describe("Search mode", () => {
     );
     await expect(highlightedMarker).toBeVisible();
     await expect(highlightedMarker).toHaveAttribute("data-id", "mock-node-1");
+    await expect(highlightedMarker).toHaveJSProperty("tabIndex", -1);
     const searchHalo = highlightedMarker.locator(".map-marker__halo");
     await expect(searchHalo).toHaveCSS("width", "68px");
     await expect(searchHalo).toHaveCSS("opacity", "1");
@@ -183,6 +184,11 @@ test.describe("Search mode", () => {
       /Knoten/,
     );
 
+    await expect(
+      contextPanel
+        .getByRole("button", { name: "Schließen", exact: true })
+        .first(),
+    ).toBeFocused();
     // Verify map is centered on the selected node (lon: 10, lat: 51)
     await page.waitForFunction(
       () => {
@@ -201,6 +207,49 @@ test.describe("Search mode", () => {
     // Also verify search field was cleared
     await activateToolFanAction(page, "find");
     await expect(searchInput).toHaveValue("");
+  });
+
+  test("keyboard follows the chosen search result and comes back to search", async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.goto("/map");
+    await expect(page).toHaveTitle("Karte · commonThing");
+    await activateToolFanAction(page, "find");
+    const input = page.getByRole("combobox", { name: "Suchbegriff" });
+    await input.fill("Strick");
+    await expect(page.getByRole("option").first()).toBeVisible();
+    await input.press("ArrowDown");
+    await input.press("Enter");
+    await expect(page.getByTestId("sheet-handle")).toBeFocused();
+    await expect(page.getByTestId("sheet-handle")).toBeInViewport();
+    await page.keyboard.press("Escape");
+    await expect(page.getByTestId("tool-fan-find")).toBeFocused();
+  });
+
+  test("tablet tabs and the landscape result edge stay reachable", async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 844, height: 390 });
+    await page.goto("/map");
+    await activateToolFanAction(page, "find");
+    const input = page.getByRole("combobox", { name: "Suchbegriff" });
+    await input.fill("Strick");
+    const result = page.getByRole("option").first();
+    await expect(result).toBeVisible();
+    await result.scrollIntoViewIfNeeded();
+    const box = await page.getByTestId("search-overlay").boundingBox();
+    const dock = await page.getByTestId("tool-fan-dock").boundingBox();
+    expect(box!.y + box!.height).toBeLessThanOrEqual(dock!.y);
+    await input.press("Enter");
+    for (const width of [769, 820, 1024]) {
+      await page.setViewportSize({ width, height: 1024 });
+      const tabs = page.getByRole("tablist", { name: "Knoten-Tabs" });
+      await expect(tabs.getByRole("tab", { name: "Anträge" })).toBeInViewport();
+      expect(
+        await tabs.evaluate((el) => el.scrollWidth <= el.clientWidth),
+      ).toBe(true);
+    }
   });
 
   test("resets keyboard selection when visible results change without a query change", async ({

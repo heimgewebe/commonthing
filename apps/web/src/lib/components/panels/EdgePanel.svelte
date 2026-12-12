@@ -1,162 +1,140 @@
 <script lang="ts">
   import { onDestroy } from "svelte";
-  import { selection } from "$lib/stores/uiView";
+  import { derived } from "svelte/store";
+  import { selection, type Selection } from "$lib/stores/uiView";
+  import {
+    FADEN_TYPE_LABELS,
+    type Edge,
+    type MapEdge,
+    type MapEntityViewModel,
+  } from "$lib/map/types";
   import {
     buildPanelEndpoint,
     createPanelDetailsLoader,
   } from "$lib/panels/panelDetails";
   import { formatDate } from "$lib/utils/formatDate";
 
-  interface EdgeParticipantDetails {
-    id: string;
-    title: string;
-    type?: string;
-  }
+  type Participant = { id: string; title: string };
+  type EdgeDetails = Edge & {
+    source_details?: Participant | null;
+    target_details?: Participant | null;
+  };
+  let {
+    edge,
+    markers,
+    follow,
+  }: {
+    edge: MapEdge;
+    markers: MapEntityViewModel[];
+    follow: (next: NonNullable<Selection>) => void;
+  } = $props();
 
-  interface EdgeDetails {
-    id: string;
-    edge_kind: string;
-    note?: string;
-    created_at?: string;
-    source_details?: EdgeParticipantDetails | null;
-    target_details?: EdgeParticipantDetails | null;
-  }
-
-  const detailsLoader = createPanelDetailsLoader<EdgeDetails>(selection, {
+  // The shared selection may already have moved to another panel before teardown.
+  const selectedEdge = derived(selection, (item) =>
+    item?.type === "edge" ? item : null,
+  );
+  const loader = createPanelDetailsLoader<EdgeDetails>(selectedEdge, {
     buildEndpoint: (id) => buildPanelEndpoint("edge", id),
     resourceLabel: "edge details",
   });
-  const edgeDetailsStore = detailsLoader.details;
-  const isLoadingDetailsStore = detailsLoader.isLoading;
-  onDestroy(detailsLoader.destroy);
+  const result = loader.details;
+  const loading = loader.isLoading;
+  onDestroy(loader.destroy);
 
-  let edgeDetails = $derived($edgeDetailsStore);
-  let isLoadingDetails = $derived($isLoadingDetailsStore);
+  // The public detail response is authoritative. Never fall back to a
+  // previously rendered name, authoring note or internal identifier.
+  let current = $derived(
+    $result &&
+      $result.id === edge.id &&
+      $result.source_id === edge.source_id &&
+      $result.target_id === edge.target_id &&
+      $result.source_type === edge.source_type &&
+      $result.target_type === edge.target_type
+      ? $result
+      : null,
+  );
+
+  function endpoint(
+    type: string | undefined,
+    id: string,
+    person?: Participant | null,
+  ) {
+    if (
+      !person ||
+      typeof person.title !== "string" ||
+      !person.title.trim() ||
+      typeof person.id !== "string" ||
+      !person.id
+    )
+      return null;
+    if (type === "webgemeindezentrum") {
+      // The public centre id differs from the UUID used by the line.
+      if (
+        !markers.some(
+          (m) =>
+            m.type === type && m.faden_endpoint_id === id && m.id === person.id,
+        )
+      )
+        return null;
+    } else if (person.id !== id || (type !== "node" && type !== "account"))
+      return null;
+    const next: NonNullable<Selection> = {
+      type: type === "account" ? "garnrolle" : type,
+      id: person.id,
+    };
+    return { next, title: person.title.trim() };
+  }
 </script>
 
-<div class="edge-mode">
-  <h3>{edgeDetails?.edge_kind || $selection?.data?.edge_kind || "Faden"}</h3>
+{#snippet participant(label: string, item: ReturnType<typeof endpoint>)}
+  {#if item}
+    <button type="button" onclick={() => follow(item.next)}
+      >{label} öffnen · {item.title}</button
+    >
+  {:else}
+    <p>{label} nicht verfügbar</p>
+  {/if}
+{/snippet}
 
-  <div class="details">
-    {#if isLoadingDetails}
-      <p class="ghost">Lade Details...</p>
-    {:else}
-      <p>
-        <strong>Typ:</strong>
-        {edgeDetails?.edge_kind || $selection?.data?.edge_kind || "Unbekannt"}
-      </p>
-
-      {#if edgeDetails?.note || $selection?.data?.note}
-        <p>
-          <strong>Beschreibung:</strong>
-          {edgeDetails?.note || $selection?.data?.note}
-        </p>
-      {/if}
-
-      <p>
-        <strong>Erstellt am:</strong>
-        {formatDate(edgeDetails?.created_at || $selection?.data?.created_at)}
-      </p>
-
-      <div class="participants">
-        <p><strong>Ursprung:</strong></p>
-        {#if edgeDetails?.source_details}
-          <ul>
-            <li>
-              <span class="participant-name"
-                >{edgeDetails.source_details.title}</span
-              >
-              {#if edgeDetails.source_details.type}
-                <span class="participant-role"
-                  >({edgeDetails.source_details.type})</span
-                >
-              {/if}
-            </li>
-          </ul>
-        {:else}
-          <p class="ghost">
-            {$selection?.data?.source_id || "Unbekannt"}
-            {#if $selection?.data?.source_type}
-              <span class="participant-role"
-                >({$selection?.data?.source_type})</span
-              >
-            {/if}
-          </p>
-        {/if}
-
-        <p class="target-title"><strong>Ziel:</strong></p>
-        {#if edgeDetails?.target_details}
-          <ul>
-            <li>
-              <span class="participant-name"
-                >{edgeDetails.target_details.title}</span
-              >
-              {#if edgeDetails.target_details.type}
-                <span class="participant-role"
-                  >({edgeDetails.target_details.type})</span
-                >
-              {/if}
-            </li>
-          </ul>
-        {:else}
-          <p class="ghost">
-            {$selection?.data?.target_id || "Unbekannt"}
-            {#if $selection?.data?.target_type}
-              <span class="participant-role"
-                >({$selection?.data?.target_type})</span
-              >
-            {/if}
-          </p>
-        {/if}
-      </div>
-    {/if}
-  </div>
-</div>
+<section aria-label="Fadenverlauf">
+  {#if $loading}
+    <p role="status">Faden wird geladen…</p>
+  {:else if current}
+    <h3>
+      {current.faden_type
+        ? FADEN_TYPE_LABELS[current.faden_type]
+        : "Verbindung"}
+    </h3>
+    {#if current.created_at}<p>
+        Erstellt am {formatDate(current.created_at)}
+      </p>{/if}
+    {@render participant(
+      "Ursprung",
+      endpoint(current.source_type, current.source_id, current.source_details),
+    )}
+    {@render participant(
+      "Ziel",
+      endpoint(current.target_type, current.target_id, current.target_details),
+    )}
+  {:else}
+    <p role="status">Dieser Faden ist nicht mehr verfügbar.</p>
+  {/if}
+</section>
 
 <style>
-  .details {
-    padding-top: 0.5rem;
-  }
-
-  .details p {
-    margin-bottom: 0.5rem;
-    font-size: 0.95rem;
-  }
-
-  .participants {
-    margin-top: 1rem;
-    padding-top: 1rem;
-    border-top: 1px solid var(--panel-border, rgba(0, 0, 0, 0.1));
-  }
-
-  .participants ul {
-    list-style: none;
-    padding: 0;
-    margin: 0.25rem 0 1rem 0;
-  }
-
-  .participants li {
-    display: flex;
-    gap: 0.5rem;
-    align-items: baseline;
-  }
-
-  .participant-name {
-    font-weight: 500;
-    color: var(--text, #333);
-  }
-
-  .participant-role {
-    font-size: 0.85em;
-    color: var(--ghost, #666);
-  }
-
-  .target-title {
-    margin-top: 1rem;
-  }
-
-  .ghost {
-    color: var(--muted, #9aa4b2);
-    font-size: 0.9rem;
+  button {
+    display: block;
+    width: 100%;
+    margin-block: 0.5rem;
+    min-height: 44px;
+    text-align: left;
+    text-decoration: underline;
+    overflow-wrap: anywhere;
+    color: inherit;
+    background: transparent;
+    border: 1px solid currentColor;
+    border-radius: 0.5rem;
+    padding: 0.5rem;
+    cursor: pointer;
   }
 </style>

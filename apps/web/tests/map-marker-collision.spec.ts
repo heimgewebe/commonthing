@@ -127,6 +127,9 @@ test("real pointer selects each co-located node, Garnrolle and center through on
   await page.mouse.click(point.x, point.y);
   const chooser = page.getByTestId("map-object-chooser");
   await expect(chooser).toBeVisible();
+  await expect(chooser).toContainText(
+    "5 Objekte zur Auswahl, davon 1 Garnrolle",
+  );
   for (const id of [demoNodes[0].id, otherNodeId, account.id, center.id]) {
     await expect(page.getByTestId(`choose-map-object-${id}`)).toBeVisible();
   }
@@ -248,7 +251,16 @@ test.describe("touchscreen emulation, not physical iPad Safari", () => {
     await page.touchscreen.tap(point.x, point.y);
     const chooser = page.getByTestId("map-object-chooser");
     await expect(chooser).toBeVisible();
-    for (const id of [demoNodes[0].id, account.id, neighbour.id, center.id]) {
+    await expect(chooser).toContainText(
+      "6 Objekte zur Auswahl, davon 2 Garnrollen",
+    );
+    for (const id of [
+      demoNodes[0].id,
+      otherNodeId,
+      account.id,
+      neighbour.id,
+      center.id,
+    ]) {
       await expect(page.getByTestId("choose-map-object-" + id)).toBeVisible();
     }
     await page.getByTestId("choose-map-object-" + demoNodes[0].id).tap();

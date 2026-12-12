@@ -1,11 +1,17 @@
 <script lang="ts">
-  import { createEventDispatcher } from "svelte";
+  import { createEventDispatcher, tick } from "svelte";
+  import {
+    FADEN_TYPE_LABELS,
+    type MapEdge,
+    type MapEntityViewModel,
+  } from "$lib/map/types";
   import {
     selection,
     systemState,
     contextPanelOpen,
     kompositionDraft,
     leaveToNavigation,
+    enterFokus,
   } from "$lib/stores/uiView";
   import { isSearchOpen } from "$lib/stores/searchStore";
   import { isFilterOpen } from "$lib/stores/filterStore";
@@ -31,6 +37,23 @@
     domainChanged: MapDomainChanged;
   }>();
   const DRAG_THRESHOLD_PX = 6;
+  let {
+    panelEdges = [],
+    panelMarkers = [],
+  }: {
+    panelEdges?: MapEdge[];
+    panelMarkers?: MapEntityViewModel[];
+  } = $props();
+  let panelContent = $state<HTMLDivElement>();
+  let lastEdge = $state<string | null>(null);
+  async function follow(next: NonNullable<Selection>) {
+    lastEdge = $selection?.type === "edge" ? $selection.id : null;
+    enterFokus(next);
+    await tick();
+    if ($selection !== next || !panelContent?.isConnected) return;
+    panelContent.scrollTop = 0;
+    panelContent.focus({ preventScroll: true });
+  }
 
   let kompositionPanel: KompositionPanelHandle | null = $state(null);
   // Choosing a map point needs the map, not a sheet covering 88% of it.
@@ -295,7 +318,14 @@
       >
     </header>
 
-    <div class="panel-content" id="context-panel-content">
+    <div
+      class="panel-content"
+      id="context-panel-content"
+      bind:this={panelContent}
+      tabindex="-1"
+      role="group"
+      aria-label={panelTitle}
+    >
       {#if $systemState === "komposition"}
         <KompositionPanel bind:this={kompositionPanel} />
       {:else if $selection}
@@ -317,7 +347,29 @@
             <centerPanel.default />
           {/await}
         {:else if $selection.type === "edge"}
-          <EdgePanel />
+          {#if panelEdges[0]?.id === $selection.id}
+            <EdgePanel edge={panelEdges[0]} markers={panelMarkers} {follow} />
+          {:else}
+            <p role="status">Dieser Faden ist nicht mehr verfügbar.</p>
+          {/if}
+        {/if}
+        {#if $selection.type !== "edge" && panelEdges.length}
+          <section aria-label="Sichtbare Fäden" class="threads">
+            {#each panelEdges as edge, i (edge.id)}
+              <button
+                type="button"
+                onclick={() => follow({ type: "edge", id: edge.id })}
+              >
+                {edge.id === lastEdge
+                  ? "Zurück zum Faden"
+                  : (edge.faden_type
+                      ? FADEN_TYPE_LABELS[edge.faden_type]
+                      : "Faden") + " öffnen"}
+                {#if panelEdges.length > 1}
+                  · {i + 1} von {panelEdges.length}{/if}
+              </button>
+            {/each}
+          </section>
         {/if}
       {/if}
     </div>
@@ -325,6 +377,17 @@
 {/if}
 
 <style>
+  .threads button {
+    display: block;
+    width: 100%;
+    min-height: 44px;
+    text-align: left;
+    text-decoration: underline;
+    background: transparent;
+    color: inherit;
+    border: 0;
+    cursor: pointer;
+  }
   .context-panel {
     position: fixed;
     top: 0;
@@ -519,7 +582,6 @@
     }
   }
 
-
   /*
    * A real iPad portrait may have a 768-1024 CSS-pixel viewport, where the
    * ordinary context panel is otherwise a tall right-hand hit target. Keep
@@ -604,7 +666,9 @@
     }
 
     .context-panel.placing-garnrolle.stage-compact
-      :global([data-testid="garnrolle-placement"] .state-pending p:not(:first-child)),
+      :global(
+        [data-testid="garnrolle-placement"] .state-pending p:not(:first-child)
+      ),
     .context-panel.placing-garnrolle.stage-compact
       :global([data-testid="garnrolle-placement"] .state-set p.ghost) {
       display: none;

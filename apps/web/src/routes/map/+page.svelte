@@ -31,8 +31,11 @@
   } from "$lib/map/searchNavigation";
 
   import { page } from "$app/stores";
+  import { authStore } from "$lib/auth/store";
+  import { rememberNodeOffer } from "$lib/map/nodeContribution";
   import {
     afterNavigate,
+    goto,
     beforeNavigate,
     invalidate,
     replaceState,
@@ -119,6 +122,7 @@
   } from "$lib/map/overlay/edgeMotion";
   import {
     FADEN_PROJECTION_REFRESH_MS,
+    edgeOpacityAt,
     nextEdgeExpiryAt,
   } from "$lib/map/edgeLifecycle";
   import {
@@ -494,13 +498,18 @@
     }
   }
 
-  function handleSearchSelect(event: CustomEvent<MapEntityViewModel>) {
-    focusAndFlyToPoint(event.detail);
+  type SearchSelection = {
+    item: MapEntityViewModel;
+    trigger: HTMLElement | null;
+  };
+  function handleSearchSelect(event: CustomEvent<SearchSelection>) {
+    lastFocusedElement = event.detail.trigger;
+    focusAndFlyToPoint(event.detail.item);
   }
 
-  function handleSearchDirectionSelect(event: CustomEvent<MapEntityViewModel>) {
+  function handleSearchDirectionSelect(event: CustomEvent<SearchSelection>) {
     closeSearch();
-    focusAndFlyToPoint(event.detail);
+    handleSearchSelect(event);
   }
 
   async function handleRelatedSelect(event: CustomEvent<RelatedMapSelection>) {
@@ -1491,6 +1500,34 @@
       ? deriveLineEdges(weaveEdges, projectedMarkersData)
       : [],
   );
+  // Only expose the active, drawable Fäden of the current selection.
+  let panelEdges = $derived.by(() => {
+    const item = $selection;
+    if (!item || !edgesVisuallyEnabled || !showNodes || !projectedMarkersData)
+      return [];
+    if (item.type === "edge")
+      return lineEdges.filter(
+        (e) => e.id === item.id && edgeOpacityAt(e, edgeProjectionNow) > 0,
+      );
+    const kind = item.type === "garnrolle" ? "account" : item.type;
+    const marker = projectedMarkersData.find(
+      (m) =>
+        m.id === item.id &&
+        (m.type === item.type ||
+          (item.type === "account" && m.type === "garnrolle")),
+    );
+    if (!marker) return [];
+    const key =
+      marker.type === "webgemeindezentrum"
+        ? marker.faden_endpoint_id
+        : marker.id;
+    return lineEdges.filter(
+      (e) =>
+        ((e.source_type === kind && e.source_id === key) ||
+          (e.target_type === kind && e.target_id === key)) &&
+        edgeOpacityAt(e, edgeProjectionNow) > 0,
+    );
+  });
   // Existing map entities remain visible but passive while choosing a point.
   $effect.pre(() => {
     mapContainer?.classList.toggle("map-garnrolle-picking", pickingGarnrolle);
@@ -1584,6 +1621,21 @@
     const search = $page.url.search;
     const parsed = parseMapUrlState($page.url.searchParams);
     if (search !== lastAppliedImmediateUrlSearch) {
+      if (parsed.compose === "node") {
+        if ($kompositionDraft) {
+          lastAppliedImmediateUrlSearch = search;
+          lastResolvedFocusUrlSearch = search;
+          return;
+        }
+        if ($authStore.state === "checking") return;
+        if ($authStore.state === "unauthenticated") {
+          lastAppliedImmediateUrlSearch = search;
+          lastResolvedFocusUrlSearch = search;
+          rememberNodeOffer();
+          void goto("/login", { replaceState: true });
+          return;
+        }
+      }
       lastAppliedImmediateUrlSearch = search;
       applyImmediateMapUrlAddressing(parsed);
       // compose is final; without a valid focus there is nothing for the focus
@@ -1615,6 +1667,27 @@
       }
     }
   });
+  // Consume a resolved focus only on close. Replacing the current entry
+  // preserves Back and unrelated URL state, without reopening a hidden lens.
+  $effect(() => {
+    if (
+      $page.route.id !== "/map" ||
+      $systemState !== "navigation" ||
+      $selection ||
+      lastResolvedFocusUrlSearch !== $page.url.search
+    )
+      return;
+    const parsed = parseMapUrlState($page.url.searchParams);
+    if (!parsed.focus || parsed.compose) return;
+    const next = new URL($page.url);
+    next.searchParams.delete("focus");
+    if (parsed.lens) next.searchParams.delete("lens");
+    // SvelteKit's legacy page store may retain the prior URL during a shallow
+    // replacement. Never unlock that focus until the router has moved on.
+    if (window.location.search === $page.url.search)
+      replaceState(next, $page.state);
+  });
+
   // Restore focus when selection is closed or state becomes navigation
   $effect.pre(() => {
     if (($systemState === "navigation" || !$selection) && lastFocusedElement) {
@@ -1635,6 +1708,8 @@
     }
   });
 </script>
+
+<svelte:head><title>Karte · commonThing</title></svelte:head>
 
 <MapRouteSurface
   panelOpen={$contextPanelOpen}
@@ -1660,6 +1735,8 @@
   <MapRouteOverlays
     initFailed={mapInitFailed}
     mapEntities={visibleMapEntities}
+    {panelEdges}
+    panelMarkers={projectedMarkersData ?? []}
     selectedEntityId={$selection?.id ?? null}
     {filteredResults}
     searchStatus={nodeSearchStatus}

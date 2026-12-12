@@ -1,5 +1,6 @@
 <script lang="ts">
-  import { createEventDispatcher } from "svelte";
+  import { createEventDispatcher, tick } from "svelte";
+  import { suppressNextRestore } from "$lib/utils/focusManager";
   import FilterOverlay from "$lib/components/FilterOverlay.svelte";
   import SearchDirectionIndicators from "$lib/components/SearchDirectionIndicators.svelte";
   import MapWelcome from "./MapWelcome.svelte";
@@ -9,7 +10,7 @@
   import type { MapFilterOption } from "$lib/map/contentFilters";
   import { createResettableLazyImport } from "$lib/map/lazyImport";
   import type { SearchDirectionIndicator } from "$lib/map/searchNavigation";
-  import type { MapEntityViewModel } from "$lib/map/types";
+  import type { MapEntityViewModel, MapEdge } from "$lib/map/types";
   import { isSearchOpen } from "$lib/stores/searchStore";
   import { contextPanelOpen } from "$lib/stores/uiView";
   import type {
@@ -20,6 +21,8 @@
   interface Props {
     initFailed?: boolean;
     mapEntities?: MapEntityViewModel[];
+    panelMarkers?: MapEntityViewModel[];
+    panelEdges?: MapEdge[];
     selectedEntityId?: string | null;
     filteredResults?: MapEntityViewModel[];
     searchStatus?: NodeSearchStatus;
@@ -36,6 +39,8 @@
   let {
     initFailed = false,
     mapEntities = [],
+    panelEdges = [],
+    panelMarkers = [],
     selectedEntityId = null,
     filteredResults = [],
     searchStatus = "idle",
@@ -49,9 +54,14 @@
     allTopicsCount = 0,
   }: Props = $props();
 
+  let dock: HTMLDivElement | undefined = $state();
+  type SearchSelection = {
+    item: MapEntityViewModel;
+    trigger: HTMLElement | null;
+  };
   const dispatch = createEventDispatcher<{
-    searchSelect: MapEntityViewModel;
-    searchDirectionSelect: MapEntityViewModel;
+    searchSelect: SearchSelection;
+    searchDirectionSelect: SearchSelection;
     relatedSelect: RelatedMapSelection;
     domainChanged: MapDomainChanged;
   }>();
@@ -91,12 +101,43 @@
     return promise;
   }
 
+  async function selectSearchResult(
+    action: "searchSelect" | "searchDirectionSelect",
+    item: MapEntityViewModel,
+  ) {
+    if ($isSearchOpen) suppressNextRestore("search");
+    dispatch(action, {
+      item,
+      trigger: dock?.querySelector<HTMLElement>(".action-dock button") ?? null,
+    });
+    // Wait for the lazy panel as well as the render. Do not steal focus
+    // after a second selection, an Escape, or another user action.
+    await tick();
+    if (contextPanelPromise) await contextPanelPromise.catch(() => null);
+    await tick();
+    if (
+      !$contextPanelOpen ||
+      $isSearchOpen ||
+      selectedEntityId !== item.id ||
+      document.activeElement !== document.body
+    )
+      return;
+    const panel = dock?.parentElement?.querySelector<HTMLElement>(
+      "aside.context-panel",
+    );
+    const handle = panel?.querySelector<HTMLButtonElement>(".sheet-handle");
+    const target = handle?.getClientRects().length
+      ? handle
+      : panel?.querySelector<HTMLButtonElement>(".close-btn");
+    target?.focus({ preventScroll: true });
+  }
+
   function handleSearchSelect(event: CustomEvent<MapEntityViewModel>) {
-    dispatch("searchSelect", event.detail);
+    void selectSearchResult("searchSelect", event.detail);
   }
 
   function handleSearchDirectionSelect(event: CustomEvent<MapEntityViewModel>) {
-    dispatch("searchDirectionSelect", event.detail);
+    void selectSearchResult("searchDirectionSelect", event.detail);
   }
 
   function handleRelatedSelect(event: CustomEvent<RelatedMapSelection>) {
@@ -113,6 +154,8 @@
     <p role="status" class="sr-only">Lade Details…</p>
   {:then contextPanelModule}
     <contextPanelModule.default
+      {panelEdges}
+      {panelMarkers}
       on:selectRelated={handleRelatedSelect}
       on:domainChanged={handleDomainChanged}
     />
@@ -127,6 +170,7 @@
     {/if}
   {:then searchOverlayModule}
     <searchOverlayModule.default
+      {dock}
       {mapEntities}
       {selectedEntityId}
       {filteredResults}
@@ -155,4 +199,4 @@
 {#if !initFailed}
   <MapWelcome />
 {/if}
-<ToolFan />
+<ToolFan bind:fanEl={dock} />

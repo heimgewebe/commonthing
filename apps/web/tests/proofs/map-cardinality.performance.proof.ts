@@ -187,6 +187,22 @@ async function installCardinalityApi(page: Page, cardinality: Cardinality) {
         for (const item of selectedSource) bboxSourceItemIds.add(item.id);
       }
 
+      if (
+        bbox === null &&
+        !url.searchParams.has("pagination") &&
+        !url.searchParams.has("cursor")
+      ) {
+        const body = JSON.stringify(source);
+        apiResponseBytes += Buffer.byteLength(body);
+        for (const item of source) loadedItemIds.add(item.id);
+        lastResponseHasMore = false;
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body,
+        });
+        return;
+      }
       const requestedLimit = Number(
         url.searchParams.get("limit") ?? MAP_CARDINALITY_PAGE_SIZE,
       );
@@ -489,3 +505,88 @@ test("keeps 1k/10k/100k map cardinalities inside fixed browser budgets", async (
     contentType: "application/json",
   });
 });
+
+/**
+ * Optional paired transport diagnostic. Use a fresh loopback preview built
+ * with build (static-list) or build:e2e (cursor), never a public deployment.
+ * It measures the browser and fixture, not PostgreSQL or internet latency.
+ * It does not write or replace the pinned CI budget evidence.
+ */
+const comparison = process.env.MAP_TRANSPORT_COMPARISON;
+if (comparison === "static-list" || comparison === "cursor") {
+  for (const cardinality of CARDINALITIES) {
+    test(
+      "transport comparison " + comparison + " " + cardinality,
+      async ({ page, baseURL }) => {
+        if (!baseURL || !/^http:\/\/127\.0\.0\.1:\d+$/.test(baseURL))
+          throw new Error("comparison requires an isolated loopback preview");
+        await page.setViewportSize({ width: 1440, height: 900 });
+        await page.route("**/*", (route) =>
+          new URL(route.request().url()).origin === baseURL
+            ? route.continue()
+            : route.abort(),
+        );
+        await mockApiResponses(page);
+        const api = await installCardinalityApi(page, cardinality);
+        const errors: string[] = [];
+        page.on("pageerror", (error) => errors.push(error.name));
+        const session = await page.context().newCDPSession(page);
+        const start = performance.now();
+        await page.goto("/map", { waitUntil: "domcontentloaded" });
+        await page
+          .locator("canvas.maplibregl-canvas")
+          .first()
+          .waitFor({ state: "visible", timeout: 45000 });
+        const viewport = expectedMapCardinalityItems(cardinality);
+        const expected = comparison === "static-list" ? cardinality : viewport;
+        await expect
+          .poll(() => api.snapshot().loadedItemCount, { timeout: 45000 })
+          .toBe(expected);
+        await settleFrames(page, 8);
+        const readyMs = performance.now() - start;
+        const snapshot = api.snapshot();
+        expect(snapshot.lastResponseHasMore).toBe(false);
+        expect(snapshot.bulkNodeRequestCount).toBe(
+          comparison === "static-list" ? 1 : 0,
+        );
+        expect(snapshot.bboxScopedRequestCount).toBe(
+          comparison === "static-list" ? 0 : snapshot.apiRequestCount,
+        );
+        const heap = await session.send("Runtime.getHeapUsage");
+        const wheelMs = await measureWheelToNextPaint(page);
+        await page.getByTestId("tool-fan-map-content").click();
+        const summary = page.locator(".filter-summary");
+        await expect(summary).toContainText("Alle " + expected + " Elemente", {
+          timeout: 20000,
+        });
+        const summaryText = await summary.innerText();
+        await page.route("**/api/nodes*", (route) =>
+          route.abort("internetdisconnected"),
+        );
+        await page.reload({ waitUntil: "domcontentloaded" });
+        const notice = page
+          .locator(
+            '[data-testid="load-state-partial"], [data-testid="load-state-failed"]',
+          )
+          .first();
+        await expect(notice).toBeVisible({ timeout: 20000 });
+        console.log(
+          "MAP_PAIR " +
+            JSON.stringify({
+              comparison,
+              cardinality,
+              expectedViewport: viewport,
+              ...snapshot,
+              summaryText,
+              readyMs: Math.round(readyMs),
+              wheelMs: Math.round(wheelMs),
+              usedJSHeapBytes: heap.usedSize,
+              errorNotice: await notice.innerText(),
+              errors,
+            }),
+        );
+        expect(errors).toEqual([]);
+      },
+    );
+  }
+}

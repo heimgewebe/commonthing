@@ -6,6 +6,78 @@ import {
   gradeMapCanvasColor,
 } from "../src/lib/map/canvasColorGrade";
 import { waitForMapReady } from "./fixtures/mapReady";
+import { demoEdges, demoNodes, demoAccounts } from "../src/lib/demo/demoData";
+
+for (const mode of [
+  "available",
+  "unavailable",
+  "mismatch",
+  "hidden",
+] as const) {
+  test(
+    "visible thread and its current endpoints: " + mode,
+    async ({ page }) => {
+      await mockApiResponses(page);
+      if (mode === "available")
+        await page.setViewportSize({ width: 390, height: 844 });
+      const edge = demoEdges[0];
+      const account = demoAccounts[0];
+      const node = demoNodes[0];
+      let reads = 0;
+      await page.route("**/api/edges/" + edge.id, async (route) => {
+        reads++;
+        if (mode === "unavailable") return route.fulfill({ status: 404 });
+        return route.fulfill({
+          json: {
+            ...edge,
+            source_details:
+              mode === "hidden"
+                ? null
+                : {
+                    id: mode === "mismatch" ? node.id : account.id,
+                    title: account.title,
+                  },
+            target_details: { id: node.id, title: node.title },
+          },
+        });
+      });
+      await page.goto("/map");
+      await waitForMapReady(page);
+      await page.getByTestId("marker-node-" + node.id).press("Enter");
+      const panel = page.getByTestId("context-panel");
+      await panel.getByRole("button", { name: "Faden öffnen" }).click();
+      const thread = panel.getByRole("region", { name: "Fadenverlauf" });
+      if (mode === "available") {
+        const openSource = thread.getByRole("button", {
+          name: "Ursprung öffnen · " + account.title,
+        });
+        await openSource.focus();
+        await openSource.press("Enter");
+        await expect(panel.getByTestId("account-heading")).toContainText(
+          account.title,
+        );
+        await panel.getByRole("button", { name: "Zurück zum Faden" }).click();
+        await thread
+          .getByRole("button", { name: "Ziel öffnen · " + node.title })
+          .click();
+        await expect(panel).toContainText(node.title);
+        expect(reads).toBe(2);
+      } else {
+        await expect(thread).toContainText(
+          mode === "unavailable"
+            ? "nicht mehr verfügbar"
+            : "Ursprung nicht verfügbar",
+        );
+        await expect(thread).not.toContainText(account.title);
+        await expect(thread).not.toContainText(account.id);
+        await expect(
+          thread.getByRole("button", { name: /Ursprung öffnen/ }),
+        ).toHaveCount(0);
+        expect(reads).toBe(1);
+      }
+    },
+  );
+}
 
 test.describe("Edge visibility on load", () => {
   test("edges are rendered after map load without filter toggle", async ({

@@ -225,6 +225,23 @@ export class NodesOverlay {
     event.stopPropagation();
     this.closeHousehold();
   };
+  // Keep the existing DOM markers and camera movement. Only visible markers
+  // participate in sequential keyboard navigation, including during flyTo.
+  private readonly markerVisibility =
+    typeof IntersectionObserver === "undefined"
+      ? null
+      : new IntersectionObserver(
+          (entries) => {
+            for (const entry of entries) {
+              const button = entry.target as HTMLButtonElement;
+              const visible =
+                entry.isIntersecting && entry.intersectionRatio > 0;
+              button.tabIndex = visible ? 0 : -1;
+            }
+          },
+          { threshold: [0, 0.001] },
+        );
+
   private readonly handleMoveEnd = () => {
     this.closeObjectChooser(); // Screen-space collisions are invalid after camera movement.
     if (this.nativeLayerEnabled) {
@@ -508,7 +525,12 @@ export class NodesOverlay {
     const header = document.createElement("div");
     header.className = "map-object-chooser__header";
     const heading = document.createElement("span");
-    heading.textContent = `Objekte an dieser Stelle · ${overlapping.length}`;
+    const spools = overlapping.filter(
+      (candidate) => candidate.type === "garnrolle",
+    ).length;
+    heading.textContent = spools
+      ? `${overlapping.length} Objekte zur Auswahl, davon ${spools} ${spools === 1 ? "Garnrolle" : "Garnrollen"}`
+      : `${overlapping.length} Objekte zur Auswahl`;
     const dismiss = document.createElement("button");
     dismiss.type = "button";
     dismiss.textContent = "Schließen ×";
@@ -1578,6 +1600,7 @@ export class NodesOverlay {
           typeof element.addEventListener === "function"
             ? this.installHouseholdGesture(element, item.id)
             : () => {};
+        this.markerVisibility?.observe(element);
         this.activeMarkers.set(item.id, {
           marker,
           element,
@@ -1586,6 +1609,7 @@ export class NodesOverlay {
           weaveSignature,
           cleanup: () => {
             element.removeEventListener?.("click", chooseOnClick);
+            this.markerVisibility?.unobserve(element);
             cleanupGesture();
             marker.remove();
           },
@@ -1721,6 +1745,7 @@ export class NodesOverlay {
   }
 
   public destroy() {
+    this.markerVisibility?.disconnect();
     this.closeObjectChooser();
     if (this.map && typeof this.map.off === "function") {
       this.map.off("zoom", this.handleZoom);

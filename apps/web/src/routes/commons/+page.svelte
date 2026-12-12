@@ -2,6 +2,7 @@
   import { onDestroy, onMount, tick } from "svelte";
   import { afterNavigate, beforeNavigate, replaceState } from "$app/navigation";
   import { page } from "$app/stores";
+  import { nodeKindLabel } from "$lib/ui/productLanguage";
   import { parseMapUrlState } from "$lib/map/urlState";
   import { searchNodes } from "$lib/api/search";
   import {
@@ -106,8 +107,19 @@
   }
 
   let discoveryHistoryId: string | undefined;
-  beforeNavigate(() => {
-    rememberDiscoveryHistory(discoveryHistoryId, "commons", query.trim());
+  beforeNavigate(({ to }) => {
+    // The map consumes its focus URL on close. Keep the return target with
+    // this account-bound in-memory entry, never in the browser history state.
+    const focus =
+      to?.route.id === "/map"
+        ? parseMapUrlState(to.url.searchParams).focus
+        : null;
+    rememberDiscoveryHistory(
+      discoveryHistoryId,
+      "commons",
+      activeQuery,
+      focus?.type === "node" ? focus.id : undefined,
+    );
   });
   afterNavigate(({ type, from }) => {
     const previousId = $page.state.discoveryHistoryId;
@@ -118,13 +130,13 @@
     }
     query = entry.query ?? "";
     // Only the original in-memory entry can restore focus after browser Back.
-    const focus =
+    const returnNode =
       type === "popstate" &&
       from?.route.id === "/map" &&
       entry.id === previousId
-        ? parseMapUrlState(from.url.searchParams).focus
-        : null;
-    void load(false, focus?.type === "node" ? focus.id : undefined);
+        ? entry.returnNode
+        : undefined;
+    void load(false, returnNode);
   });
   onMount(() =>
     onDiscoveryAccountChange(() => {
@@ -150,14 +162,17 @@
 <svelte:head><title>Knoten · commonThing</title></svelte:head>
 <main>
   <h1>Knoten im Gewebe</h1>
-  <p>Orte, Wissen, digitale Commons und Vorhaben – mit oder ohne Kartenort.</p>
+  <p>
+    Hier findest du Knoten mit und ohne Kartenort. Garnrollen und Zentren
+    findest du auf der Karte.
+  </p>
   <nav aria-label="Knotenansichten">
     <a
       href={query.trim() ? "/map?lens=search" : "/map"}
       onclick={(event) => stageDiscoverySearch(event, "map", query)}
-      >Karte öffnen</a
+      >{query.trim() ? "Auf Karte weitersuchen" : "Karte öffnen"}</a
     >
-    <a href="/map?compose=node">Knoten knüpfen</a>
+    <a href="/map?compose=node">Beitragen</a>
   </nav>
   <form
     onsubmit={(event) => {
@@ -194,17 +209,26 @@
             id={`commons-node-${node.id}`}
             href={`/map?focus=node:${encodeURIComponent(node.id)}`}
             onclick={(event) => stageDiscoverySearch(event, "map", activeQuery)}
-            >{node.title}</a
+            aria-labelledby={`node-title-${node.id}`}
+            aria-describedby={`node-description-${node.id}`}
           >
-          <p>
-            {node.summary ?? node.kind} · {node.location
-              ? "Mit Kartenort"
-              : "Ohne Kartenort"}
-          </p>
+            <strong id={`node-title-${node.id}`}>{node.title}</strong>
+            <span id={`node-description-${node.id}`}
+              >{node.summary?.trim() || nodeKindLabel(node.kind)} · {node.location
+                ? "Mit Kartenort"
+                : "Ohne Kartenort"}</span
+            >
+          </a>
         </li>
       {/each}
     </ul>
-    {#if !loading && nodes.length === 0}<p>Keine Knoten gefunden.</p>{/if}
+    {#if !loading && !error && nodes.length === 0}
+      <p role="status">
+        Keine Knoten gefunden.{searching
+          ? " Suchst du eine Garnrolle oder ein Zentrum? Auf der Karte bleibt dein Suchbegriff erhalten."
+          : ""}
+      </p>
+    {/if}
     {#if cursor && !searching && !query.trim()}<button
         disabled={loading}
         onclick={() => void load(true)}>Weitere Knoten</button
@@ -248,7 +272,23 @@
   li {
     padding: 0.125rem 0;
   }
-  li p {
-    margin: 0.25rem 0;
+  li a {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    justify-content: center;
+    gap: 0.25rem;
+    padding-block: 0.4rem;
+    text-decoration: none;
+  }
+  li a strong {
+    text-decoration: underline;
+  }
+  li a span {
+    color: var(--text, inherit);
+  }
+  li a:focus-visible {
+    outline: 2px solid currentColor;
+    outline-offset: 2px;
   }
 </style>

@@ -133,7 +133,11 @@
       >
     {/if}
   </div>
-  {#if requested && loading}
+  {#if !requested}
+    <p class="ghost">
+      Auf Wunsch suchen wir Vorschläge anhand des Inhalts und der Schlagwörter.
+    </p>
+  {:else if loading}
     <p class="ghost" role="status" aria-live="polite">
       Ähnliche Knoten werden berechnet…
     </p>

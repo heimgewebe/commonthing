@@ -337,14 +337,14 @@ test.describe("Sicht mode", () => {
     await searchInput.fill("Test Node 2");
     await expect(page.locator(".result-item")).toHaveCount(0);
     await expect(page.getByRole("status")).toHaveText(
-      `Keine Treffer für „Test Node 2“`,
+      `Keine Treffer für „Test Node 2“ mit Filter: Ereignis`,
     );
 
     await searchInput.clear();
     await searchInput.fill("Test Account");
     await expect(page.locator(".result-item")).toHaveCount(0);
     await expect(page.getByRole("status")).toHaveText(
-      `Keine Treffer für „Test Account“`,
+      `Keine Treffer für „Test Account“ mit Filter: Ereignis`,
     );
 
     // Search for included item
@@ -361,6 +361,32 @@ test.describe("Sicht mode", () => {
     await clearBtn.click();
     await expect(clearBtn).not.toBeVisible();
     await expect(page.locator(markerSelector)).toHaveCount(4);
+  });
+
+  test("clears the active filter in search without dropping the query", async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 320, height: 568 });
+    await activateToolFanAction(page, "sight");
+    await page.locator("label.filter-item", { hasText: "Ereignis" }).click();
+    const filterLabel = page
+      .getByTestId("tool-fan-map-content")
+      .locator(".fan-label");
+    expect(
+      await filterLabel.evaluate((el) => el.scrollWidth <= el.clientWidth),
+    ).toBe(true);
+    await activateToolFanAction(page, "find");
+    const input = page.getByRole("combobox", { name: "Suchbegriff" });
+    await input.fill("Test Node 2");
+    await page.getByRole("button", { name: "Ohne Filter suchen" }).click();
+    await expect(input).toHaveValue("Test Node 2");
+    await expect(input).toBeFocused();
+    await expect(
+      page.getByRole("option").filter({ hasText: "Test Node 2" }),
+    ).toBeVisible();
+    await expect(
+      page.getByRole("button", { name: "Ohne Filter suchen" }),
+    ).toHaveCount(0);
   });
 
   test("Case C: Overlay exclusivity and focus shift", async ({ page }) => {

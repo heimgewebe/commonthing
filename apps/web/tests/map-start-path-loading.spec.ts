@@ -215,6 +215,8 @@ test("browser Back restores the chosen list link without stealing newly moved fo
       ...target,
       id: "77af0a39-a5bd-4b6a-9fd8-653822f830bf",
       title: "Werkstatt",
+      summary: "",
+      kind: "event",
     },
     target,
   ];
@@ -252,9 +254,29 @@ test("browser Back restores the chosen list link without stealing newly moved fo
       items[1].title,
     );
   };
-  await open();
+  await expect(page.getByRole("link", { name: "Werkstatt" })).toContainText(
+    "Ereignis",
+  );
+  const unsubmitted = "neu eingegeben";
+  const accidental: string[] = [];
+  page.on("request", (request) => {
+    const url = new URL(request.url());
+    if (
+      url.pathname === "/api/search" &&
+      url.searchParams.get("q") === unsubmitted
+    )
+      accidental.push(url.pathname);
+  });
+  await page.getByLabel("Knoten suchen").fill(unsubmitted);
+  await link.locator("span").click();
+  const panel = page.getByTestId("context-panel");
+  await expect(panel).toContainText(items[1].title);
+  await panel.getByRole("button", { name: "Schließen", exact: true }).click();
+  await expect(page).not.toHaveURL(/focus=/);
   await page.goBack();
+  await expect(page.getByLabel("Knoten suchen")).toHaveValue("");
   await expect(link).toBeFocused();
+  expect(accidental).toEqual([]);
   await page.keyboard.press("Shift+Tab");
   await expect(
     page.getByRole("link", { name: items[0].title, exact: true }),
@@ -273,6 +295,38 @@ test("browser Back restores the chosen list link without stealing newly moved fo
   }
   await expect(link).toBeVisible();
   await expect(search).toBeFocused();
+});
+
+test("profile search retains its term when switching to the node list and back", async ({
+  page,
+}) => {
+  await mockApiResponses(page);
+  const term = "weltgewebeknoten1";
+  await page.route("**/api/search?**", (route) =>
+    route.fulfill({
+      json: {
+        items: [],
+        mode: "hybrid",
+        generation_id: "profile-return",
+        offset: 0,
+      },
+    }),
+  );
+  await page.goto("/map?lens=search");
+  const overlay = page.getByTestId("search-overlay");
+  await overlay.locator("input").fill(term);
+  await expect(overlay).toContainText(term);
+  await overlay.getByRole("link", { name: /Knotenliste/ }).click();
+  await expect(
+    page.getByRole("heading", { name: `Suchergebnisse für „${term}“` }),
+  ).toBeVisible();
+  await expect(page.getByText(/Keine Knoten gefunden/)).toContainText(
+    "Garnrolle",
+  );
+  await page.getByRole("link", { name: "Auf Karte weitersuchen" }).click();
+  await expect(overlay.locator("input")).toHaveValue(term);
+  await expect(overlay).toContainText(term);
+  expect(page.url()).not.toContain(term);
 });
 
 test.describe("mobile map fallback", () => {

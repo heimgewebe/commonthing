@@ -207,6 +207,20 @@ test.describe("Map URL addressing", () => {
     await expect(page.getByTestId("filter-overlay")).toHaveCount(0);
   });
 
+  test("closing a resolved deep link survives reload without discarding unrelated URL state", async ({
+    page,
+  }) => {
+    await page.goto("/map?focus=node:url-node-1&keep=test#karte");
+    const panel = page.getByTestId("context-panel");
+    await expect(panel).toBeVisible();
+    await panel.getByRole("button", { name: "Schließen", exact: true }).click();
+    await expect(page).toHaveURL(/\/map\?keep=test#karte$/);
+    await page.reload();
+    await expect(page.getByTestId("tool-fan")).toBeVisible();
+    await expect(page.locator('[data-id="url-node-1"]').first()).toBeAttached();
+    await expect(panel).toHaveCount(0);
+  });
+
   test("opens the context panel for a node focus deep link", async ({
     page,
   }) => {
