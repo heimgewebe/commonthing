@@ -112,7 +112,9 @@
             <dt>Garnrolle</dt>
             <dd>
               Dein persönlicher Ausgangspunkt im Gewebe. Eine Garnrolle ist nur
-              mit freigegebener Kartenposition sichtbar.
+              mit freigegebener Kartenposition sichtbar. Die Zahl am Stapel
+              zählt Garnrollen. Die Auswahl enthält auch Knoten und Zentren,
+              deren Zeichen sich überlagern.
             </dd>
             <dt>Knüpfkern</dt>
             <dd>

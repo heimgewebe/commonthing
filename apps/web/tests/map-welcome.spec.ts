@@ -430,6 +430,9 @@ for (const viewport of [
     ]) {
       await expect(descriptions.locator("dt", { hasText: term })).toBeVisible();
     }
+    await expect(descriptions).toContainText(
+      "Die Zahl am Stapel zählt Garnrollen",
+    );
     await expect(descriptions).toContainText("Durchmesser");
     await expect(descriptions).toContainText("keinen Verfahrensstatus");
     await expect(descriptions).toContainText("jeweiligen Antragsbogen");

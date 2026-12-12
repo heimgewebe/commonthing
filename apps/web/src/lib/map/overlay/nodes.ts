@@ -525,7 +525,12 @@ export class NodesOverlay {
     const header = document.createElement("div");
     header.className = "map-object-chooser__header";
     const heading = document.createElement("span");
-    heading.textContent = `Objekte an dieser Stelle · ${overlapping.length}`;
+    const spools = overlapping.filter(
+      (candidate) => candidate.type === "garnrolle",
+    ).length;
+    heading.textContent = spools
+      ? `${overlapping.length} Objekte zur Auswahl, davon ${spools} ${spools === 1 ? "Garnrolle" : "Garnrollen"}`
+      : `${overlapping.length} Objekte zur Auswahl`;
     const dismiss = document.createElement("button");
     dismiss.type = "button";
     dismiss.textContent = "Schließen ×";
