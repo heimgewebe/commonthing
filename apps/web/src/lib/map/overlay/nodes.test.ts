@@ -1542,6 +1542,7 @@ describe("one on-demand chooser for overlapping map hit boxes", () => {
     expect(activate).toHaveBeenCalledWith(
       center,
       overlay.getActiveMarker(center.id)?.element,
+      "chooser",
     );
     expect(chooser?.removed).toBe(true);
     overlay.destroy();
@@ -1730,6 +1731,7 @@ describe("one on-demand chooser for overlapping map hit boxes", () => {
     expect(activate).toHaveBeenCalledWith(
       points[64],
       overlay.getActiveMarker(points[64].id)?.element,
+      "chooser",
     );
     overlay.destroy();
   });

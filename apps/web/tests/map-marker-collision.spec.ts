@@ -255,8 +255,58 @@ test.describe("touchscreen emulation, not physical iPad Safari", () => {
     expect(
       await chooser.evaluate((el) => el.scrollWidth <= el.clientWidth),
     ).toBe(true);
-    await page.getByTestId("choose-map-object-" + nearby.id).tap();
-    await expect(page.getByTestId("context-panel")).toContainText(nearby.title);
+    const panel = page.getByTestId("context-panel");
+    await page.waitForFunction(() => {
+      const map = window.__TEST_MAP__ as
+        | (NonNullable<typeof window.__TEST_MAP__> & { isMoving(): boolean })
+        | undefined;
+      return Boolean(map && !map.isMoving());
+    });
+    const camera = () =>
+      page.evaluate(() => {
+        const map = window.__TEST_MAP__!;
+        const center = map.getCenter();
+        return [map.getZoom(), center.lng, center.lat];
+      });
+    const origin = await camera();
+    // A choice from the current screen-space group is not a request to
+    // navigate elsewhere. Preserve every choice through open and close.
+    const targets = [
+      nearby,
+      account,
+      same,
+      demoNodes[0],
+      secondNode,
+      nearbyNode,
+      center,
+    ];
+    for (const [index, target] of targets.entries()) {
+      if (index > 0) {
+        // Separate distinct user taps from the map's double-tap gesture.
+        // The immediate synthetic sequence can suppress the click event.
+        await page.waitForTimeout(400);
+        await stack.tap();
+      }
+      await expect(chooser).toContainText(
+        "7 Objekte zur Auswahl · 2 Garnrollen im Stapel, 1 daneben",
+      );
+      await page.getByTestId("choose-map-object-" + target.id).tap();
+      await expect(panel).toContainText(target.title);
+      await panel
+        .getByRole("button", { name: /^Schließen/ })
+        .first()
+        .tap();
+      await expect(panel).toHaveCount(0);
+      await page.waitForFunction(() => {
+        const map = window.__TEST_MAP__ as
+          | (NonNullable<typeof window.__TEST_MAP__> & { isMoving(): boolean })
+          | undefined;
+        return Boolean(map && !map.isMoving());
+      });
+      expect(await camera(), "chooser detail changed the map camera").toEqual(
+        origin,
+      );
+    }
   });
 
   test("ordinary touch on a household stacked over a node opens the shared chooser", async ({
