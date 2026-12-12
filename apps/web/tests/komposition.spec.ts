@@ -66,6 +66,41 @@ test("anonymous compose link waits, then offers the form only after login", asyn
   ).toHaveCount(0);
 });
 
+test("the list contribution survives the outbound map redirect after sign-out is known", async ({
+  page,
+}) => {
+  await mockApiResponses(page, {
+    auth: { authenticated: false, role: "gast" },
+  });
+  await page.goto("/commons");
+  const state = await page.evaluate(async () => {
+    const recheck = (
+      window as Window & {
+        __commonthingE2ERecheckAuth?: () => Promise<{ state: string }>;
+      }
+    ).__commonthingE2ERecheckAuth;
+    if (!recheck) throw new Error("Missing session check");
+    return (await recheck()).state;
+  });
+  expect(state).toBe("unauthenticated");
+  await page.getByRole("link", { name: "Beitragen", exact: true }).click();
+  await expect(page).toHaveURL(/\/login$/);
+  await page.route("**/api/auth/me", (route) =>
+    route.fulfill({
+      json: { authenticated: true, account_id: "guest-e2e-1", role: "gast" },
+    }),
+  );
+  await page.goto("/map");
+  const prompt = page.getByRole("heading", {
+    name: "Jetzt einen Knoten erstellen?",
+  });
+  await expect(prompt).toBeVisible({ timeout: 5000 });
+  await expect(page.getByTestId("context-panel")).toHaveCount(0);
+  await page.reload();
+  await expect(page.getByTestId("tool-fan-find")).toBeVisible();
+  await expect(prompt).toHaveCount(0);
+});
+
 test("signed-in guest arriving on the compose URL can contribute without a detour", async ({
   page,
 }) => {

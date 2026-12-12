@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount, tick } from "svelte";
+  import { parseMapUrlState } from "$lib/map/urlState";
   import { authStore } from "$lib/auth/store";
   import { rememberNodeOffer, takeNodeOffer } from "$lib/map/nodeContribution";
   import { contextPanelOpen, enterKomposition } from "$lib/stores/uiView";
@@ -30,7 +31,12 @@
     } catch {
       open = true;
     }
-    const offerPending = takeNodeOffer();
+    // An in-app visit from the list can already be signed out. The map
+    // stages the one-time offer before its redirect to login completes.
+    const outbound =
+      $authStore.state === "unauthenticated" &&
+      parseMapUrlState(new URLSearchParams(location.search)).compose === "node";
+    const offerPending = !outbound && takeNodeOffer();
     ready = true;
     if (!offerPending) return;
     let handled = false;
