@@ -282,8 +282,20 @@
 <div class="komposition-mode">
   {#if !canWrite}
     <div class="state-pending">
-      <p><strong>Kein Zugriff</strong></p>
-      <p>Jeder angemeldete Account kann einen neuen Knoten knüpfen.</p>
+      {#if $authStore.state === "checking"}
+        <p role="status">Anmeldung wird geprüft…</p>
+      {:else if $authStore.state === "degraded"}
+        <p role="status">Anmeldung konnte nicht geprüft werden.</p>
+        <button
+          type="button"
+          class="btn btn-secondary"
+          onclick={() => authStore.checkAuth({ force: true })}
+          >Erneut prüfen</button
+        >
+      {:else}
+        <p>Zum Beitragen brauchst du eine Anmeldung.</p>
+        <a href="/login">Mit E-Mail anmelden</a>
+      {/if}
     </div>
     <div class="actions">
       <button type="button" class="btn btn-secondary" onclick={handleCancel}

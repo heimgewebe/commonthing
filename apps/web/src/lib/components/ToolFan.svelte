@@ -22,6 +22,7 @@
     suppressNextRestore,
   } from "$lib/utils/focusManager";
   import { authStore } from "$lib/auth/store";
+  import { rememberNodeOffer } from "$lib/map/nodeContribution";
 
   let { fanEl = $bindable() }: { fanEl?: HTMLDivElement } = $props();
 
@@ -63,7 +64,11 @@
     toggleFilterExclusive();
   }
 
-  function onCreateNode(): void {
+  function onCreateNode(event: MouseEvent): void {
+    if (needsLogin && !placingGarnrolle) {
+      rememberNodeOffer(event);
+      return;
+    }
     if (!canCreateNode || placingGarnrolle) return;
     closeLensesWithoutRestore();
     // Repeated activation must not discard an existing draft.

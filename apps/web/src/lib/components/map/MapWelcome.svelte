@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount, tick } from "svelte";
   import { authStore } from "$lib/auth/store";
+  import { rememberNodeOffer, takeNodeOffer } from "$lib/map/nodeContribution";
   import { contextPanelOpen, enterKomposition } from "$lib/stores/uiView";
   import { isSearchOpen } from "$lib/stores/searchStore";
   import { isFilterOpen } from "$lib/stores/filterStore";
@@ -11,6 +12,7 @@
   const storageKey = "commonthing.map-welcome.dismissed.v1";
   let ready = $state(false);
   let open = $state(false);
+  let returning = $state(false);
   let trigger: HTMLButtonElement | undefined = $state();
   let card: HTMLElement | undefined = $state();
   let container: HTMLDivElement | undefined = $state();
@@ -28,11 +30,27 @@
     } catch {
       open = true;
     }
+    const offerPending = takeNodeOffer();
     ready = true;
+    if (!offerPending) return;
+    let handled = false;
+    return authStore.subscribe((status) => {
+      if (handled || status.state === "checking") return;
+      handled = true;
+      if (status.state === "authenticated" && !busy) {
+        returning = true;
+        open = true;
+      }
+    });
   });
 
   function dismiss(restore = false) {
     open = false;
+    if (returning) {
+      returning = false;
+      if (restore) void tick().then(() => trigger?.focus());
+      return;
+    }
     try {
       localStorage.setItem(storageKey, "1");
     } catch {
@@ -43,7 +61,11 @@
 
   $effect(() => {
     // Hide for this visit without permanently dismissing an unseen introduction.
-    if (ready && busy && open) open = false;
+    if (ready && busy && open) {
+      open = false;
+      returning = false;
+    }
+    if (returning && !$authStore.authenticated) returning = false;
   });
 
   function find() {
@@ -83,7 +105,11 @@
         data-testid="map-welcome"
       >
         <header>
-          <h2 id="map-welcome-title">Finden, teilen, mitentscheiden</h2>
+          <h2 id="map-welcome-title">
+            {returning
+              ? "Jetzt einen Knoten erstellen?"
+              : "Finden, teilen, mitentscheiden"}
+          </h2>
           <button
             aria-label="Einführung schließen"
             onclick={() => dismiss(true)}>×</button
@@ -92,9 +118,14 @@
         <div class="actions">
           <button onclick={find}>Suchen</button>
           {#if $authStore.authenticated}
-            <button onclick={offer}>Eintrag erstellen</button>
+            <button onclick={offer}
+              >{returning ? "Knoten erstellen" : "Eintrag erstellen"}</button
+            >
+          {:else if $authStore.state === "checking"}
+            <button disabled>Anmeldung wird geprüft…</button>
           {:else}
-            <a href="/login">Eintrag erstellen <small>Zuerst anmelden</small></a
+            <a href="/login" onclick={rememberNodeOffer}
+              >Eintrag erstellen <small>Zuerst anmelden</small></a
             >
           {/if}
           <a href="/antraege" onclick={() => dismiss()}>Anträge ansehen</a>

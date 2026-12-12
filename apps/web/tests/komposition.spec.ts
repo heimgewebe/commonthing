@@ -3,6 +3,80 @@ import { mockApiResponses } from "./fixtures/mockApi";
 import { activateToolFanAction } from "./fixtures/toolFan";
 
 const WEBER_ACCOUNT_ID = "weber-e2e-1";
+test("incomplete session never assumes sign-out and can be rechecked", async ({
+  page,
+}) => {
+  await mockApiResponses(page, {
+    auth: { authenticated: true, account_id: "guest-e2e-1", role: "gast" },
+  });
+  await page.route(
+    "**/api/auth/me",
+    (route) => route.fulfill({ status: 401, json: { authenticated: false } }),
+    { times: 1 },
+  );
+  await page.goto("/map?compose=node");
+  const panel = page.getByTestId("context-panel");
+  await expect(panel).toContainText("Anmeldung konnte nicht geprüft werden");
+  await expect(panel.getByLabel("Name")).toHaveCount(0);
+  await panel.getByRole("button", { name: "Erneut prüfen" }).click();
+  await expect(panel.getByLabel("Name")).toBeVisible();
+});
+
+test("anonymous compose link waits, then offers the form only after login", async ({
+  page,
+}) => {
+  await mockApiResponses(page, {
+    auth: { authenticated: false, role: "gast" },
+  });
+  let release!: () => void;
+  const wait = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let signedIn = false;
+  await page.route("**/api/auth/me", async (route) => {
+    await wait;
+    if (!signedIn)
+      return route.fulfill({
+        status: 401,
+        json: { authenticated: false, role: "gast" },
+      });
+    return route.fulfill({
+      json: { authenticated: true, account_id: "guest-e2e-1", role: "gast" },
+    });
+  });
+  const challenge = page.waitForRequest("**/api/auth/me");
+  await page.goto("/map?compose=node", { waitUntil: "domcontentloaded" });
+  await challenge;
+  await expect(page.getByTestId("context-panel")).toHaveCount(0);
+  await expect(page).toHaveURL(/compose=node$/);
+  release();
+  await expect(page).toHaveURL(/\/login$/);
+  signedIn = true;
+  await page.goto("/map");
+  await expect(page.getByTestId("context-panel")).toHaveCount(0);
+  await page
+    .getByRole("button", { name: "Knoten erstellen", exact: true })
+    .click();
+  await expect(
+    page.getByTestId("context-panel").getByLabel("Name"),
+  ).toBeFocused();
+  await page.reload();
+  await expect(
+    page.getByRole("button", { name: "Knoten erstellen", exact: true }),
+  ).toHaveCount(0);
+});
+
+test("signed-in guest arriving on the compose URL can contribute without a detour", async ({
+  page,
+}) => {
+  await mockApiResponses(page, {
+    auth: { authenticated: true, account_id: "guest-e2e-1", role: "gast" },
+  });
+  await page.goto("/map?compose=node");
+  await expect(
+    page.getByTestId("context-panel").getByLabel("Name"),
+  ).toBeFocused();
+});
 
 async function mockMapTiles(page: Page) {
   await page.route("https://demotiles.maplibre.org/style.json", (route) => {

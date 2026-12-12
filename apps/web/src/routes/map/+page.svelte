@@ -31,8 +31,11 @@
   } from "$lib/map/searchNavigation";
 
   import { page } from "$app/stores";
+  import { authStore } from "$lib/auth/store";
+  import { rememberNodeOffer } from "$lib/map/nodeContribution";
   import {
     afterNavigate,
+    goto,
     beforeNavigate,
     invalidate,
     replaceState,
@@ -1618,6 +1621,21 @@
     const search = $page.url.search;
     const parsed = parseMapUrlState($page.url.searchParams);
     if (search !== lastAppliedImmediateUrlSearch) {
+      if (parsed.compose === "node") {
+        if ($kompositionDraft) {
+          lastAppliedImmediateUrlSearch = search;
+          lastResolvedFocusUrlSearch = search;
+          return;
+        }
+        if ($authStore.state === "checking") return;
+        if ($authStore.state === "unauthenticated") {
+          lastAppliedImmediateUrlSearch = search;
+          lastResolvedFocusUrlSearch = search;
+          rememberNodeOffer();
+          void goto("/login", { replaceState: true });
+          return;
+        }
+      }
       lastAppliedImmediateUrlSearch = search;
       applyImmediateMapUrlAddressing(parsed);
       // compose is final; without a valid focus there is nothing for the focus
