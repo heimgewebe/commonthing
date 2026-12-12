@@ -295,6 +295,15 @@
     outline: 3px solid var(--accent);
     outline-offset: 2px;
   }
+  /* Leave room for an extra wrapped line with wider fallback fonts. */
+  @media (max-width: 360px) {
+    section {
+      padding-block: 5px;
+    }
+    .actions {
+      margin-top: 4px;
+    }
+  }
   /* Initial map markers remain exposed; short landscape keeps the original
      top-anchored placement and native welcome-card touch scrolling. */
   @media (min-width: 641px) and (max-width: 900px) {
