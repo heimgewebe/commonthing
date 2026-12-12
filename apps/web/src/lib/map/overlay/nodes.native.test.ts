@@ -473,6 +473,7 @@ describe("NodesOverlay native dense-entity layer", () => {
     expect(onActivate).toHaveBeenCalledWith(
       first,
       overlay.getActiveMarker(second.id)?.element,
+      "chooser",
     );
     expect(chooser?.removed).toBe(true);
     overlay.destroy();
