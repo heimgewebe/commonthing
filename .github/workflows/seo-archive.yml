@@ -21,13 +21,14 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # tag: v7.0.1
-      - name: Validate archive routes (static hints)
+      - name: Validate archive entry and canonical metadata
         run: |
-          if ! grep -R "rel=\"canonical\"" -n apps/web; then
+          if ! grep -Fq 'rel="canonical"' apps/web/src/routes/+layout.svelte; then
             echo "::error::no canonicals found"
             exit 1
           fi
-          if ! grep -R "/archive/" -n apps/web; then
-            echo "::error::no archive routes"
+          archive="apps/web/src/routes/archive/+page.svelte"
+          if ! test -s "$archive" || ! grep -Fq 'loadArchivedConversation(' "$archive"; then
+            echo "::error::archive page or conversation loader missing"
             exit 1
           fi

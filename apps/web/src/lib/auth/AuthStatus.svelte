@@ -30,7 +30,7 @@
         ✕
       </button>
     {:else}
-      <a href="/login" class="login-link" title="Login">Login</a>
+      <a href="/login" class="login-link" title="Anmelden">Anmelden</a>
     {/if}
   </div>
 {/if}

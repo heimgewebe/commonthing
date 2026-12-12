@@ -14,9 +14,9 @@
       success = true;
     } catch (e) {
       if (e instanceof Error && e.message.includes("disabled")) {
-        error = "Öffentlicher Login ist derzeit deaktiviert.";
+        error = "Die öffentliche Anmeldung ist derzeit deaktiviert.";
       } else {
-        error = "Login fehlgeschlagen. Bitte versuche es erneut.";
+        error = "Anmeldung fehlgeschlagen. Bitte versuche es erneut.";
       }
       console.error(e);
     } finally {
@@ -37,15 +37,24 @@
     >
       <header class="wg-stack">
         <p class="wg-eyebrow">Gewebekonto</p>
-        <h1 id="login-heading" class="wg-title wg-title--compact">Anmelden</h1>
+        <h1 id="login-heading" class="wg-title wg-title--compact">
+          Mit E-Mail anmelden
+        </h1>
+        {#if !success}
+          <p>
+            Du brauchst kein Passwort. Wenn die Anmeldung mit deiner Adresse
+            möglich ist, erhältst du einen Link per E-Mail. Öffne ihn auf dem
+            Gerät, auf dem du commonThing nutzen möchtest.
+          </p>
+        {/if}
       </header>
 
       {#if success}
         <div class="wg-state wg-state--success" role="status">
           <p><strong>Postfach prüfen!</strong></p>
           <p>
-            Falls deine E-Mail registriert ist, haben wir dir einen Login-Link
-            gesendet.
+            Wenn die Anmeldung mit deiner Adresse möglich ist, erhältst du einen
+            Link per E-Mail. Öffne ihn möglichst auf diesem Gerät.
           </p>
         </div>
       {:else}
@@ -83,16 +92,35 @@
               class="wg-button wg-button--primary"
               disabled={loading || !email}
             >
-              {#if loading}Wird gesendet…{:else}Login-Link senden{/if}
+              {#if loading}Wird gesendet…{:else}Link zum Anmelden senden{/if}
             </button>
           </div>
         </form>
       {/if}
+      <nav aria-label="Weitere Informationen">
+        <a href="/map">Zur Karte</a>
+        <a href="/impressum">Impressum</a>
+        <a href="/datenschutz">Datenschutz</a>
+      </nav>
     </section>
   </div>
 </main>
 
 <style>
+  nav {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0 1rem;
+  }
+  nav a {
+    display: inline-flex;
+    align-items: center;
+    min-height: 44px;
+    color: var(--accent);
+  }
+  header p {
+    margin: 0;
+  }
   .wg-page {
     --wg-surface: var(--panel-solid);
     --wg-border: var(--panel-border);
