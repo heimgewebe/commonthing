@@ -315,6 +315,12 @@ test.describe("Webgemeindezentrum Hammer Park", () => {
 
     const fullViewLink = page.getByTestId("webgemeindezentrum-full-view-link");
     await expect(fullViewLink).toBeVisible();
+    await expect(fullViewLink).toHaveAccessibleName("Zentrum im Detail");
+    const allProposals = page
+      .getByTestId("center-governance")
+      .getByRole("link", { name: "Alle Anträge", exact: true });
+    await expect(allProposals).toBeVisible();
+    await expect(allProposals).toHaveAttribute("href", "/antraege");
     await expect(fullViewLink).toHaveAttribute(
       "href",
       "/map?focus=webgemeindezentrum:webgemeindezentrum-hammer-park&view=webgemeindezentrum",

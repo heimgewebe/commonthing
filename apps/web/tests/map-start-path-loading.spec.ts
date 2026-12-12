@@ -204,6 +204,77 @@ test("a list search survives opening a result and returning without WebGL", asyn
   expect(saved).not.toContain(term);
 });
 
+test("browser Back restores the chosen list link without stealing newly moved focus", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 320, height: 680 });
+  await mockApiResponses(page);
+  const target = { ...demoNodes[0], search_visibility: "public" };
+  const items = [
+    {
+      ...target,
+      id: "77af0a39-a5bd-4b6a-9fd8-653822f830bf",
+      title: "Werkstatt",
+    },
+    target,
+  ];
+  let pause: Promise<void> | undefined;
+  let resume!: () => void;
+  await page.route("**/api/public/nodes*", async (route) => {
+    if (pause) await pause;
+    await route.fulfill({
+      json: { items, page: { limit: 50, next_cursor: null, has_more: false } },
+    });
+  });
+  await page.goto("/commons");
+  const link = page.getByRole("link", { name: items[1].title, exact: true });
+  await expect(link).toBeVisible();
+  const controls = page.locator(
+    "main nav a, main form input, main form button, main li a",
+  );
+  await expect(controls).toHaveCount(6);
+  expect(
+    await controls.evaluateAll((els) =>
+      els.every((el) => {
+        const rect = el.getBoundingClientRect();
+        return rect.width >= 44 && rect.height >= 44;
+      }),
+    ),
+  ).toBe(true);
+  expect(
+    await page.evaluate(
+      () => document.documentElement.scrollWidth <= innerWidth,
+    ),
+  ).toBe(true);
+  const open = async () => {
+    await link.press("Enter");
+    await expect(page.getByTestId("context-panel")).toContainText(
+      items[1].title,
+    );
+  };
+  await open();
+  await page.goBack();
+  await expect(link).toBeFocused();
+  await page.keyboard.press("Shift+Tab");
+  await expect(
+    page.getByRole("link", { name: items[0].title, exact: true }),
+  ).toBeFocused();
+  await open();
+  pause = new Promise<void>((resolve) => {
+    resume = resolve;
+  });
+  const search = page.getByLabel("Knoten suchen");
+  try {
+    await page.goBack();
+    await expect(page.getByText("Knoten werden geladen…")).toBeVisible();
+    await search.focus();
+  } finally {
+    resume();
+  }
+  await expect(link).toBeVisible();
+  await expect(search).toBeFocused();
+});
+
 test.describe("mobile map fallback", () => {
   test.use({
     viewport: { width: 390, height: 844 },

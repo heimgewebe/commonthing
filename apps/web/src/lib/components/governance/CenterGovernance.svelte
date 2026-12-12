@@ -169,7 +169,7 @@
       <p class="eyebrow">Örtliche Selbstverwaltung</p>
       <h4 id="center-governance-heading">Governance der Ortsweberei</h4>
     </div>
-    <a href="/antraege">Vollansicht</a>
+    <a href="/antraege">Alle Anträge</a>
   </header>
 
   <dl class="counts" aria-label="Governance-Überblick">
@@ -276,6 +276,9 @@
     padding: 1rem;
     border: 1px solid var(--panel-border);
     border-radius: 1rem;
+  }
+  header {
+    flex-wrap: wrap;
   }
   header,
   .counts {

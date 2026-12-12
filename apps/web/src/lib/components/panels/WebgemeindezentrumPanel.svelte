@@ -299,7 +299,7 @@
 
     {#if centerId}
       <a href={fullViewHref} data-testid="webgemeindezentrum-full-view-link"
-        >Vollansicht öffnen →</a
+        >Zentrum im Detail</a
       >
     {/if}
 

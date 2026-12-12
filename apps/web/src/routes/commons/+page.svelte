@@ -2,6 +2,7 @@
   import { onDestroy, onMount, tick } from "svelte";
   import { afterNavigate, beforeNavigate, replaceState } from "$app/navigation";
   import { page } from "$app/stores";
+  import { parseMapUrlState } from "$lib/map/urlState";
   import { searchNodes } from "$lib/api/search";
   import {
     stageDiscoverySearch,
@@ -21,7 +22,7 @@
   let controller: AbortController | undefined;
   let resultHeading: HTMLHeadingElement | undefined = $state();
 
-  async function load(more = false) {
+  async function load(more = false, returnTo?: string) {
     controller?.abort();
     const request = new AbortController();
     controller = request;
@@ -77,6 +78,18 @@
       if (request.signal.aborted) return;
       nodes = more ? [...nodes, ...items] : items;
       cursor = nextCursor;
+      if (returnTo) {
+        await tick();
+        // Keep a user's new focus while the list loads. Only current results
+        // are candidates, even when a previous link has since disappeared.
+        if (
+          !request.signal.aborted &&
+          document.activeElement === document.body
+        ) {
+          const link = document.getElementById(`commons-node-${returnTo}`);
+          (link ?? resultHeading)?.focus();
+        }
+      }
     } catch {
       if (!request.signal.aborted)
         error = "Knoten konnten nicht geladen werden. Bitte erneut versuchen.";
@@ -96,18 +109,22 @@
   beforeNavigate(() => {
     rememberDiscoveryHistory(discoveryHistoryId, "commons", query.trim());
   });
-  afterNavigate(({ type }) => {
-    const entry = enterDiscoveryHistory(
-      "commons",
-      $page.state.discoveryHistoryId,
-      type,
-    );
+  afterNavigate(({ type, from }) => {
+    const previousId = $page.state.discoveryHistoryId;
+    const entry = enterDiscoveryHistory("commons", previousId, type);
     discoveryHistoryId = entry.id;
-    if ($page.state.discoveryHistoryId !== entry.id) {
+    if (previousId !== entry.id) {
       replaceState("", { ...$page.state, discoveryHistoryId: entry.id });
     }
     query = entry.query ?? "";
-    void load();
+    // Only the original in-memory entry can restore focus after browser Back.
+    const focus =
+      type === "popstate" &&
+      from?.route.id === "/map" &&
+      entry.id === previousId
+        ? parseMapUrlState(from.url.searchParams).focus
+        : null;
+    void load(false, focus?.type === "node" ? focus.id : undefined);
   });
   onMount(() =>
     onDiscoveryAccountChange(() => {
@@ -174,6 +191,7 @@
       {#each nodes as node (node.id)}
         <li>
           <a
+            id={`commons-node-${node.id}`}
             href={`/map?focus=node:${encodeURIComponent(node.id)}`}
             onclick={(event) => stageDiscoverySearch(event, "map", activeQuery)}
             >{node.title}</a
@@ -212,8 +230,23 @@
     flex: 1;
     min-width: 10rem;
   }
+  nav a,
+  li a,
+  input,
+  form button {
+    box-sizing: border-box;
+    min-height: 44px;
+  }
+  nav a,
+  li a {
+    min-width: 44px;
+    display: inline-flex;
+    align-items: center;
+    max-width: 100%;
+    overflow-wrap: anywhere;
+  }
   li {
-    padding: 0.75rem 0;
+    padding: 0.125rem 0;
   }
   li p {
     margin: 0.25rem 0;

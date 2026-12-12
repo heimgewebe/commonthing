@@ -10,6 +10,7 @@
     postProposalMessage,
     requestProposalRepeal,
     proposalStatusLabel,
+    proposalTitle,
     submitVeto,
     submitVote,
     withdrawProposal,
@@ -405,7 +406,7 @@
         <dialog
           bind:this={withdrawalDialog}
           role="alertdialog"
-          aria-labelledby="withdraw-title"
+          aria-labelledby="withdraw-title withdraw-subject"
           aria-describedby="withdraw-consequences"
           onkeydown={(event) => {
             if (event.key === "Escape") event.stopPropagation();
@@ -413,6 +414,9 @@
           onclose={withdrawalClosed}
         >
           <h2 id="withdraw-title">Antrag wirklich zurückziehen?</h2>
+          <p id="withdraw-subject">
+            <strong>{proposalTitle(proposal)}</strong>
+          </p>
           <p id="withdraw-consequences">
             Damit beendest du das Verfahren endgültig. Der Antrag, die Beiträge
             und die bisherigen Verfahrensschritte bleiben sichtbar.
@@ -712,6 +716,7 @@
     width: min(30rem, calc(100vw - 2rem));
     max-height: calc(100dvh - 2rem);
     overflow-y: auto;
+    overflow-wrap: anywhere;
     border: 1px solid var(--panel-border-strong);
     border-radius: 12px;
     padding: 1.25rem;
