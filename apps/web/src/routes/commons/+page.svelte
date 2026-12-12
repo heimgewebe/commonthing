@@ -117,7 +117,7 @@
     rememberDiscoveryHistory(
       discoveryHistoryId,
       "commons",
-      query.trim(),
+      activeQuery,
       focus?.type === "node" ? focus.id : undefined,
     );
   });
