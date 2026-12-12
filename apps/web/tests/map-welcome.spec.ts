@@ -59,7 +59,7 @@ for (const width of [320, 390]) {
           box!.y + box!.height > other!.y;
         expect(overlaps, `introduction overlaps ${selector}`).toBe(false);
       }
-      for (const target of await welcome.locator("button, a").all()) {
+      for (const target of await welcome.locator("button, a, summary").all()) {
         expect((await target.boundingBox())!.height).toBeGreaterThanOrEqual(44);
       }
       await welcome.getByRole("button", { name: /Suchen/ }).click();
@@ -356,7 +356,7 @@ for (const viewport of [
         a.x < b.right && a.right > b.x && a.y < b.bottom && a.bottom > b.y;
       return {
         scroll: element.scrollHeight - element.clientHeight,
-        targetsFit: [...element.querySelectorAll("button,a")].every(
+        targetsFit: [...element.querySelectorAll("button,a,summary")].every(
           (target) => {
             const r = target.getBoundingClientRect();
             return r.width >= 44 && r.height >= 44 && inside(r);
@@ -381,7 +381,9 @@ for (const viewport of [
       welcome.getByRole("heading", { name: "Finden, teilen, mitentscheiden" }),
     ).toBeVisible();
     for (const term of ["Garnrolle", "Knoten", "Faden"]) {
-      await expect(welcome.getByText(term, { exact: true })).toBeVisible();
+      await expect(
+        welcome.locator(".terms").getByText(term, { exact: true }),
+      ).toBeVisible();
     }
     await expect(
       welcome.getByRole("link", { name: /Eintrag erstellen/ }),
@@ -389,5 +391,90 @@ for (const viewport of [
     await expect(
       page.getByRole("button", { name: "Später entdecken" }),
     ).toHaveCount(0);
+  });
+}
+
+for (const viewport of [
+  { width: 320, height: 640 },
+  { width: 390, height: 844 },
+  { width: 568, height: 320 },
+  { width: 820, height: 1180 },
+  { width: 1180, height: 820 },
+]) {
+  test(`Gewebezeichen are optional and readable at ${viewport.width}px`, async ({
+    page,
+  }) => {
+    await page.setViewportSize(viewport);
+    await mockApiResponses(page);
+    await page.goto("/map");
+    const welcome = page.getByTestId("map-welcome");
+    const signs = welcome.locator("details");
+    const toggle = signs.locator("summary");
+    const descriptions = signs.locator("dl");
+    await expect(toggle).toHaveAccessibleName(/Gewebezeichen erklären/);
+    await expect(descriptions).toBeHidden();
+    await expect(signs).not.toHaveAttribute("open", "");
+    await toggle.focus();
+    await toggle.press("Enter");
+    await expect(signs).toHaveAttribute("open", "");
+    await expect(descriptions).toBeVisible();
+    await expect(toggle).toBeFocused();
+    for (const term of [
+      "Garnrolle",
+      "Knüpfkern",
+      "Gesprächsring",
+      "Äußere Antragsbögen",
+      "Stimmstiche",
+      "Fäden",
+      "Farben",
+    ]) {
+      await expect(descriptions.locator("dt", { hasText: term })).toBeVisible();
+    }
+    await expect(descriptions).toContainText("Durchmesser");
+    await expect(descriptions).toContainText("keinen Verfahrensstatus");
+    await expect(descriptions).toContainText("jeweiligen Antragsbogen");
+    await expect(descriptions).toContainText(
+      "nicht jede einzelne vergangene Handlung",
+    );
+    const note = signs.locator(".sign-note");
+    await note.scrollIntoViewIfNeeded();
+    await expect(note).toBeInViewport();
+    const geometry = await welcome.evaluate((element) => {
+      const card = element.getBoundingClientRect();
+      const bounds = element.parentElement!.getBoundingClientRect();
+      const overlaps = (a: DOMRect, b: DOMRect) =>
+        a.x < b.right && a.right > b.x && a.y < b.bottom && a.bottom > b.y;
+      return {
+        withinViewport:
+          card.left >= 0 &&
+          card.right <= innerWidth &&
+          card.top >= 0 &&
+          card.bottom <= innerHeight,
+        noHorizontalOverflow: element.scrollWidth <= element.clientWidth + 1,
+        boundedHeight: card.height <= Math.min(200, innerHeight * 0.32) + 1,
+        obstructedControls: [
+          ".topbar",
+          ".maplibregl-ctrl-bottom-right",
+          '[data-testid="tool-fan-dock"]',
+        ].filter((selector) => {
+          const target = document.querySelector(selector);
+          return target && overlaps(bounds, target.getBoundingClientRect());
+        }),
+      };
+    });
+    expect(geometry.withinViewport).toBe(true);
+    expect(geometry.noHorizontalOverflow).toBe(true);
+    expect(geometry.boundedHeight).toBe(true);
+    expect(geometry.obstructedControls).toEqual([]);
+    await toggle.press("Space");
+    await expect(descriptions).toBeHidden();
+    await toggle.click();
+    await expect(descriptions).toBeVisible();
+    await page.keyboard.press("Escape");
+    const recall = page.getByRole("button", { name: "Karte kennenlernen" });
+    await expect(recall).toBeFocused();
+    await recall.press("Enter");
+    await expect(descriptions).toBeHidden();
+    await expect(welcome.getByRole("button", { name: "Suchen" })).toBeFocused();
   });
 }
