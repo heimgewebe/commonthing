@@ -458,13 +458,15 @@
 
   function focusAndFlyToPoint(
     item: MapEntityViewModel,
-    source: "marker" | "navigation" = "navigation",
+    source: "marker" | "chooser" | "navigation" = "navigation",
   ) {
+    // Choosing an object from an already visible overlap should keep
+    // that group reachable when the detail closes, at any map zoom.
     // A direct tap on an already reachable marker should not move the
     // previous marker behind the mobile sheet. Only keep a settled camera
     // at the existing focus zoom; explicit search/deep-link navigation and
     // initial focus retain their normal fly-to behavior.
-    let keepCamera = false;
+    let keepCamera = source === "chooser";
     if (
       source === "marker" &&
       map &&
@@ -1184,12 +1186,12 @@
         map,
         maplibregl.Marker,
         undefined,
-        (item, focusReturnTarget) => {
+        (item, focusReturnTarget, source = "marker") => {
           if (get(kompositionDraft)?.mode !== "place-garnrolle") {
             // Chooser buttons bypass handleMarkerClick. Preserve the selected
             // marker (or MapLibre canvas for native points) for focus return.
             if (focusReturnTarget) lastFocusedElement = focusReturnTarget;
-            focusAndFlyToPoint(item, "marker");
+            focusAndFlyToPoint(item, source);
           }
         },
       );

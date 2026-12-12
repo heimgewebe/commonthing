@@ -284,6 +284,7 @@ export class NodesOverlay {
     private readonly onEntityActivate?: (
       item: MapEntityViewModel,
       focusReturnTarget?: HTMLElement | null,
+      source?: "marker" | "chooser",
     ) => void,
   ) {
     if (this.map && typeof this.map.getContainer === "function") {
@@ -593,7 +594,7 @@ export class NodesOverlay {
               .find((element) => element !== undefined) ??
             (typeof map.getCanvas === "function" ? map.getCanvas() : null);
           this.closeObjectChooser();
-          this.onEntityActivate?.(candidate, focusReturnTarget);
+          this.onEntityActivate?.(candidate, focusReturnTarget, "chooser");
         });
         list.append(button);
       }
