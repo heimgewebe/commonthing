@@ -10,7 +10,7 @@
   import type { MapFilterOption } from "$lib/map/contentFilters";
   import { createResettableLazyImport } from "$lib/map/lazyImport";
   import type { SearchDirectionIndicator } from "$lib/map/searchNavigation";
-  import type { MapEntityViewModel } from "$lib/map/types";
+  import type { MapEntityViewModel, MapEdge } from "$lib/map/types";
   import { isSearchOpen } from "$lib/stores/searchStore";
   import { contextPanelOpen } from "$lib/stores/uiView";
   import type {
@@ -21,6 +21,8 @@
   interface Props {
     initFailed?: boolean;
     mapEntities?: MapEntityViewModel[];
+    panelMarkers?: MapEntityViewModel[];
+    panelEdges?: MapEdge[];
     selectedEntityId?: string | null;
     filteredResults?: MapEntityViewModel[];
     searchStatus?: NodeSearchStatus;
@@ -37,6 +39,8 @@
   let {
     initFailed = false,
     mapEntities = [],
+    panelEdges = [],
+    panelMarkers = [],
     selectedEntityId = null,
     filteredResults = [],
     searchStatus = "idle",
@@ -150,6 +154,8 @@
     <p role="status" class="sr-only">Lade Details…</p>
   {:then contextPanelModule}
     <contextPanelModule.default
+      {panelEdges}
+      {panelMarkers}
       on:selectRelated={handleRelatedSelect}
       on:domainChanged={handleDomainChanged}
     />

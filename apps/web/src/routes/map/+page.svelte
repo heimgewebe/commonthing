@@ -119,6 +119,7 @@
   } from "$lib/map/overlay/edgeMotion";
   import {
     FADEN_PROJECTION_REFRESH_MS,
+    edgeOpacityAt,
     nextEdgeExpiryAt,
   } from "$lib/map/edgeLifecycle";
   import {
@@ -1496,6 +1497,34 @@
       ? deriveLineEdges(weaveEdges, projectedMarkersData)
       : [],
   );
+  // Only expose the active, drawable Fäden of the current selection.
+  let panelEdges = $derived.by(() => {
+    const item = $selection;
+    if (!item || !edgesVisuallyEnabled || !showNodes || !projectedMarkersData)
+      return [];
+    if (item.type === "edge")
+      return lineEdges.filter(
+        (e) => e.id === item.id && edgeOpacityAt(e, edgeProjectionNow) > 0,
+      );
+    const kind = item.type === "garnrolle" ? "account" : item.type;
+    const marker = projectedMarkersData.find(
+      (m) =>
+        m.id === item.id &&
+        (m.type === item.type ||
+          (item.type === "account" && m.type === "garnrolle")),
+    );
+    if (!marker) return [];
+    const key =
+      marker.type === "webgemeindezentrum"
+        ? marker.faden_endpoint_id
+        : marker.id;
+    return lineEdges.filter(
+      (e) =>
+        ((e.source_type === kind && e.source_id === key) ||
+          (e.target_type === kind && e.target_id === key)) &&
+        edgeOpacityAt(e, edgeProjectionNow) > 0,
+    );
+  });
   // Existing map entities remain visible but passive while choosing a point.
   $effect.pre(() => {
     mapContainer?.classList.toggle("map-garnrolle-picking", pickingGarnrolle);
@@ -1667,6 +1696,8 @@
   <MapRouteOverlays
     initFailed={mapInitFailed}
     mapEntities={visibleMapEntities}
+    {panelEdges}
+    panelMarkers={projectedMarkersData ?? []}
     selectedEntityId={$selection?.id ?? null}
     {filteredResults}
     searchStatus={nodeSearchStatus}

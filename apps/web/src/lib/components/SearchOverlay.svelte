@@ -205,12 +205,12 @@
     <a
       href="/commons"
       onclick={(event) => stageDiscoverySearch(event, "commons", $searchQuery)}
-      >Alle Einträge – auch ohne Kartenort</a
+      >Knotenliste · auch ohne Kartenort</a
     >
     {#if hasQuery}
       <p class="search-note">
-        Hier siehst du Treffer mit Kartenort. In der Liste bleibt dein
-        Suchbegriff erhalten, auch für Einträge ohne Kartenort.
+        Die Karte zeigt auch Garnrollen und Zentren. Die Liste sucht nur nach
+        Knoten und übernimmt deinen Suchbegriff.
       </p>
     {/if}
     <div class="search-box">
