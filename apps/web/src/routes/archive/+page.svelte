@@ -16,13 +16,6 @@
     | "malformed"
     | "error";
 
-  const archiveMonths: { label: string; path: string }[] = [];
-  // Beispiel-Daten (auskommentiert, da Routen noch nicht existieren)
-  // [
-  //   { label: "Mai 2024", path: "/archive/2024/05" },
-  //   { label: "April 2024", path: "/archive/2024/04" },
-  //   { label: "März 2024", path: "/archive/2024/03" }
-  // ];
   let archiveState: ArchiveState = $state("overview");
   let archive: ArchivedConversationView | null = $state(null);
   let controller: AbortController | null = null;
@@ -80,32 +73,16 @@
   >
   <meta
     name="description"
-    content="Übersichten und schreibgeschützte öffentliche Gesprächsarchive in commonThing."
+    content="Schreibgeschützte öffentliche Gesprächsarchive in commonThing."
   />
 </svelte:head>
 
 <main class="archive" aria-busy={archiveState === "loading"}>
+  <a class="back-link" href="/map">Zur Karte</a>
   {#if archiveState === "overview"}
-    <header>
-      <h1>Archiv</h1>
-      <p>
-        Im Archiv findest du vergangene Monatsübersichten. Wähle einen Monat
-        aus, um alle Einträge aus dieser Zeitspanne zu entdecken.
-      </p>
-    </header>
-
-    <section aria-labelledby="archive-months">
-      <h2 id="archive-months">Monate</h2>
-      {#if archiveMonths.length > 0}
-        <ul class="months">
-          {#each archiveMonths as month}
-            <li><a href={month.path}>{month.label}</a></li>
-          {/each}
-        </ul>
-      {:else}
-        <p class="state">Das Archiv ist derzeit noch leer oder im Aufbau.</p>
-      {/if}
-    </section>
+    <h1>Archiv</h1>
+    <p class="state">Hier sind noch keine Monatsübersichten verfügbar.</p>
+    <p>Ein archiviertes Gespräch kannst du über seinen direkten Link öffnen.</p>
   {:else if archiveState === "loading"}
     <h1>Gesprächsarchiv</h1>
     <p class="state" role="status">Lade archiviertes Gespräch…</p>
@@ -254,7 +231,6 @@
     overflow-wrap: anywhere;
   }
 
-  .months,
   .messages {
     display: grid;
     gap: 0.85rem;
@@ -263,7 +239,6 @@
     list-style: none;
   }
 
-  .months li,
   .messages li {
     padding: 1rem;
     border: 1px solid var(--panel-border);
@@ -271,26 +246,12 @@
     background: var(--panel-solid);
   }
 
-  .months li {
-    padding: 0.85rem 1rem;
-    border-color: var(--panel-border, rgba(255, 255, 255, 0.06));
-    border-radius: 0.5rem;
-    background: var(--panel, #141a21);
-    transition:
-      background 0.2s ease-in-out,
-      transform 0.2s ease-in-out;
-  }
-
-  .months li:hover,
-  .months li:focus-within {
-    background: var(--accent-soft, #ececec);
-    transform: translateY(-1px);
-  }
-
-  .months a {
-    color: inherit;
-    font-weight: 600;
-    text-decoration: none;
+  .back-link {
+    display: inline-flex;
+    align-items: center;
+    min-height: 44px;
+    margin-bottom: 1rem;
+    color: var(--accent);
   }
 
   .messages li.deleted {

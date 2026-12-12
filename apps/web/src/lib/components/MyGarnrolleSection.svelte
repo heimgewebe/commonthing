@@ -637,7 +637,7 @@
   {#if !$authStore.authenticated}
     <div class="empty-card" data-testid="my-garnrolle-anonymous">
       <p>Nach der Registrierung richtest du hier deine Garnrolle ein.</p>
-      <a class="btn btn-primary" href="/login">Login starten</a>
+      <a class="btn btn-primary" href="/login">Anmelden</a>
     </div>
   {:else}
     <div class="status-card" data-testid="my-garnrolle-status">

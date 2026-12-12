@@ -26,7 +26,18 @@ test("login uses the shared page, form and state contracts without changing the 
     await page.evaluate(() => window.innerHeight),
   );
 
-  const emailInput = page.getByLabel("E-Mail");
+  await expect(loginPage.getByText(/Du brauchst kein Passwort/)).toBeVisible();
+  for (const [label, href] of [
+    ["Zur Karte", "/map"],
+    ["Datenschutz", "/datenschutz"],
+    ["Impressum", "/impressum"],
+  ] as const) {
+    await expect(loginPage.getByRole("link", { name: label })).toHaveAttribute(
+      "href",
+      href,
+    );
+  }
+  const emailInput = page.getByRole("textbox", { name: "E-Mail", exact: true });
   await page.keyboard.press("Tab");
   await expect(emailInput).toBeFocused();
   await expect
@@ -36,7 +47,7 @@ test("login uses the shared page, form and state contracts without changing the 
     .toBe("3px");
 
   await emailInput.fill("person@example.org");
-  await page.getByRole("button", { name: "Login-Link senden" }).click();
+  await page.getByRole("button", { name: "Link zum Anmelden senden" }).click();
 
   // The action module loads lazily, so observe the dispatched request rather than a synchronous implementation detail.
   await expect.poll(() => requestBody).toEqual({ email: "person@example.org" });

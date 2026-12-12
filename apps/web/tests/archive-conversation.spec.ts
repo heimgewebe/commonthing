@@ -1,5 +1,19 @@
 import { expect, test, type Page, type Route } from "@playwright/test";
 
+test("archive overview offers a way back without asking for an unavailable month", async ({
+  page,
+}) => {
+  await page.goto("/archive");
+  await expect(
+    page.getByText("Hier sind noch keine Monatsübersichten verfügbar."),
+  ).toBeVisible();
+  await expect(page.getByText(/Wähle einen Monat/)).toHaveCount(0);
+  await expect(page.getByRole("link", { name: "Zur Karte" })).toHaveAttribute(
+    "href",
+    "/map",
+  );
+});
+
 const CONVERSATION_ID = "70000000-0000-4000-8000-000000000001";
 
 function metadata() {
