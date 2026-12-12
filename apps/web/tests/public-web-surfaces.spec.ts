@@ -9,7 +9,66 @@ function pngDimensions(bytes: Buffer): { width: number; height: number } {
   };
 }
 
+test.describe("static information", () => {
+  test.use({ javaScriptEnabled: false });
+  test("legal content remains readable from the start page without scripts", async ({
+    page,
+  }) => {
+    await page.goto("/");
+    await expect(page.locator("head title")).toHaveCount(1);
+    await expect(page).toHaveTitle(/commonThing/);
+    await expect(page.getByText(/Für die interaktive Karte/)).toBeVisible();
+    for (const [path, title] of [
+      ["/datenschutz", "Datenschutzerklärung"],
+      ["/impressum", "Impressum"],
+    ] as const) {
+      await page.goto(path);
+      await expect(page.locator("head title")).toHaveCount(1);
+      const content = page.locator("main");
+      await expect(
+        content.getByRole("heading", { level: 1, name: title }),
+      ).toBeVisible();
+      await expect(
+        content.getByRole("link", { name: "Zur Karte" }),
+      ).toHaveAttribute("href", "/map");
+    }
+  });
+});
+
 test.describe("public web truth", () => {
+  test("public menu exposes both information pages", async ({ page }) => {
+    await page.goto("/map");
+    await page.getByTestId("site-menu-trigger").click();
+    const menu = page.getByRole("navigation", { name: "Hauptmenü" });
+    await expect(
+      menu.getByRole("link", { name: "Datenschutz" }),
+    ).toHaveAttribute("href", "/datenschutz");
+    await expect(menu.getByRole("link", { name: "Impressum" })).toHaveAttribute(
+      "href",
+      "/impressum",
+    );
+  });
+
+  test("German headings fit narrow displays", async ({ page }) => {
+    for (const path of [
+      "/datenschutz",
+      "/impressum",
+      "/federation",
+      "/login",
+    ]) {
+      await page.goto(path);
+      await expect(
+        page.getByRole("heading", { level: 1 }).first(),
+      ).toBeVisible();
+      for (const width of [320, 360, 375, 390]) {
+        await page.setViewportSize({ width, height: 640 });
+        expect(
+          await page.evaluate(() => document.documentElement.scrollWidth),
+          path,
+        ).toBeLessThanOrEqual(width);
+      }
+    }
+  });
   test("declares German language and global metadata", async ({ page }) => {
     await page.goto("/map");
     await expect(page.locator("html")).toHaveAttribute("lang", "de");

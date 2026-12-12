@@ -185,7 +185,7 @@
   {#if !$authStore.authenticated}
     <div class="row" data-testid="account-section-anonymous">
       <p class="muted">Du bist derzeit nicht angemeldet.</p>
-      <a class="btn btn-primary" href="/login">Login</a>
+      <a class="btn btn-primary" href="/login">Anmelden</a>
     </div>
   {:else}
     <dl class="status" data-testid="account-section-status">

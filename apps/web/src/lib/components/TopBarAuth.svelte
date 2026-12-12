@@ -93,6 +93,8 @@
         >Anträge und Entscheidungen</a
       >
       <a href="/settings" onclick={closeMenuOnNavigation}>Einstellungen</a>
+      <a href="/impressum" onclick={closeMenuOnNavigation}>Impressum</a>
+      <a href="/datenschutz" onclick={closeMenuOnNavigation}>Datenschutz</a>
     </nav>
   </details>
 

@@ -252,6 +252,8 @@
 <style>
   .container {
     width: min(780px, calc(100% - 32px));
+    overflow-wrap: anywhere;
+    grid-template-columns: minmax(0, 1fr);
     margin: 40px auto 72px;
     display: grid;
     gap: 18px;
@@ -272,7 +274,8 @@
 
   h1 {
     margin-bottom: 8px;
-    font-size: clamp(1.9rem, 5vw, 2.6rem);
+    hyphens: auto;
+    font-size: clamp(1.6rem, 5vw, 2.6rem);
   }
 
   h2 {

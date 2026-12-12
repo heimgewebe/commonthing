@@ -32,6 +32,7 @@
 <style>
   .legal-page {
     max-width: 48rem;
+    overflow-wrap: anywhere;
     margin: 0 auto;
     padding: 2rem 1.25rem 4rem;
     font:
@@ -41,6 +42,7 @@
   h1,
   h2 {
     line-height: 1.2;
+    hyphens: auto;
   }
   address {
     font-style: normal;
