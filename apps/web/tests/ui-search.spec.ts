@@ -237,7 +237,23 @@ test.describe("Search mode", () => {
     await input.fill("Strick");
     const result = page.getByRole("option").first();
     await expect(result).toBeVisible();
-    await result.scrollIntoViewIfNeeded();
+    await expect(result).toBeInViewport({ ratio: 1 });
+    expect(
+      await result.evaluate((el) => {
+        const row = el.getBoundingClientRect();
+        return (
+          row.height >= 44 &&
+          [0.1, 0.5, 0.9].every((part) =>
+            el.contains(
+              document.elementFromPoint(
+                row.left + row.width * part,
+                row.bottom - 5,
+              ),
+            ),
+          )
+        );
+      }),
+    ).toBe(true);
     const box = await page.getByTestId("search-overlay").boundingBox();
     const dock = await page.getByTestId("tool-fan-dock").boundingBox();
     expect(box!.y + box!.height).toBeLessThanOrEqual(dock!.y);

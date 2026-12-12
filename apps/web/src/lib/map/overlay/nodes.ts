@@ -527,10 +527,25 @@ export class NodesOverlay {
     const heading = document.createElement("span");
     const spools = overlapping.filter(
       (candidate) => candidate.type === "garnrolle",
-    ).length;
-    heading.textContent = spools
-      ? `${overlapping.length} Objekte zur Auswahl, davon ${spools} ${spools === 1 ? "Garnrolle" : "Garnrollen"}`
-      : `${overlapping.length} Objekte zur Auswahl`;
+    );
+    const stack =
+      item.type === "garnrolle"
+        ? this.households.byAccountId.get(item.id)
+        : undefined;
+    // A neighbouring marker may overlap the stack on screen. Count only
+    // the displayed choices, using the same membership as the tapped badge.
+    const inStack =
+      stack && stack.key !== this.expandedHouseholdKey
+        ? spools.filter(
+            (spool) => this.households.byAccountId.get(spool.id) === stack,
+          ).length
+        : 0;
+    heading.textContent = `${overlapping.length} Objekte zur Auswahl`;
+    if (inStack > 1 && inStack < spools.length) {
+      heading.textContent += ` · ${inStack} Garnrollen im Stapel, ${spools.length - inStack} daneben`;
+    } else if (spools.length) {
+      heading.textContent += `, davon ${spools.length} ${spools.length === 1 ? "Garnrolle" : "Garnrollen"}`;
+    }
     const dismiss = document.createElement("button");
     dismiss.type = "button";
     dismiss.textContent = "Schließen ×";

@@ -521,6 +521,12 @@
     color: var(--text);
     border-bottom: 1px solid var(--panel-border);
   }
+  @media (max-height: 450px) {
+    .result-item {
+      min-height: 44px;
+      padding-block: 0.35rem;
+    }
+  }
   .browse-section {
     display: flex;
     flex: 1 1 auto;
