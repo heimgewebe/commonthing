@@ -847,8 +847,8 @@
     max-width: 100%;
     padding-inline: 0.25rem;
     line-height: 1.15;
-    overflow-wrap: anywhere;
-    white-space: normal;
+    overflow-wrap: normal;
+    white-space: nowrap;
   }
   .tab-content > [hidden] {
     display: none;
