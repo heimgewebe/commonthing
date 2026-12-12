@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { createEventDispatcher, onMount } from "svelte";
+  import { createEventDispatcher, onMount, tick } from "svelte";
   import { authStore } from "$lib/auth/store";
   import ProposalProcess from "./ProposalProcess.svelte";
   import {
@@ -37,6 +37,10 @@
   let messageBody = $state("");
   let repealSummary = $state("");
   let submitting = $state(false);
+  let withdrawalDialog = $state<HTMLDialogElement>();
+  let withdrawalTrigger = $state<HTMLButtonElement>();
+  let statusLabel = $state<HTMLSpanElement>();
+  let withdrawalId: string | null = null;
 
   let canDiscuss = $derived.by(() => $authStore.authenticated);
   let canDecide = $derived.by(
@@ -119,18 +123,38 @@
     }
   }
 
+  function requestWithdrawal() {
+    if (!proposal || proposal.id !== proposalId || !canWithdraw || submitting)
+      return;
+    withdrawalId = proposal.id;
+    withdrawalDialog?.showModal();
+  }
+
+  function withdrawalClosed() {
+    if (withdrawalDialog?.open) return;
+    withdrawalId = null;
+    if (!submitting && withdrawalTrigger?.isConnected)
+      withdrawalTrigger.focus();
+  }
+
   async function withdraw() {
-    if (!proposal || !canWithdraw || submitting) return;
+    if (!withdrawalDialog?.open) return;
+    const id = withdrawalId;
+    withdrawalDialog.close();
     if (
-      !window.confirm(
-        "Diesen Antrag zurückziehen? Die bisherige Verfahrensspur bleibt sichtbar, das Verfahren wird aber endgültig beendet.",
-      )
+      !id ||
+      id !== proposalId ||
+      !proposal ||
+      id !== proposal.id ||
+      !canWithdraw ||
+      submitting
     )
       return;
+
     submitting = true;
     error = "";
     try {
-      const updated = await withdrawProposal(proposal.id);
+      const updated = await withdrawProposal(id);
       proposal = {
         ...proposal,
         ...updated,
@@ -140,6 +164,9 @@
       error = describeError(cause);
     } finally {
       submitting = false;
+      await tick();
+      if (withdrawalTrigger?.isConnected) withdrawalTrigger.focus();
+      else statusLabel?.focus();
     }
   }
 
@@ -227,7 +254,9 @@
   {:else if proposal}
     <header class="proposal-header">
       <div class="topline">
-        <span class:open={isOpen}>{proposalStatusLabel(proposal)}</span>
+        <span bind:this={statusLabel} tabindex="-1" class:open={isOpen}
+          >{proposalStatusLabel(proposal)}</span
+        >
         {#if proposal.remaining_seconds !== undefined}<strong
             >Noch {formatRemaining(proposal.remaining_seconds)}</strong
           >{/if}
@@ -365,9 +394,44 @@
           bisherigen Beiträge und Verfahrensschritte bleiben als
           nachvollziehbare Geschichte sichtbar.
         </p>
-        <button class="primary" onclick={withdraw} disabled={submitting}
-          >Antrag zurückziehen</button
+        <button
+          bind:this={withdrawalTrigger}
+          type="button"
+          class="primary"
+          aria-haspopup="dialog"
+          onclick={requestWithdrawal}
+          disabled={submitting}>Antrag zurückziehen</button
         >
+        <dialog
+          bind:this={withdrawalDialog}
+          role="alertdialog"
+          aria-labelledby="withdraw-title"
+          aria-describedby="withdraw-consequences"
+          onkeydown={(event) => {
+            if (event.key === "Escape") event.stopPropagation();
+          }}
+          onclose={withdrawalClosed}
+        >
+          <h2 id="withdraw-title">Antrag wirklich zurückziehen?</h2>
+          <p id="withdraw-consequences">
+            Damit beendest du das Verfahren endgültig. Der Antrag, die Beiträge
+            und die bisherigen Verfahrensschritte bleiben sichtbar.
+            {#if messageBody.trim()}
+              Dein Entwurf wird nicht gesendet.
+            {/if}
+          </p>
+          <div class="withdraw-actions">
+            <button type="button" onclick={() => withdrawalDialog?.close()}
+              >Abbrechen</button
+            >
+            <button
+              type="button"
+              class="withdraw-confirm"
+              onclick={withdraw}
+              disabled={submitting}>Endgültig zurückziehen</button
+            >
+          </div>
+        </dialog>
       </section>
     {/if}
 
@@ -474,6 +538,12 @@
             onclick={postMessage}
             disabled={!messageBody.trim() || submitting}>Beitrag senden</button
           >
+        </div>
+      {:else if canDiscuss && proposal.status === "withdrawn" && proposal.applicant_account_id === $authStore.account_id && messageBody.trim()}
+        <div class="message-form">
+          <label for="unsent-message">Ungesendeter Entwurf zum Kopieren</label>
+          <textarea id="unsent-message" readonly value={messageBody} rows="4"
+          ></textarea>
         </div>
       {:else if !$authStore.authenticated}
         <p class="guest-note">
@@ -636,6 +706,40 @@
   .message-form {
     display: grid;
     gap: 12px;
+  }
+  dialog {
+    box-sizing: border-box;
+    width: min(30rem, calc(100vw - 2rem));
+    max-height: calc(100dvh - 2rem);
+    overflow-y: auto;
+    border: 1px solid var(--panel-border-strong);
+    border-radius: 12px;
+    padding: 1.25rem;
+    background: var(--panel-solid);
+    color: var(--text);
+  }
+  dialog::backdrop {
+    background: rgb(0 0 0 / 60%);
+  }
+  .withdraw-actions {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    gap: 12px;
+  }
+  .withdraw-actions button {
+    min-height: 44px;
+    color: inherit;
+    overflow-wrap: anywhere;
+  }
+  .withdraw-actions .withdraw-confirm {
+    border-color: var(--danger);
+    color: var(--danger);
+  }
+  .action-card button:focus-visible,
+  .topline span:focus-visible {
+    outline: 3px solid var(--accent);
+    outline-offset: 2px;
   }
   .message-form {
     margin-top: 20px;

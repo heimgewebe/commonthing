@@ -823,6 +823,127 @@ test("guest can read, discuss, and submit the own Weber application", async ({
   ).toBeVisible();
 });
 
+test("withdrawal preserves the draft on cancel and Escape and submits once on confirmation", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 320, height: 640 });
+  await mockApiResponses(page, {
+    auth: { authenticated: true, account_id: GUEST_ID, role: "gast" },
+  });
+  const governance = await installGovernanceRoutes(page);
+  const withdrawals: string[] = [];
+  await page.route("**/api/proposals/*/withdraw", async (route) => {
+    const request = route.request();
+    withdrawals.push(request.method() + " " + new URL(request.url()).pathname);
+    await route.fulfill({
+      json: {
+        ...proposal(),
+        status: "withdrawn",
+        remaining_seconds: undefined,
+      },
+    });
+  });
+  await page.goto(`/antraege?id=${PROPOSAL_ID}`);
+  const draft = page.getByLabel("Beitrag verfassen");
+  const text = "Mein noch nicht gesendeter Beitrag";
+  await draft.fill(text);
+  const trigger = page.getByRole("button", {
+    name: "Antrag zurückziehen",
+    exact: true,
+  });
+  const dialog = page.getByRole("alertdialog", {
+    name: "Antrag wirklich zurückziehen?",
+  });
+  const cancel = dialog.getByRole("button", { name: "Abbrechen" });
+  const confirm = dialog.getByRole("button", {
+    name: "Endgültig zurückziehen",
+  });
+
+  await trigger.press("Enter");
+  await expect(cancel).toBeFocused();
+  await expect(dialog).toHaveAccessibleDescription(
+    /endgültig.*bleiben sichtbar.*nicht gesendet/,
+  );
+  await expect(confirm).toBeInViewport();
+  expect(await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(
+    true,
+  );
+  await page.keyboard.press("Enter");
+  await expect(dialog).toBeHidden();
+  await expect(trigger).toBeFocused();
+  await expect(draft).toHaveValue(text);
+
+  await trigger.click();
+  await expect(cancel).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(dialog).toBeHidden();
+  await expect(trigger).toBeFocused();
+  await expect(draft).toHaveValue(text);
+  expect(withdrawals).toEqual([]);
+
+  await trigger.click();
+  await page.keyboard.press("Tab");
+  await expect(confirm).toBeFocused();
+  await page.keyboard.press("Enter");
+  const status = page
+    .locator("header")
+    .getByText("Zurückgezogen", { exact: true });
+  await expect(status).toBeFocused();
+  await expect(trigger).toHaveCount(0);
+  await expect(
+    page.getByLabel("Ungesendeter Entwurf zum Kopieren"),
+  ).toHaveValue(text);
+  expect(withdrawals).toEqual([`POST /api/proposals/${PROPOSAL_ID}/withdraw`]);
+  expect(
+    governance.requests.filter((entry) => entry.method === "POST"),
+  ).toEqual([]);
+});
+
+test("withdrawal keeps the draft and returns focus when the server rejects a stale phase", async ({
+  page,
+}) => {
+  await mockApiResponses(page, {
+    auth: { authenticated: true, account_id: GUEST_ID, role: "gast" },
+  });
+  await installGovernanceRoutes(page, { initialStatus: "voting" });
+  let postCount = 0;
+  let release!: () => void;
+  const pending = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await page.route(
+    `**/api/proposals/${PROPOSAL_ID}/withdraw`,
+    async (route) => {
+      postCount += 1;
+      await pending;
+      await route.fulfill({ status: 409, json: { error: "conflict" } });
+    },
+  );
+  await page.goto(`/antraege?id=${PROPOSAL_ID}`);
+  const draft = page.getByLabel("Beitrag verfassen");
+  await draft.fill("Unveränderter Entwurf");
+  const trigger = page.getByRole("button", {
+    name: "Antrag zurückziehen",
+    exact: true,
+  });
+  await trigger.click();
+  try {
+    await page
+      .getByRole("alertdialog")
+      .getByRole("button", { name: "Endgültig zurückziehen" })
+      .dblclick();
+    await expect(trigger).toBeDisabled();
+    await expect.poll(() => postCount).toBe(1);
+  } finally {
+    release();
+  }
+  await expect(page.getByRole("alert")).toContainText("aktuellen Antragsphase");
+  await expect(trigger).toBeFocused();
+  await expect(draft).toHaveValue("Unveränderter Entwurf");
+  expect(postCount).toBe(1);
+  await expect(page.getByRole("alertdialog")).toHaveCount(0);
+});
+
 test("applicant cannot veto or vote on the own Weber application", async ({
   page,
 }) => {
@@ -848,6 +969,8 @@ test("guest can discuss but cannot veto or vote on another account's Weber appli
     existingApplicantId: "another-guest",
   });
   await page.goto(`/antraege?id=${PROPOSAL_ID}`);
+  await expect(page.getByLabel("Beitrag verfassen")).toBeVisible();
+  await expect(page.getByTestId("proposal-withdraw-action")).toHaveCount(0);
 
   await expect(page.getByRole("button", { name: "Veto einlegen" })).toHaveCount(
     0,
