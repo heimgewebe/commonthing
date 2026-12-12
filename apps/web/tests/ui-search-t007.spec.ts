@@ -165,12 +165,15 @@ test.describe("T007 authorized server search contract", () => {
         });
       }
       await page.goto("/map");
-      await page.waitForSelector(".map-marker");
+      // Wait for the node layer too. The first marker can be a center
+      // while the list of available type filters is still changing.
+      await expect(page.getByTestId("marker-node-source-node")).toBeAttached();
       await activateToolFanAction(page, "sight");
-      await page
+      const choice = page
         .getByTestId("filter-overlay")
-        .locator("label.filter-item", { hasText: localKind })
-        .click();
+        .locator("label.filter-item", { hasText: localKind });
+      await choice.click();
+      await expect(choice.locator("input")).toBeChecked();
       await activateToolFanAction(page, "find");
 
       const input = page.getByRole("combobox", { name: "Suchbegriff" });
@@ -321,6 +324,9 @@ test.describe("T007 authorized server search contract", () => {
     await expect(explanation).not.toBeVisible();
     await expect(section.locator(":scope > p.similar-note")).toHaveCount(0);
 
+    await expect(
+      section.getByText("Keine ähnlichen Knoten gefunden."),
+    ).toHaveCount(0);
     const trigger = section.getByRole("button", {
       name: "Ähnliche Knoten suchen",
     });

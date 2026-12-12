@@ -7,7 +7,12 @@
     stageDiscoverySearch,
   } from "$lib/stores/searchStore";
   import { contextPanelOpen } from "$lib/stores/uiView";
-  import { activeFilterCount } from "$lib/stores/filterStore";
+  import {
+    activeFilterCount,
+    mapContentFilters,
+    clearFilters,
+  } from "$lib/stores/filterStore";
+  import { nodeKindLabel } from "$lib/ui/productLanguage";
   import type { MapEntityViewModel } from "$lib/map/types";
   import {
     MAX_SEARCH_QUERY_CHARS,
@@ -19,6 +24,7 @@
   const MAP_ENTITY_BROWSE_PAGE_SIZE = 50;
 
   interface Props {
+    dock?: HTMLElement | undefined;
     mapEntities?: MapEntityViewModel[];
     selectedEntityId?: string | null;
     filteredResults?: MapEntityViewModel[];
@@ -28,6 +34,7 @@
   }
 
   let {
+    dock,
     mapEntities = [],
     selectedEntityId = null,
     filteredResults = [],
@@ -97,6 +104,38 @@
     }
   });
 
+  // The keyboard may shrink the visual viewport without changing 100dvh.
+  function fitAboveDock(overlay: HTMLElement) {
+    const viewport = window.visualViewport;
+    function fit() {
+      const bottom = viewport
+        ? viewport.offsetTop + viewport.height
+        : window.innerHeight;
+      const rect = dock?.getBoundingClientRect();
+      const limit = rect?.height ? Math.min(rect.top, bottom) : bottom;
+      const room = Math.max(
+        0,
+        Math.floor(limit - overlay.getBoundingClientRect().top - 8),
+      );
+      overlay.style.setProperty("--search-room", room + "px");
+    }
+    const observer = new ResizeObserver(fit);
+    if (dock) observer.observe(dock);
+    observer.observe(overlay);
+    window.addEventListener("resize", fit);
+    viewport?.addEventListener("resize", fit);
+    viewport?.addEventListener("scroll", fit);
+    fit();
+    return {
+      destroy() {
+        observer.disconnect();
+        window.removeEventListener("resize", fit);
+        viewport?.removeEventListener("resize", fit);
+        viewport?.removeEventListener("scroll", fit);
+      },
+    };
+  }
+
   function resultOptionId(item: MapEntityViewModel): string {
     return `search-option-${item.type}-${item.id}`;
   }
@@ -155,6 +194,7 @@
 {#if $isSearchOpen}
   <div
     class="search-overlay"
+    use:fitAboveDock
     class:panel-open={$contextPanelOpen}
     data-testid="search-overlay"
     role="dialog"
@@ -285,8 +325,27 @@
       {/if}
     {:else if hasQuery && (searchStatus === "ready" || searchStatus === "idle")}
       <div class="no-results" role="status">
-        Keine Treffer für „{$searchQuery}“
+        Keine Treffer für „{$searchQuery}“{$activeFilterCount
+          ? ` mit Filter: ${[
+              ...Array.from($mapContentFilters.contentTypes, (kind) =>
+                kind === "Garnrolle" || kind === "Webgemeindezentrum"
+                  ? kind
+                  : nodeKindLabel(kind),
+              ),
+              ...$mapContentFilters.topics,
+            ].join(", ")}`
+          : ""}
       </div>
+      {#if $activeFilterCount > 0}
+        <button
+          class="show-more"
+          type="button"
+          onclick={() => {
+            clearFilters();
+            inputEl?.focus();
+          }}>Ohne Filter suchen</button
+        >
+      {/if}
     {:else if !hasQuery && browseResults.length > 0}
       <div
         class="browse-section"
@@ -365,7 +424,9 @@
     top: calc(env(safe-area-inset-top) + var(--toolbar-offset) + 10px);
     left: 50%;
     width: min(520px, calc(100vw - 32px));
-    max-height: min(360px, calc(100dvh - 110px));
+    max-height: min(360px, var(--search-room, calc(100dvh - 110px)));
+    overflow-y: auto;
+    overscroll-behavior: contain;
     transform: translateX(-50%);
     z-index: var(--z-map-lens);
     padding: 0.65rem;
@@ -440,6 +501,7 @@
     color: var(--text);
   }
   .results {
+    min-height: 44px;
     list-style: none;
     padding: 0;
     margin: 0.35rem 0 0;
@@ -467,7 +529,7 @@
   }
   .browse-section .results {
     flex: 1 1 auto;
-    min-height: 0;
+    min-height: 44px;
   }
   .browse-item {
     margin: 0;
@@ -556,6 +618,7 @@
     opacity: 0.4;
   }
   .no-results {
+    overflow-wrap: anywhere;
     padding: 0.8rem 0.5rem 0.35rem;
     color: var(--muted);
   }
@@ -578,7 +641,7 @@
     .search-overlay {
       top: calc(env(safe-area-inset-top) + var(--toolbar-offset) + 4px);
       width: calc(100vw - 20px);
-      max-height: min(42dvh, 340px);
+      max-height: min(42dvh, 340px, var(--search-room, 100dvh));
       padding: 0.5rem;
       border-radius: 14px;
     }

@@ -137,6 +137,12 @@ test.describe("Direct map action dock", () => {
       expect(box!.y + box!.height).toBeLessThanOrEqual(568);
       expect(box!.height).toBeGreaterThanOrEqual(44);
       expect(box!.width).toBeGreaterThanOrEqual(44);
+      expect(
+        await page
+          .getByTestId(id)
+          .locator(".fan-label")
+          .evaluate((el) => el.scrollWidth <= el.clientWidth),
+      ).toBe(true);
     }
     const duration = await page
       .getByTestId("tool-fan")

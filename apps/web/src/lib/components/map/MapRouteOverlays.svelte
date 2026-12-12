@@ -1,5 +1,6 @@
 <script lang="ts">
-  import { createEventDispatcher } from "svelte";
+  import { createEventDispatcher, tick } from "svelte";
+  import { suppressNextRestore } from "$lib/utils/focusManager";
   import FilterOverlay from "$lib/components/FilterOverlay.svelte";
   import SearchDirectionIndicators from "$lib/components/SearchDirectionIndicators.svelte";
   import MapWelcome from "./MapWelcome.svelte";
@@ -49,9 +50,14 @@
     allTopicsCount = 0,
   }: Props = $props();
 
+  let dock: HTMLDivElement | undefined = $state();
+  type SearchSelection = {
+    item: MapEntityViewModel;
+    trigger: HTMLElement | null;
+  };
   const dispatch = createEventDispatcher<{
-    searchSelect: MapEntityViewModel;
-    searchDirectionSelect: MapEntityViewModel;
+    searchSelect: SearchSelection;
+    searchDirectionSelect: SearchSelection;
     relatedSelect: RelatedMapSelection;
     domainChanged: MapDomainChanged;
   }>();
@@ -91,12 +97,43 @@
     return promise;
   }
 
+  async function selectSearchResult(
+    action: "searchSelect" | "searchDirectionSelect",
+    item: MapEntityViewModel,
+  ) {
+    if ($isSearchOpen) suppressNextRestore("search");
+    dispatch(action, {
+      item,
+      trigger: dock?.querySelector<HTMLElement>(".action-dock button") ?? null,
+    });
+    // Wait for the lazy panel as well as the render. Do not steal focus
+    // after a second selection, an Escape, or another user action.
+    await tick();
+    if (contextPanelPromise) await contextPanelPromise.catch(() => null);
+    await tick();
+    if (
+      !$contextPanelOpen ||
+      $isSearchOpen ||
+      selectedEntityId !== item.id ||
+      document.activeElement !== document.body
+    )
+      return;
+    const panel = dock?.parentElement?.querySelector<HTMLElement>(
+      "aside.context-panel",
+    );
+    const handle = panel?.querySelector<HTMLButtonElement>(".sheet-handle");
+    const target = handle?.getClientRects().length
+      ? handle
+      : panel?.querySelector<HTMLButtonElement>(".close-btn");
+    target?.focus({ preventScroll: true });
+  }
+
   function handleSearchSelect(event: CustomEvent<MapEntityViewModel>) {
-    dispatch("searchSelect", event.detail);
+    void selectSearchResult("searchSelect", event.detail);
   }
 
   function handleSearchDirectionSelect(event: CustomEvent<MapEntityViewModel>) {
-    dispatch("searchDirectionSelect", event.detail);
+    void selectSearchResult("searchDirectionSelect", event.detail);
   }
 
   function handleRelatedSelect(event: CustomEvent<RelatedMapSelection>) {
@@ -127,6 +164,7 @@
     {/if}
   {:then searchOverlayModule}
     <searchOverlayModule.default
+      {dock}
       {mapEntities}
       {selectedEntityId}
       {filteredResults}
@@ -155,4 +193,4 @@
 {#if !initFailed}
   <MapWelcome />
 {/if}
-<ToolFan />
+<ToolFan bind:fanEl={dock} />

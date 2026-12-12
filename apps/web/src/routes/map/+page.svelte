@@ -494,13 +494,18 @@
     }
   }
 
-  function handleSearchSelect(event: CustomEvent<MapEntityViewModel>) {
-    focusAndFlyToPoint(event.detail);
+  type SearchSelection = {
+    item: MapEntityViewModel;
+    trigger: HTMLElement | null;
+  };
+  function handleSearchSelect(event: CustomEvent<SearchSelection>) {
+    lastFocusedElement = event.detail.trigger;
+    focusAndFlyToPoint(event.detail.item);
   }
 
-  function handleSearchDirectionSelect(event: CustomEvent<MapEntityViewModel>) {
+  function handleSearchDirectionSelect(event: CustomEvent<SearchSelection>) {
     closeSearch();
-    focusAndFlyToPoint(event.detail);
+    handleSearchSelect(event);
   }
 
   async function handleRelatedSelect(event: CustomEvent<RelatedMapSelection>) {
@@ -1635,6 +1640,8 @@
     }
   });
 </script>
+
+<svelte:head><title>Karte · commonThing</title></svelte:head>
 
 <MapRouteSurface
   panelOpen={$contextPanelOpen}

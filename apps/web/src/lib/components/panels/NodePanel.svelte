@@ -840,16 +840,15 @@
   }
   .node-tabs {
     gap: 0;
+    flex-wrap: wrap;
   }
   .node-tabs > button {
-    /* Keep tab labels intact and readable; narrow panels scroll horizontally
-     * instead of squeezing the labels below their natural width. */
-    flex: 0 0 auto;
-    min-width: max-content;
-    padding-inline: 0.45rem;
+    flex: 1 0 auto;
+    max-width: 100%;
+    padding-inline: 0.25rem;
     line-height: 1.15;
-    overflow-wrap: normal;
-    white-space: nowrap;
+    overflow-wrap: anywhere;
+    white-space: normal;
   }
   .tab-content > [hidden] {
     display: none;
