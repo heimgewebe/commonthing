@@ -1667,6 +1667,27 @@
       }
     }
   });
+  // Consume a resolved focus only on close. Replacing the current entry
+  // preserves Back and unrelated URL state, without reopening a hidden lens.
+  $effect(() => {
+    if (
+      $page.route.id !== "/map" ||
+      $systemState !== "navigation" ||
+      $selection ||
+      lastResolvedFocusUrlSearch !== $page.url.search
+    )
+      return;
+    const parsed = parseMapUrlState($page.url.searchParams);
+    if (!parsed.focus || parsed.compose) return;
+    const next = new URL($page.url);
+    next.searchParams.delete("focus");
+    if (parsed.lens) next.searchParams.delete("lens");
+    // SvelteKit's legacy page store may retain the prior URL during a shallow
+    // replacement. Never unlock that focus until the router has moved on.
+    if (window.location.search === $page.url.search)
+      replaceState(next, $page.state);
+  });
+
   // Restore focus when selection is closed or state becomes navigation
   $effect.pre(() => {
     if (($systemState === "navigation" || !$selection) && lastFocusedElement) {

@@ -46,7 +46,11 @@ export function takeDiscoverySearch(target: DiscoveryView): string | null {
 }
 
 const MAX_DISCOVERY_HISTORY = 64;
-type DiscoveryEntry = { view: DiscoveryView; query: string | null };
+type DiscoveryEntry = {
+  view: DiscoveryView;
+  query: string | null;
+  returnNode?: string;
+};
 const discoveryHistory = new Map<string, DiscoveryEntry>();
 let historyAccount: string | null | undefined;
 const accountChangeListeners = new Set<() => void>();
@@ -85,7 +89,7 @@ export function enterDiscoveryHistory(
   view: DiscoveryView,
   historyId: string | undefined,
   navigationType: NavigationType,
-): { id: string; query: string | null } {
+): { id: string; query: string | null; returnNode?: string } {
   const remembered =
     navigationType === "popstate" && historyId
       ? discoveryHistory.get(historyId)
@@ -94,7 +98,11 @@ export function enterDiscoveryHistory(
   // A pending handoff never survives an unrelated or history navigation.
   discoveryTransfer = undefined;
   if (historyId && remembered?.view === view) {
-    return { id: historyId, query: remembered.query };
+    return {
+      id: historyId,
+      query: remembered.query,
+      ...(remembered.returnNode ? { returnNode: remembered.returnNode } : {}),
+    };
   }
   const query =
     navigationType === "popstate" || navigationType === "enter"
@@ -113,12 +121,17 @@ export function rememberDiscoveryHistory(
   id: string | undefined,
   view: DiscoveryView,
   query: string | null,
+  returnNode?: string,
 ) {
   if (!id || discoveryHistory.get(id)?.view !== view) return;
   // Updating only existing entries prevents an old page from repopulating
   // history after an account change or eviction.
   discoveryHistory.delete(id);
-  discoveryHistory.set(id, { view, query });
+  discoveryHistory.set(id, {
+    view,
+    query,
+    ...(view === "commons" && returnNode ? { returnNode } : {}),
+  });
 }
 
 export function toggleSearch() {
